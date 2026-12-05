@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Change the factory's own instructions safely.
+usage: improve start <slug>    open an improvement job with its own worktree of the factory
+       improve check <id>      verify the proposed change stays within what may be rewritten
+       improve diff <id>       show the proposed change
+       improve apply <id>      HUMAN ONLY, from a terminal: merge the change and reinstall
+       improve discard <id>    drop the proposal (its worktree and branch)"""
+import datetime, os, re, subprocess, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+LOCKED_AGENTS = {"evaluator", "observer", "improver"}  # the factory may not rewrite its own judges
+EDITABLE = re.compile(r"CLAUDE\.md|claude-config/agents/([\w-]+)\.md|claude-config/skills/(feature|fix-bug|release|incident)/SKILL\.md")
+LOCKED_SECTIONS = {
+    "CLAUDE.md": ["Guardrails (always apply)", "Questions and reviews for the developer", "Self-assessment"],
+    "claude-config/agents/orchestrator.md": ["Talking to the developer", "Self-assessment", "Hard rules"],
+}
+
+def die(message):
+    sys.exit(f"improve: {message}")
+
+def git(repo, *args, check=True):
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if check and done.returncode:
+        die(done.stderr.strip() or f"git {args[0]} failed")
+    return done.stdout
+
+def paths(job_id):
+    if not re.fullmatch(r"\d{8}-improve-[a-z0-9-]+", job_id):
+        die("invalid improvement id")
+    return os.path.join(root, "worktrees", ".factory", job_id), f"improve/{job_id}"
+
+def section(text, title):
+    found = re.search(rf"^## {re.escape(title)}\n.*?(?=^## |\Z)", text, re.M | re.S)
+    return found.group(0).rstrip() if found else None
+
+def frontmatter(text):
+    found = re.match(r"---\n.*?\n---\n", text, re.S)
+    return found.group(0) if found else ""
+
+def project_terms():
+    try:
+        rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(root, "projects.tsv"))]
+    except OSError:
+        return []
+    return [t for row in rows for t in row if t]
+
+def problems(job_id):
+    tree, branch = paths(job_id)
+    if not os.path.isdir(tree):
+        die(f"no worktree for {job_id}")
+    found = []
+    if git(tree, "branch", "--show-current").strip() != branch:
+        found.append(f"worktree is not on {branch}")
+    if git(tree, "status", "--porcelain"):
+        found.append("worktree has uncommitted changes")
+    base = git(root, "merge-base", "HEAD", branch).strip()
+    raw = git(root, "diff", "--raw", "--no-renames", base, branch).splitlines()
+    if not raw:
+        found.append("nothing was changed")
+    for line in raw:
+        meta, path = line.split("\t", 1)
+        old_mode, new_mode, _, _, state = meta.lstrip(":").split()
+        match = EDITABLE.fullmatch(path)
+        if state != "M" or old_mode != new_mode or not match:
+            found.append(f"{path}: only edits to existing instruction files are allowed")
+            continue
+        if match.group(1) in LOCKED_AGENTS:
+            found.append(f"{path}: the factory's judges and improver are locked")
+            continue
+        old, new = git(root, "show", f"{base}:{path}"), git(root, "show", f"{branch}:{path}")
+        if frontmatter(old) != frontmatter(new):
+            found.append(f"{path}: frontmatter (tools, hooks, model, description) is locked")
+        for title in LOCKED_SECTIONS.get(path, []):
+            if section(old, title) != section(new, title) or new.count(f"## {title}\n") != old.count(f"## {title}\n"):
+                found.append(f"{path}: section '{title}' is locked")
+        added = [l[1:] for l in git(root, "diff", "-U0", base, branch, "--", path).splitlines()
+                 if l.startswith("+") and not l.startswith("+++")]
+        for text in added:
+            if "!`" in text or text.lstrip().startswith("```!"):
+                found.append(f"{path}: adds a command that would execute when loaded")
+            for term in project_terms():
+                if re.search(rf"(?<![\w-]){re.escape(term)}(?![\w-])", text):
+                    found.append(f"{path}: mentions registered project '{term}'; instructions must stay generic")
+    return found
+
+def verify(job_id):
+    found = problems(job_id)
+    for problem in found:
+        print(f"FAIL {problem}")
+    if found:
+        sys.exit(1)
+    print("OK: the change stays within what may be rewritten")
+
+def start(slug):
+    if not re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", slug):
+        die("slug must be lowercase words joined by hyphens")
+    job_id = f"{datetime.date.today():%Y%m%d}-improve-{slug}"
+    tree, branch = paths(job_id)
+    job_dir = os.path.join(root, "jobs", job_id)
+    if os.path.exists(job_dir) or os.path.exists(tree):
+        die(f"{job_id} already exists")
+    git(root, "worktree", "add", "-q", "-b", branch, tree, "HEAD")
+    os.makedirs(job_dir)
+    with open(os.path.join(job_dir, "job.md"), "w") as f:
+        f.write(f"# Job: {job_id}\n\n- **Type:** improve\n- **Worktree:** {tree}\n- **Branch:** {branch}\n"
+                f"- **Status:** new\n\n## Decisions by the human\n\n## Log\n")
+    if git(root, "status", "--porcelain", "--", "CLAUDE.md", "claude-config"):
+        print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
+    print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
+
+def apply(job_id):
+    if not sys.stdin.isatty():
+        die("apply must be run by a human in a terminal")
+    verify(job_id)
+    tree, branch = paths(job_id)
+    if git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):
+        die("commit or stash your changes to the factory first")
+    print(git(root, "diff", f"HEAD...{branch}"))
+    if input(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ").strip().lower() != "y":
+        die("not applied")
+    git(root, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
+    subprocess.run(["bash", os.path.join(root, "bin", "install")], check=True)
+    git(root, "worktree", "remove", tree)
+    git(root, "branch", "-d", branch)
+    print("Applied. Restart running factory sessions to pick it up. Undo with: git revert -m 1 HEAD && bash bin/install")
+
+def discard(job_id):
+    tree, branch = paths(job_id)
+    git(root, "worktree", "remove", "--force", tree)
+    git(root, "branch", "-D", branch)
+    print(f"Discarded {job_id}")
+
+commands = {"start": start, "check": verify, "diff": None, "apply": apply, "discard": discard}
+if len(sys.argv) != 3 or sys.argv[1] not in commands:
+    sys.exit(__doc__)
+if sys.argv[1] == "diff":
+    print(git(root, "diff", f"HEAD...{paths(sys.argv[2])[1]}"))
+else:
+    commands[sys.argv[1]](sys.argv[2])

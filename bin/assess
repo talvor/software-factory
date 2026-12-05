@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Keep the factory's grades.
+usage: assess record <job-id>   store the scores block of jobs/<job-id>/evaluation.md
+       assess report            average score per agent and factory version"""
+import csv, datetime, os, re, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+store = os.path.join(root, "metrics", "evaluations.csv")
+FIELDS = ["date", "job_id", "factory_version", "agent", "score", "verdict", "note"]
+
+def load():
+    if not os.path.isfile(store):
+        return []
+    with open(store, newline="") as f:
+        return list(csv.DictReader(f))
+
+def record(job_id):
+    if not re.fullmatch(r"[\w-]+", job_id):
+        sys.exit("assess: invalid job id")
+    job_dir = os.path.join(root, "jobs", job_id)
+    try:
+        text = open(os.path.join(job_dir, "evaluation.md")).read()
+        job = open(os.path.join(job_dir, "job.md")).read()
+    except OSError as exc:
+        sys.exit(f"assess: {exc}")
+    block = re.search(r"^```scores\n(.*?)^```", text, re.M | re.S)
+    if not block:
+        sys.exit("assess: evaluation.md has no ```scores block")
+    version = re.search(r"^- \*\*Factory version:\*\* (.*)$", job, re.M)
+    rows = []
+    for line in block.group(1).strip().splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) != 4 or not re.fullmatch(r"[1-5]", parts[1]) or parts[2] not in ("pass", "weak", "fail"):
+            sys.exit(f"assess: bad score line (want agent|1-5|pass/weak/fail|note): {line}")
+        rows.append(dict(zip(FIELDS, [datetime.date.today().isoformat(), job_id,
+                    version.group(1).strip() if version else "unknown", *parts])))
+    kept = [r for r in load() if r["job_id"] != job_id]
+    os.makedirs(os.path.dirname(store), exist_ok=True)
+    with open(store, "w", newline="") as f:
+        writer = csv.DictWriter(f, FIELDS)
+        writer.writeheader()
+        writer.writerows(kept + rows)
+    print(f"Recorded {len(rows)} grades for {job_id}")
+
+def report():
+    groups = {}
+    for r in load():
+        groups.setdefault((r["agent"], r["factory_version"]), []).append(r)
+    if not groups:
+        print("No grades recorded yet.")
+        return
+    print("agent | factory_version | jobs | avg_score | fails | first_graded")
+    for (agent, version), rows in sorted(groups.items(), key=lambda g: (g[0][0], min(r["date"] for r in g[1]))):
+        avg = sum(int(r["score"]) for r in rows) / len(rows)
+        fails = sum(r["verdict"] == "fail" for r in rows)
+        print(f"{agent} | {version} | {len({r['job_id'] for r in rows})} | {avg:.2f} | {fails} | {min(r['date'] for r in rows)}")
+
+if len(sys.argv) == 3 and sys.argv[1] == "record":
+    record(sys.argv[2])
+elif sys.argv[1:] == ["report"]:
+    report()
+else:
+    sys.exit(__doc__)

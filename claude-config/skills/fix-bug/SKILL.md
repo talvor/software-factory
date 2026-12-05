@@ -17,3 +17,5 @@ Steps:
 3. bug-fixer → `fix.md`. The failing test must pass, and no test may be edited.
 4. fix-validator → save `validation.md`. If the verdict is REJECTED, send the findings to bug-fixer and validate again. Allow at most 2 rounds, then escalate to me.
 5. Update `metrics/agent-scorecard.csv`, set the status to `awaiting-human-merge`, and summarise: the root cause, the fix, test evidence, the validator's verdict, any similar issues found elsewhere, and the branch to review. Don't merge or push.
+
+Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Self-assessment** steps.

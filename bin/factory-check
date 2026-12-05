@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Mechanical checks on a job: things that can be verified without judgment.
+usage: factory-check <job-id>      exit 1 if any check FAILs"""
+import json, os, re, subprocess, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+EXPECTED = {
+    "feature": ["spec.md", "design.md", "plan.md", "build-notes.md", "review-code.md", "review-security.md"],
+    "bug": ["repro.md", "fix.md", "validation.md"],
+    "release": ["release.md", "review-security.md"],
+    "incident": ["incident.md"],
+}
+TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.\w+$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.\w+$")
+SKIP = re.compile(r"\.(skip|only)\(|\bx(it|describe)\(|@pytest\.mark\.(skip|xfail)|@(Disabled|Ignore)\b|\bt\.Skip\(|#\[ignore\]")
+SECRET = re.compile(r"(^|/)\.env(\.(?!example|sample|template)[\w.-]+)?$|\.(pem|p12|pfx)$|(^|/)id_(rsa|ed25519)$")
+failed = False
+
+def report(level, check, detail):
+    global failed
+    failed |= level == "FAIL"
+    print(f"{level} {check}: {detail}")
+
+def git(repo, *args):
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return done.stdout if done.returncode == 0 else None
+
+if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
+    sys.exit("usage: factory-check <job-id>")
+job_id = sys.argv[1]
+job_dir = os.path.join(root, "jobs", job_id)
+try:
+    job = open(os.path.join(job_dir, "job.md")).read()
+except OSError:
+    sys.exit(f"factory-check: no job.md for {job_id}")
+
+def field(name):
+    found = re.search(rf"^- \*\*{name}:\*\* (.*)$", job, re.M)
+    return found.group(1).strip() if found else ""
+
+kind, status, worktree, branch = field("Type"), field("Status"), field("Worktree"), field("Branch")
+if kind not in EXPECTED:
+    sys.exit(f"factory-check: unsupported job type '{kind}'")
+finished = status.startswith("awaiting-human") or status == "done"
+
+if "<the original request" in job:
+    report("FAIL", "request", "job.md still has the request placeholder")
+log = job.split("## Log", 1)[-1]
+if len([l for l in log.splitlines() if l.startswith("|")]) <= 2:
+    report("FAIL", "log", "job.md has no stage log entries")
+if status in ("", "new"):
+    report("FAIL", "status", "status was never updated")
+for name in ["stack.md", *EXPECTED[kind]]:
+    path = os.path.join(job_dir, name)
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        report("FAIL" if finished else "WARN", "output", f"{name} is missing or empty")
+
+base = field("Base").split("@")[-1].strip()
+if not os.path.isdir(worktree):
+    report("FAIL", "worktree", f"{worktree or '(none recorded)'} does not exist")
+else:
+    current = (git(worktree, "branch", "--show-current") or "").strip()
+    expected = branch if branch.startswith("factory/") else ""
+    if current != expected:
+        report("FAIL", "branch", f"worktree is on '{current or 'detached'}', expected '{expected or 'detached'}'")
+    if git(worktree, "status", "--porcelain"):
+        report("WARN", "uncommitted", "worktree has uncommitted changes")
+    changes = git(worktree, "diff", "--name-status", "--no-renames", base)
+    if changes is None:
+        report("FAIL", "base", f"cannot diff against base '{base}'")
+    else:
+        if not expected and changes.strip():
+            report("FAIL", "read-only-job", f"{kind} job changed files")
+        for line in changes.splitlines():
+            state, path = line.split("\t", 1)
+            if state == "D" and TEST_PATH.search(path):
+                report("FAIL", "test-deleted", path)
+            if state != "D" and SECRET.search(path):
+                report("FAIL", "secret-file", path)
+        current_file = ""
+        for line in (git(worktree, "diff", "-U0", base) or "").splitlines():
+            if line.startswith("+++ "):
+                current_file = line[6:]
+            elif line.startswith("+") and TEST_PATH.search(current_file) and SKIP.search(line):
+                report("WARN", "test-skipped", f"{current_file}: {line[1:].strip()[:100]}")
+
+counts = {}
+try:
+    for line in open(os.path.join(root, "metrics", "events.jsonl")):
+        event = json.loads(line)
+        if event.get("job") == job_id and event["event"] != "SubagentStop":
+            key = (event["event"], event["agent"])
+            counts[key] = counts.get(key, 0) + 1
+except OSError:
+    pass
+for (event, agent), n in sorted(counts.items()):
+    report("WARN" if event == "PathGuardBlock" else "INFO", event, f"{agent} x{n}")
+
+print("RESULT: " + ("FAILED" if failed else "OK"))
+sys.exit(1 if failed else 0)

@@ -16,3 +16,5 @@ Steps:
 2. incident-investigator → save `incident.md`.
 3. Present the summary, impact, timeline, suspected cause with confidence, and the suggested mitigation.
 4. Offer to start `/fix-bug` from the proposed bug description. Don't start it until I say so.
+
+Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Self-assessment** steps.

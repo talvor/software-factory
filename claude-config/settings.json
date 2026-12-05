@@ -18,7 +18,43 @@
       "Bash(git push -f *)",
       "Bash(git reset --hard *)",
       "Bash(bin/lavish share *)",
-      "Bash(npx *lavish-axi* share *)"
+      "Bash(npx *lavish-axi* share *)",
+      "Bash(bin/improve apply *)"
+    ]
+  },
+  "hooks": {
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" PostToolUseFailure"
+          }
+        ]
+      }
+    ],
+    "PermissionDenied": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" PermissionDenied"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" SubagentStop"
+          }
+        ]
+      }
     ]
   }
 }

@@ -48,6 +48,25 @@ When the factory needs an answer from you, or a document reviewed, the orchestra
 
 All calls go through `bin/lavish`, which needs Node (`npx`), pins the `lavish-axi` version (override with `LAVISH_AXI_VERSION`), turns its telemetry off, and refuses `share`, which would publish a page to a third-party host.
 
+## Self-assessment
+
+The factory grades its own work and proposes fixes to its own instructions. You decide whether they apply.
+
+| Step | Who | What it does | Output |
+|---|---|---|---|
+| Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished subagents | `metrics/events.jsonl` |
+| Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
+| Grade | evaluator | scores every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
+| Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them | `observations.md` |
+| Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
+| Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, reinstalls | merge commit |
+
+`bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
+
+What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools or permissions), the evaluator, observer and improver prompts, the `human-review` skill, and the guardrail, developer-question, self-assessment and hard-rule sections. It also rejects instructions that name a registered project.
+
+Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
+
 ## No stack assumptions
 
 The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the target repo and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the repo's own `CLAUDE.md`.
@@ -59,13 +78,14 @@ CLAUDE.md                 house rules every agent inherits
 claude-config/            source for .claude/ (edit here, then re-run bin/install)
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
-  agents/                 orchestrator + 16 specialists
-  skills/                 /feature  /fix-bug  /release  /incident  human-review
+  agents/                 orchestrator and specialists
+  skills/                 /feature  /fix-bug  /release  /incident  /improve  human-review
   hooks/path-guard.sh     enforces "tests only", "docs only" and "no tests" write limits
 bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                questions and document reviews in the browser
+bin/factory-check, assess, improve, observe-event   self-assessment
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job checkout of the target repo (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
@@ -94,6 +114,9 @@ metrics/agent-scorecard.csv
 | Release and ops | release-manager | Read, Bash for git | none |
 | | incident-investigator | Read-only (+ logging tools once connected) | none |
 | | docs-maintainer | Read, Edit | docs only (hook) |
+| Self-assessment | evaluator | Read-only, Bash | none |
+| | observer | Read-only, Bash | none |
+| | improver | Read, Edit, Bash | factory instructions in an improvement worktree (hook) |
 
 ## Pipelines
 

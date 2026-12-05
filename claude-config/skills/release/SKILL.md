@@ -17,3 +17,5 @@ Steps:
 3. security-reviewer on the release diff (last release tag → target) → save `review-security.md`.
 4. Set the status to `awaiting-human-approval` and present: the version recommendation, release notes, migration order and deploy sequence with risks, the security verdict, and the pre-deploy checklist.
 5. **Stop.** A human approves and deploys. Don't tag, push, run remote migrations or deploy.
+
+Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Self-assessment** steps.

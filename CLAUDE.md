@@ -18,6 +18,12 @@ This folder is a software factory. The **orchestrator** (the main agent, started
 - Only the orchestrator talks to the developer. Other agents report their questions and documents back to it, marking questions that block progress as **blocking**.
 - Never use `lavish-axi share` or otherwise publish job pages.
 
+## Self-assessment
+
+- Every job is checked (`bin/factory-check`), graded by the **evaluator** and reviewed by the **observer**. Nobody grades their own work, and no one argues with or edits a grade.
+- The factory's instructions change only through an improvement job (`/improve`): the **improver** proposes edits in a worktree of the factory, and a **human** applies them with `bin/improve apply`. Improvement jobs have no target project.
+- Instructions stay generic. Nothing from a project (names, paths, code, data) goes into them.
+
 ## Before touching a target repo
 
 The factory makes **no assumptions about a project's stack**. Languages, frameworks, databases, test tools, hosting and conventions are inferred from the target repo itself, never from defaults.

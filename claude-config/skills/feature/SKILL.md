@@ -22,3 +22,5 @@ Steps (see the orchestrator's Pipelines section for the details):
 8. Send blocking findings back for fixing. Allow at most 2 rounds, then escalate to me.
 9. docs-maintainer → `docs.md`.
 10. Update `metrics/agent-scorecard.csv`, set the job status to `awaiting-human-merge`, and give me a summary: what changed, test results, review verdicts, open items, and the branch to review. Don't merge or push.
+
+Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Self-assessment** steps.

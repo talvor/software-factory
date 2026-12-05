@@ -7,6 +7,10 @@ jobs/*
 projects.tsv
 worktrees/
 
+# Local assessment data: it can describe private projects.
+metrics/events.jsonl
+metrics/evaluations.csv
+
 # Generated from claude-config/ by bin/install.
 .claude/
 .DS_Store

@@ -8,7 +8,11 @@ mkdir -p .claude
 # Sync: remove previously installed agents/skills/hooks so deleted ones don't linger.
 rm -rf .claude/agents .claude/skills .claude/hooks
 cp -R claude-config/. .claude/
-chmod +x bin/factory bin/project bin/new-job bin/lavish .claude/hooks/path-guard.sh
+# Grades are recorded against the version of the instructions that produced them.
+version="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
+[ -z "$(git status --porcelain -- CLAUDE.md claude-config 2>/dev/null)" ] || version="$version-dirty"
+echo "$version" > .claude/VERSION
+chmod +x bin/factory bin/project bin/new-job bin/lavish bin/observe-event bin/factory-check bin/assess bin/improve .claude/hooks/path-guard.sh
 echo "Installed $(ls .claude/agents | wc -l | tr -d ' ') agents and $(ls .claude/skills | wc -l | tr -d ' ') skills into $here/.claude"
 echo "Register a project with: bin/project add <path-to-repo>"
 echo "Then start with: bin/factory <project-name>"

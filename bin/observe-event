@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Hook handler: append one factory event to metrics/events.jsonl. Never blocks or fails a tool call."""
+import datetime, json, os, re, sys
+
+def main():
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    data = json.load(sys.stdin)
+    event = sys.argv[1] if len(sys.argv) > 1 else data.get("hook_event_name", "unknown")
+    tool_input = data.get("tool_input") or {}
+    haystack = " ".join([json.dumps(tool_input), str(data.get("last_assistant_message", "")), str(data.get("cwd", ""))])
+    job = next((j for j in re.findall(r"\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*", haystack)
+                if os.path.isdir(os.path.join(root, "jobs", j))), None)
+    record = {
+        "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "event": event,
+        "agent": data.get("agent_type") or "orchestrator",
+        "job": job,
+        "session": data.get("session_id"),
+    }
+    if event != "SubagentStop":
+        # Keep only enough to identify the failure: command lines and file contents can hold secrets.
+        command = str(tool_input.get("command", "")).split()
+        record["tool"] = data.get("tool_name")
+        record["target"] = tool_input.get("file_path") or (command[0] if command else None)
+        lines = str(data.get("error", "")).strip().splitlines()
+        record["error"] = lines[0][:160] if lines else None
+    os.makedirs(os.path.join(root, "metrics"), exist_ok=True)
+    with open(os.path.join(root, "metrics", "events.jsonl"), "a") as out:
+        out.write(json.dumps(record) + "\n")
+
+try:
+    main()
+except Exception as exc:
+    print(f"observe-event: {exc}", file=sys.stderr)
+sys.exit(0)
