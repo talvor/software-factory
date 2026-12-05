@@ -1,0 +1,8 @@
+# Job folders are working state; keep the template.
+jobs/*
+!jobs/_template/
+!jobs/README.md
+
+# Generated from claude-config/ by bin/install.
+.claude/
+.DS_Store

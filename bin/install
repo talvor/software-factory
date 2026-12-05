@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Installs the factory's Claude Code config: copies claude-config/ into .claude/
+# Run once after setup, and again whenever you change files in claude-config/.
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$here"
+mkdir -p .claude
+# Sync: remove previously installed agents/skills/hooks so deleted ones don't linger.
+rm -rf .claude/agents .claude/skills .claude/hooks
+cp -R claude-config/. .claude/
+chmod +x bin/factory .claude/hooks/path-guard.sh
+echo "Installed $(ls .claude/agents | wc -l | tr -d ' ') agents and $(ls .claude/skills | wc -l | tr -d ' ') skills into $here/.claude"
+echo "Start with: bin/factory <path-to-target-repo>"

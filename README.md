@@ -1,0 +1,91 @@
+# Software Factory
+
+A Claude Code setup in which one **orchestrator** agent manages each job and hands every stage to a narrow specialist subagent. It's built from the *Domain Agents for a Software Factory* doc.
+
+## Quick start
+
+```bash
+cd ~/Development/software-factory
+bash bin/install                          # copies claude-config/ into .claude/
+bin/factory ~/path/to/your-web-app        # opens Claude Code as the orchestrator
+```
+
+Then, inside the session:
+
+```
+/feature Let workspace owners invite teammates by email
+/fix-bug Invite link returns 404 after the user signs up. Expected: lands on /workspace
+/release
+/incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
+```
+
+`bin/factory` checks that the target is a git repo, gives Claude access to it (`--add-dir`), sets `FACTORY_TARGET_REPO`, and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the repo yourself and pass `--add-dir`.
+
+## No stack assumptions
+
+The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the target repo and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the repo's own `CLAUDE.md`.
+
+## Layout
+
+```
+CLAUDE.md                 house rules every agent inherits
+claude-config/            source for .claude/ (edit here, then re-run bin/install)
+.claude/
+  settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
+  agents/                 orchestrator + 16 specialists
+  skills/                 /feature  /fix-bug  /release  /incident
+  hooks/path-guard.sh     enforces "tests only", "docs only" and "no tests" write limits
+bin/factory               launcher
+jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
+jobs/_template/job.md
+metrics/agent-scorecard.csv
+```
+
+## The agents
+
+| Stage | Agent | Tools | Write limits |
+|---|---|---|---|
+| Orchestration | orchestrator | Agent (specialists only), Read, Bash, Write | jobs/ and metrics/ only (hook) |
+| Requirements | spec-writer | Read-only | none |
+| | task-planner | Read-only | none |
+| Design | architect | Read, Write | docs only (hook) |
+| | api-designer | Read, Write | docs only (hook) |
+| Build | implementer | Read, Edit, Bash | |
+| | refactorer | Read, Edit, Bash | suite green before and after |
+| Quality | test-writer | Read, Write, Bash | tests only (hook) |
+| | code-reviewer | Read-only, Bash for git, lint and tests | none |
+| | security-reviewer | Read-only, Bash for scanners | none |
+| | performance-reviewer | Read-only, Bash | none |
+| Bugs | bug-reproducer | Read, Bash, Write | tests only (hook) |
+| | bug-fixer | Read, Edit, Bash | anything **except** tests (hook) |
+| | fix-validator | Read-only, Bash | none |
+| Release and ops | release-manager | Read, Bash for git | none |
+| | incident-investigator | Read-only (+ logging tools once connected) | none |
+| | docs-maintainer | Read, Edit | docs only (hook) |
+
+## Pipelines
+
+- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **human merges**
+- **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → **human merges**
+- **Release:** release-manager → security-reviewer on the release diff → **human approves and deploys**
+- **Incident:** incident-investigator → offers to start a bug job
+
+## Guardrails
+
+- Agents commit only to `factory/<job-id>` branches in the target repo. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agent prompts, not by a settings rule.
+- Reviewers have no Write or Edit tools.
+- The path-guard hook limits **Write/Edit** calls. It doesn't stop a shell command from writing a file, so the prompts cover that case.
+- Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.
+
+## Suggested rollout (from the doc)
+
+Everything is installed, but trust it in this order: **code-reviewer** first (it's read-only and safe), then **/fix-bug**, then **test-writer**, then **security-reviewer**. Use `/feature`, which relies on implementer writing code, once your tests and reviewers catch their mistakes reliably. To switch an agent off, remove its name from the `Agent(...)` list in `.claude/agents/orchestrator.md`.
+
+## Hooking up your tools
+
+- **Ticketing (Jira or Linear)** for spec-writer, and **an error tracker or log source** for incident-investigator: add the MCP server with `claude mcp add ...`, then add its tools to that agent's `tools:` line, or add `mcpServers:` to its frontmatter.
+- **Models:** every agent uses `model: inherit`. To save cost, set `model: sonnet` on docs-maintainer, release-manager and task-planner.
+
+## Keeping agents honest
+
+After each job, the orchestrator appends a row per agent to `metrics/agent-scorecard.csv` (findings, findings acted on, fix rounds). If a reviewer's findings keep being ignored, tighten its prompt or remove it.

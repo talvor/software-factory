@@ -1,0 +1,32 @@
+# Software Factory: house rules
+
+This folder is a software factory. The **orchestrator** (the main agent, started with `bin/factory`) takes a job, runs the matching pipeline, and hands each stage to a specialist subagent in `.claude/agents/`. Every agent here inherits these rules. If a rule here conflicts with the target repo's own `CLAUDE.md`, follow the target repo, except for the guardrails below, which always apply.
+
+## Jobs
+
+- Every job works on exactly one **target repo**, given by the job or by `$FACTORY_TARGET_REPO`.
+- Each job has a folder `jobs/<job-id>/` in this factory. `<job-id>` is `YYYYMMDD-<short-slug>`, for example `20261205-invite-teammates`.
+- Agents with write tools write their full output to the file in the job folder that the brief names, then return a **short summary** of no more than 15 lines: what they did, the file path, and any blockers.
+- Read-only agents (planners and reviewers) have no write tools. They return their full output in the reply under the heading their prompt gives, and the orchestrator saves it to the job folder.
+- Code changes go on the branch `factory/<job-id>` in the target repo. Never commit to `main`/`master`.
+
+## Before touching a target repo
+
+The factory makes **no assumptions about a project's stack**. Languages, frameworks, databases, test tools, hosting and conventions are inferred from the target repo itself, never from defaults.
+
+1. Read the job's `stack.md` (written by the orchestrator at the start of each job), then the target repo's `CLAUDE.md`, `AGENTS.md` and `README.md` if present.
+2. Use the real commands for install, lint, typecheck, test and build that `stack.md` records, or that you find in the repo's manifests, scripts, Makefile or CI config. Don't guess them. If you can't find a command, say so.
+3. Follow the repo's existing patterns (folder layout, naming, error handling, data access, migrations, commit messages) before you introduce anything new. Apply security and performance checks in the terms of the repo's actual stack.
+
+## Guardrails (always apply)
+
+- **Humans approve** merges, migrations on production data and deploys. Agents propose and humans decide. No agent pushes, merges, deploys, or runs migrations against anything but a local database. Never edit a migration that has already been applied.
+- **Reviewers are read-only.** An agent that reviews never fixes. It reports findings, and someone else fixes them.
+- **Tests are the referee.** Don't weaken, skip or delete a test to make a change pass. If a test looks wrong, say so in your output and stop.
+- **Secrets:** never read, print or commit secret files (such as `.env` files), keys or tokens. Use example or template config files to learn variable names.
+- **Small changes.** Make the smallest change that meets the brief. Don't make drive-by refactors.
+- **Stay in scope.** If the brief is unclear or the work needs something outside your tools, stop and say what you need. Don't improvise around it.
+
+## Output style
+
+Plain, specific and short. Give file paths with line numbers. Mark findings `blocking`, `should-fix` or `nit`.
