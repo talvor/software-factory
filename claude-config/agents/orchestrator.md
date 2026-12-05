@@ -33,8 +33,8 @@ Whenever the developer must **answer a question** or **review a document**, pres
 1. spec-writer → `spec.md`. If it lists **blocking** open questions, stop and ask the human before you continue.
 2. architect → `design.md` (plus an ADR in the target repo if it's warranted). If the work touches APIs or the database, run api-designer → `api.md` as well.
 3. task-planner → `plan.md`.
-4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code. If the plan includes schema changes, implementer does those tasks first.
-5. Run the repo's test suite, and any checks the plan lists for after the build, yourself, read-only, to confirm the state.
+4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code. The one thing its brief takes from the plan is the test filenames reserved for it. Don't give it `plan.md` or anything else from the plan. If the plan includes schema changes, implementer does those tasks first.
+5. Run the repo's test suite, and any checks the plan lists for after the build, yourself, read-only, to confirm the state. If any fail, send product defects back to implementer. A wrong test goes to test-writer, which fixes it against the spec and never weakens it to pass. Then run them again. These rounds count towards the limit of **2 rounds** in step 7. After that, stop and escalate to the human with the open failures.
 6. code-reviewer and security-reviewer **in parallel** on the branch diff. Add performance-reviewer when the change touches queries, data loading or bundle-heavy client code.
 7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again. Allow at most **2 rounds**. After that, stop and escalate to the human with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
