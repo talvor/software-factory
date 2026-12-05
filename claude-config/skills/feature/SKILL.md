@@ -2,17 +2,17 @@
 name: feature
 description: Run the feature pipeline (spec → design → plan → build and tests → review → docs) for a request or ticket.
 disable-model-invocation: true
-argument-hint: "<request or ticket text> [repo=<path>]"
+argument-hint: "<request or ticket text> [project=<name|path>]"
 ---
 
 Run a **feature job** as the orchestrator.
 
 Request: $ARGUMENTS
 
-Default target repo (from bin/factory): !`echo "${FACTORY_TARGET_REPO:-<none set>}"`
+Default project (from bin/factory): !`echo "${FACTORY_TARGET_REPO:-<none set>}"`
 
 Steps (see the orchestrator's Pipelines section for the details):
-1. Set up the job: create `jobs/<YYYYMMDD>-<slug>/job.md` from `jobs/_template/job.md` (type: feature), survey the stack into `stack.md`, and create branch `factory/<job-id>` in the target repo from a clean default branch.
+1. Set up the job: open the job with `bin/new-job feature <slug> --project <name|path>` (refuse if the project isn't registered), then survey the stack of the new worktree into `stack.md` and install dependencies there.
 2. spec-writer → save `spec.md`. **Stop and ask me** about any BLOCKING open questions.
 3. architect → `design.md`. If the work touches APIs or the database, also run api-designer → `api.md`.
 4. task-planner → save `plan.md`.

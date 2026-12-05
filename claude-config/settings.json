@@ -5,7 +5,9 @@
       "Bash(git push *)",
       "Bash(git merge *)",
       "Bash(git rebase *)",
-      "Bash(gh pr merge *)"
+      "Bash(gh pr merge *)",
+      "Bash(bin/project add *)",
+      "Bash(bin/project remove *)"
     ],
     "deny": [
       "Read(**/.env)",

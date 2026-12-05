@@ -3,6 +3,10 @@ jobs/*
 !jobs/_template/
 !jobs/README.md
 
+# Machine-local project registry and job worktrees.
+projects.tsv
+worktrees/
+
 # Generated from claude-config/ by bin/install.
 .claude/
 .DS_Store

@@ -4,11 +4,13 @@ This folder is a software factory. The **orchestrator** (the main agent, started
 
 ## Jobs
 
-- Every job works on exactly one **target repo**, given by the job or by `$FACTORY_TARGET_REPO`.
+- Every job works on exactly one **target repo**, which must be a **registered project** (`bin/project list`). Only a human registers or removes projects.
+- Jobs are opened only with `bin/new-job`, which creates the job folder and a new git worktree at `worktrees/<project>/<job-id>/`.
+- All work on a job happens in its **worktree**. Wherever agent instructions or briefs say "target repo" or `<repo>`, they mean the worktree. Never change files or switch branches in the registered project's own checkout.
 - Each job has a folder `jobs/<job-id>/` in this factory. `<job-id>` is `YYYYMMDD-<short-slug>`, for example `20261205-invite-teammates`.
 - Agents with write tools write their full output to the file in the job folder that the brief names, then return a **short summary** of no more than 15 lines: what they did, the file path, and any blockers.
 - Read-only agents (planners and reviewers) have no write tools. They return their full output in the reply under the heading their prompt gives, and the orchestrator saves it to the job folder.
-- Code changes go on the branch `factory/<job-id>` in the target repo. Never commit to `main`/`master`.
+- Code changes go on the branch `factory/<job-id>`, checked out in the job's worktree. Never commit to `main`/`master`.
 
 ## Before touching a target repo
 

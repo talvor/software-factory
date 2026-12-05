@@ -1,8 +1,11 @@
 # Job: <job-id>
 
 - **Type:** feature | bug | release | incident
-- **Target repo:** <absolute path>
-- **Branch:** factory/<job-id>
+- **Project:** <project-name>
+- **Target repo:** <repo-path>
+- **Worktree:** <worktree-path>
+- **Branch:** <branch>
+- **Base:** <base>
 - **Status:** new | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | abandoned
 - **Opened:** <YYYY-MM-DD>
 

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Open a job for a registered project: job folder, git worktree and (for feature and bug jobs) branch.
+#   bin/new-job <feature|bug|release|incident> <slug> [--project <name|path>] [--base <ref>]
+# --project defaults to $FACTORY_TARGET_REPO. --base defaults to the project's default branch.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+tab=$'\t'
+
+die() { echo "new-job: $*" >&2; exit 1; }
+usage() { echo "usage: new-job <feature|bug|release|incident> <slug> [--project <name|path>] [--base <ref>]" >&2; exit 1; }
+
+[ $# -ge 2 ] || usage
+type="$1"; slug="$2"; shift 2
+project="${FACTORY_TARGET_REPO:-}"; base=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --project) [ $# -ge 2 ] || usage; project="$2"; shift 2 ;;
+    --base)    [ $# -ge 2 ] || usage; base="$2"; shift 2 ;;
+    *) usage ;;
+  esac
+done
+
+case "$type" in feature|bug|release|incident) ;; *) usage ;; esac
+[[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || die "slug must be lowercase words joined by hyphens, got '$slug'"
+[ -n "$project" ] || die "no project given. Pass --project <name|path>"
+
+line="$("$here/bin/project" resolve "$project")" || exit 1
+name="${line%%$tab*}"; repo="${line#*$tab}"
+git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || die "registered path $repo is no longer a git repository"
+
+if [ -z "$base" ]; then
+  remote_head="$(git -C "$repo" symbolic-ref -q --short refs/remotes/origin/HEAD || true)"
+  for candidate in "${remote_head#origin/}" main master; do
+    if [ -n "$candidate" ] && git -C "$repo" show-ref --verify -q "refs/heads/$candidate"; then
+      base="$candidate"; break
+    fi
+  done
+  [ -n "$base" ] || die "can't determine the default branch of $repo. Pass --base <ref>"
+fi
+base_commit="$(git -C "$repo" rev-parse --verify -q "$base^{commit}")" || die "unknown base ref '$base'"
+
+job_id="$(date +%Y%m%d)-$slug"
+job_dir="$here/jobs/$job_id"
+worktree="$here/worktrees/$name/$job_id"
+[ ! -e "$job_dir" ] || die "job $job_id already exists; choose another slug"
+[ ! -e "$worktree" ] || die "$worktree already exists"
+
+mkdir -p "$(dirname "$worktree")"
+case "$type" in
+  feature|bug)
+    branch="factory/$job_id"
+    git -C "$repo" worktree add -q -b "$branch" "$worktree" "$base_commit" >&2 ;;
+  *)
+    branch="none (detached)"
+    git -C "$repo" worktree add -q --detach "$worktree" "$base_commit" >&2 ;;
+esac
+
+mkdir -p "$job_dir"
+template="$(cat "$here/jobs/_template/job.md")"
+fill() { template="${template//"$1"/"$2"}"; }
+fill "<job-id>" "$job_id"
+fill "feature | bug | release | incident" "$type"
+fill "<project-name>" "$name"
+fill "<repo-path>" "$repo"
+fill "<worktree-path>" "$worktree"
+fill "<branch>" "$branch"
+fill "<base>" "$base @ $base_commit"
+fill "new | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | abandoned" "new"
+fill "<YYYY-MM-DD>" "$(date +%Y-%m-%d)"
+printf '%s\n' "$template" > "$job_dir/job.md"
+
+if [ -n "$(git -C "$repo" status --porcelain)" ]; then
+  echo "new-job: note: $repo has uncommitted changes; they are not in the worktree" >&2
+fi
+
+printf 'job_id=%s\njob_dir=%s\nproject=%s\nrepo=%s\nworktree=%s\nbranch=%s\nbase=%s\n' \
+  "$job_id" "$job_dir" "$name" "$repo" "$worktree" "$branch" "$base"

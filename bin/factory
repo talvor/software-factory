@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Start the software factory against a target repo.
-#   bin/factory ~/Projects/my-web-app            # interactive session
-#   bin/factory ~/Projects/my-web-app -p "/fix-bug Invite email link 404s"   # one-shot
+# Start the software factory against a registered project (see bin/project).
+#   bin/factory my-web-app                                      # interactive session
+#   bin/factory my-web-app -p "/fix-bug Invite email link 404s"   # one-shot
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 
 if [ $# -lt 1 ]; then
-  echo "usage: factory <path-to-target-repo> [extra claude args...]" >&2
+  echo "usage: factory <project-name|path> [extra claude args...]" >&2
   exit 1
 fi
 
-repo="$(cd "$1" && pwd)"; shift
+line="$("$here/bin/project" resolve "$1")" || exit 1
+repo="${line#*$'\t'}"; shift
 
 if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
   echo "factory: $repo is not a git repository" >&2

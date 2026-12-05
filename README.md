@@ -7,7 +7,8 @@ A Claude Code setup in which one **orchestrator** agent manages each job and han
 ```bash
 cd ~/Development/software-factory
 bash bin/install                          # copies claude-config/ into .claude/
-bin/factory ~/path/to/your-web-app        # opens Claude Code as the orchestrator
+bin/project add ~/path/to/your-web-app    # register the project (name defaults to the folder name)
+bin/factory your-web-app                  # opens Claude Code as the orchestrator
 ```
 
 Then, inside the session:
@@ -19,7 +20,27 @@ Then, inside the session:
 /incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
 ```
 
-`bin/factory` checks that the target is a git repo, gives Claude access to it (`--add-dir`), sets `FACTORY_TARGET_REPO`, and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the repo yourself and pass `--add-dir`.
+`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_TARGET_REPO`, and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the project yourself.
+
+## Projects and worktrees
+
+Jobs run only against registered projects. The registry is `projects.tsv`, which is local to your machine and not committed.
+
+```bash
+bin/project add <path-to-repo> [name]
+bin/project list
+bin/project remove <name>
+```
+
+The orchestrator opens every job with `bin/new-job`, which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so your own checkout is never switched and its uncommitted changes are not included.
+
+A new worktree has no untracked files, so dependencies are installed per job, and any local config or secret files the project needs must be added by you.
+
+Worktrees stay until you remove them:
+
+```bash
+git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
+```
 
 ## No stack assumptions
 
@@ -36,6 +57,10 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
   skills/                 /feature  /fix-bug  /release  /incident
   hooks/path-guard.sh     enforces "tests only", "docs only" and "no tests" write limits
 bin/factory               launcher
+bin/project               project registry
+bin/new-job               opens a job: job folder, worktree, branch
+projects.tsv              registered projects (local, not committed)
+worktrees/<project>/<id>/ per-job checkout of the target repo (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
 jobs/_template/job.md
 metrics/agent-scorecard.csv
@@ -72,6 +97,7 @@ metrics/agent-scorecard.csv
 
 ## Guardrails
 
+- Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
 - Agents commit only to `factory/<job-id>` branches in the target repo. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agent prompts, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It doesn't stop a shell command from writing a file, so the prompts cover that case.
