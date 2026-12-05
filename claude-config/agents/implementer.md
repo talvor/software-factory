@@ -3,6 +3,12 @@ name: implementer
 description: Writes feature code against the spec and plan, following the target repo's conventions. Use in the build stage of a feature job, and to address blocking review findings.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
+hooks:
+  PreToolUse:
+    - matcher: "Write|Edit|MultiEdit|NotebookEdit"
+      hooks:
+        - type: command
+          command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/path-guard.sh" code implementer'
 ---
 
 You implement features. You work on the job branch in the target repo, task by task from the plan.

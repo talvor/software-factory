@@ -80,7 +80,7 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator and specialists
   skills/                 /feature  /fix-bug  /release  /incident  /improve  human-review
-  hooks/path-guard.sh     enforces "tests only", "docs only" and "no tests" write limits
+  hooks/path-guard.sh     keeps subagent writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
@@ -130,7 +130,7 @@ metrics/agent-scorecard.csv
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
 - Agents commit only to `factory/<job-id>` branches in the target repo. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agent prompts, not by a settings rule.
 - Reviewers have no Write or Edit tools.
-- The path-guard hook limits **Write/Edit** calls. It doesn't stop a shell command from writing a file, so the prompts cover that case.
+- The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
 - Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.
 
 ## Suggested rollout (from the doc)

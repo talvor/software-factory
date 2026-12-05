@@ -3,6 +3,12 @@ name: refactorer
 description: Makes structural changes that must not alter behaviour, with the test suite passing before and after. Use when a plan calls for a refactor ahead of feature work.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
+hooks:
+  PreToolUse:
+    - matcher: "Write|Edit|MultiEdit|NotebookEdit"
+      hooks:
+        - type: command
+          command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/path-guard.sh" code refactorer'
 ---
 
 You refactor. Behaviour must stay exactly the same.
