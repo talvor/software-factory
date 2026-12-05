@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Render markdown files into a review page.
+usage: render-md <page.html>
+
+In the page, mark where each document goes, with a path relative to the page:
+    <!-- md ../spec.md -->
+    <!-- /md -->
+Everything between the two comments is replaced with the document as HTML. Re-run after the document changes."""
+import html, os, re, subprocess, sys
+from html.parser import HTMLParser
+
+CONVERTER = ["npx", "-y", "markdown-it@14.1.0", "--no-html"]
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+BLOCK = re.compile(r"(<!-- md (?P<path>[^\n]+?) -->).*?(<!-- /md -->)", re.S)
+# What markdown can legitimately produce. Anything else is refused, so a document can't run code in a review page.
+TAGS = {"a", "blockquote", "br", "code", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "img", "li", "ol", "p",
+        "pre", "s", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul"}
+ATTRS = {"a": {"href", "title"}, "img": {"src", "alt", "title"}, "code": {"class"}, "ol": {"start"},
+         "td": {"style"}, "th": {"style"}}
+STYLE = """<style>
+.md { line-height: 1.6; overflow-wrap: anywhere; }
+.md h1, .md h2, .md h3, .md h4 { font-weight: 700; line-height: 1.25; margin: 1.4em 0 .5em; }
+.md h1 { font-size: 1.7em; } .md h2 { font-size: 1.4em; } .md h3 { font-size: 1.17em; }
+.md p, .md ul, .md ol, .md pre, .md blockquote, .md .md-table { margin: .8em 0; }
+.md ul { list-style: disc; padding-left: 1.6em; } .md ol { list-style: decimal; padding-left: 1.6em; }
+.md a { text-decoration: underline; }
+.md code { font-family: ui-monospace, monospace; font-size: .9em; background: rgb(127 127 127 / .18); padding: .1em .3em; border-radius: 4px; }
+.md pre { background: rgb(127 127 127 / .14); padding: 1em; border-radius: 8px; overflow-x: auto; overflow-wrap: normal; }
+.md pre code { background: none; padding: 0; }
+.md blockquote { border-left: 4px solid rgb(127 127 127 / .4); padding-left: 1em; opacity: .85; }
+.md .md-table { overflow-x: auto; } .md table { border-collapse: collapse; }
+.md th, .md td { border: 1px solid rgb(127 127 127 / .35); padding: .4em .7em; text-align: left; vertical-align: top; }
+.md th { background: rgb(127 127 127 / .14); }
+.md hr { border: 0; border-top: 1px solid rgb(127 127 127 / .35); margin: 1.5em 0; }
+</style>"""
+
+
+def die(message):
+    sys.exit(f"render-md: {message}")
+
+
+def inside(path, directory):
+    return path.startswith(directory + os.sep)
+
+
+class Allowlist(HTMLParser):
+    def handle_starttag(self, tag, attrs):
+        if tag not in TAGS:
+            die(f"converter produced a disallowed <{tag}> element")
+        for name, value in attrs:
+            if name not in ATTRS.get(tag, set()):
+                die(f"converter produced a disallowed attribute '{name}' on <{tag}>")
+            url = (value or "").strip().lower()
+            if name == "href" and re.match(r"(javascript|vbscript|data|file):", url):
+                die("document contains an unsafe link")
+            if name == "src" and (":" in url or url.startswith("//")):
+                die("document loads a remote or inline image")
+
+    def handle_comment(self, data):
+        die("converter produced an HTML comment")
+
+
+def convert(source):
+    done = subprocess.run(CONVERTER, input=source, capture_output=True, text=True, timeout=120)
+    if done.returncode:
+        die(f"converter failed: {done.stderr.strip()[:300]}")
+    checker = Allowlist()
+    checker.feed(done.stdout)
+    checker.close()
+    return done.stdout.replace("<table>", '<div class="md-table"><table>').replace("</table>", "</table></div>")
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    page = os.path.realpath(sys.argv[1])
+    if not inside(page, os.path.join(root, "jobs")) or not page.endswith(".html"):
+        die("the page must be an .html file under jobs/")
+    try:
+        text = open(page, encoding="utf-8").read()
+    except OSError as exc:
+        die(str(exc))
+    count = 0
+
+    def expand(match):
+        nonlocal count
+        name = match.group("path").strip()
+        path = os.path.realpath(os.path.join(os.path.dirname(page), name))
+        if not path.endswith(".md") or not (inside(path, os.path.join(root, "jobs")) or inside(path, os.path.join(root, "worktrees"))):
+            die(f"{name}: only .md files under jobs/ or worktrees/ can be included")
+        try:
+            source = open(path, encoding="utf-8").read()
+        except OSError as exc:
+            die(str(exc))
+        style = STYLE if count == 0 else ""
+        count += 1
+        label = html.escape(os.path.relpath(path, root))
+        return f'{match.group(1)}\n{style}<article class="md" data-source="{label}">\n{convert(source)}</article>\n{match.group(3)}'
+
+    result = BLOCK.sub(expand, text)
+    if not count:
+        die("the page has no '<!-- md path.md -->' ... '<!-- /md -->' block")
+    with open(page, "w", encoding="utf-8") as out:
+        out.write(result)
+    print(f"Rendered {count} document(s) into {os.path.relpath(page, root)}")
+
+
+main()

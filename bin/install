@@ -12,7 +12,7 @@ cp -R claude-config/. .claude/
 version="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 [ -z "$(git status --porcelain -- CLAUDE.md claude-config 2>/dev/null)" ] || version="$version-dirty"
 echo "$version" > .claude/VERSION
-chmod +x bin/factory bin/project bin/new-job bin/lavish bin/observe-event bin/factory-check bin/assess bin/improve .claude/hooks/path-guard.sh
+chmod +x bin/factory bin/project bin/new-job bin/lavish bin/render-md bin/observe-event bin/factory-check bin/assess bin/improve .claude/hooks/path-guard.sh
 echo "Installed $(ls .claude/agents | wc -l | tr -d ' ') agents and $(ls .claude/skills | wc -l | tr -d ' ') skills into $here/.claude"
 echo "Register a project with: bin/project add <path-to-repo>"
 echo "Then start with: bin/factory <project-name>"

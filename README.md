@@ -48,6 +48,8 @@ When the factory needs an answer from you, or a document reviewed, the orchestra
 
 All calls go through `bin/lavish`, which needs Node (`npx`), pins the `lavish-axi` version (override with `LAVISH_AXI_VERSION`), turns its telemetry off, and refuses `share`, which would publish a page to a third-party host.
 
+Markdown documents are shown as formatted HTML: `bin/render-md <page.html>` fills each `<!-- md ../spec.md -->` … `<!-- /md -->` block in a page, using a pinned `markdown-it` through `npx`. Raw HTML in a document is not passed through.
+
 ## Self-assessment
 
 The factory grades its own work and proposes fixes to its own instructions. You decide whether they apply.
@@ -85,6 +87,7 @@ bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                questions and document reviews in the browser
+bin/render-md             renders markdown documents into review pages
 bin/factory-check, assess, improve, observe-event   self-assessment
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job checkout of the target repo (not committed)
