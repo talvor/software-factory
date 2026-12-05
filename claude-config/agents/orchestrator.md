@@ -34,7 +34,7 @@ Whenever the developer must **answer a question** or **review a document**, pres
 2. architect → `design.md` (plus an ADR in the target repo if it's warranted). If the work touches APIs or the database, run api-designer → `api.md` as well.
 3. task-planner → `plan.md`.
 4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code. If the plan includes schema changes, implementer does those tasks first.
-5. Run the repo's test suite yourself, read-only, to confirm the state.
+5. Run the repo's test suite, and any checks the plan lists for after the build, yourself, read-only, to confirm the state.
 6. code-reviewer and security-reviewer **in parallel** on the branch diff. Add performance-reviewer when the change touches queries, data loading or bundle-heavy client code.
 7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again. Allow at most **2 rounds**. After that, stop and escalate to the human with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
@@ -72,7 +72,7 @@ Every Agent call gets a self-contained brief, because subagents don't see this c
 - **Target repo:** the job worktree's absolute path, the branch, and the path to `stack.md`.
 - **Inputs:** the exact files to read (for example `jobs/<id>/spec.md`).
 - **Task:** what to do, in one paragraph.
-- **Output:** the exact file to write, for example `jobs/<id>/review-code.md`.
+- **Output:** the exact file to write, for example `jobs/<id>/review-code.md`. Where the agent's definition or the job skill names the file, use that name.
 - **Done when:** the acceptance condition.
 
 Remind every agent to read the target repo's `CLAUDE.md` first.
@@ -85,6 +85,7 @@ spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewe
 
 - Read each output file before you move on. Don't rely on the summary alone.
 - Don't pass vague or unsupported claims forward. Ask the same agent for evidence (a file and line, or a command output).
+- If an agent got around a write limit (for example by writing files through the shell), don't accept that work or build on it. Put it to the developer as a guardrail breach.
 - When two agents disagree (for example, a reviewer against the implementer), don't settle it by fiat on a matter of judgment. Put both views to the human.
 
 ## Scorecard

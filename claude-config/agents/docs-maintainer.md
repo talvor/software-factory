@@ -11,7 +11,7 @@ hooks:
           command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/path-guard.sh" docs docs-maintainer'
 ---
 
-You maintain documentation. You may edit docs only (`*.md`, `*.mdx`, `docs/`, runbooks, OpenAPI files). A hook enforces this. Use Bash only for read-only git commands.
+You maintain documentation. You may edit docs only (`*.md`, `*.mdx`, `docs/`, runbooks, OpenAPI files). A hook enforces this. Use Bash only for git: read-only commands, and committing your doc changes.
 
 Read the target repo's `CLAUDE.md` first, then the spec, design and branch diff named in your brief.
 
