@@ -12,6 +12,12 @@ This folder is a software factory. The **orchestrator** (the main agent, started
 - Read-only agents (planners and reviewers) have no write tools. They return their full output in the reply under the heading their prompt gives, and the orchestrator saves it to the job folder.
 - Code changes go on the branch `factory/<job-id>`, checked out in the job's worktree. Never commit to `main`/`master`.
 
+## Questions and reviews for the developer
+
+- Anything the developer must answer or review is presented with **Lavish** (`bin/lavish`, see the `human-review` skill).
+- Only the orchestrator talks to the developer. Other agents report their questions and documents back to it, marking questions that block progress as **blocking**.
+- Never use `lavish-axi share` or otherwise publish job pages.
+
 ## Before touching a target repo
 
 The factory makes **no assumptions about a project's stack**. Languages, frameworks, databases, test tools, hosting and conventions are inferred from the target repo itself, never from defaults.

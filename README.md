@@ -42,6 +42,12 @@ Worktrees stay until you remove them:
 git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
 ```
 
+## Questions and reviews (Lavish)
+
+When the factory needs an answer from you, or a document reviewed, the orchestrator builds an HTML page and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the orchestrator picks up your feedback. Pages are saved in `jobs/<id>/review/`.
+
+All calls go through `bin/lavish`, which needs Node (`npx`), pins the `lavish-axi` version (override with `LAVISH_AXI_VERSION`), turns its telemetry off, and refuses `share`, which would publish a page to a third-party host.
+
 ## No stack assumptions
 
 The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the target repo and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the repo's own `CLAUDE.md`.
@@ -54,11 +60,12 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator + 16 specialists
-  skills/                 /feature  /fix-bug  /release  /incident
+  skills/                 /feature  /fix-bug  /release  /incident  human-review
   hooks/path-guard.sh     enforces "tests only", "docs only" and "no tests" write limits
 bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
+bin/lavish                questions and document reviews in the browser
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job checkout of the target repo (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes

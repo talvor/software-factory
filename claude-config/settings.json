@@ -16,7 +16,9 @@
       "Read(**/.env.development)",
       "Bash(git push --force *)",
       "Bash(git push -f *)",
-      "Bash(git reset --hard *)"
+      "Bash(git reset --hard *)",
+      "Bash(bin/lavish share *)",
+      "Bash(npx *lavish-axi* share *)"
     ]
   }
 }

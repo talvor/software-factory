@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Run Lavish Editor (lavish-axi), which presents HTML pages to the developer for answers and review.
+#   bin/lavish <page.html>          open or resume a review session
+#   bin/lavish poll <page.html>     wait for the developer's feedback
+# The version is pinned and telemetry is off. `share` is refused: it publishes pages to a third-party host.
+set -euo pipefail
+
+if [ "${1:-}" = "share" ]; then
+  echo "lavish: 'share' is disabled in the factory; job pages must stay on this machine" >&2
+  exit 1
+fi
+
+export LAVISH_AXI_TELEMETRY=0
+exec npx -y "lavish-axi@${LAVISH_AXI_VERSION:-0.1.100}" "$@"
