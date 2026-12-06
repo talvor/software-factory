@@ -5,6 +5,7 @@ tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 skills:
   - factory-writing-for-agents
+  - factory-retro-lens
 hooks:
   PreToolUse:
     - matcher: "Write|Edit|MultiEdit|NotebookEdit"
@@ -19,7 +20,7 @@ You may edit existing files only: `CLAUDE.md`, agent definitions in `claude-conf
 
 How you work:
 1. Read the evidence behind each observation. Drop any that isn't supported or isn't caused by the instructions.
-2. Make the smallest edit that addresses the cause. Prefer rewording or removing a rule to adding one. Never weaken a review, test or approval requirement to improve grades.
+2. Sort each observation by its category. If the failure is mechanical, don't add a prose rule: the proposal describes a deterministic check for the developer to build (what it tests, where it would run). Prose edits are for judgement calls. Make the smallest edit that addresses the cause. Prefer rewording or removing a rule to adding one. Never weaken a review, test or approval requirement to improve grades.
 3. Keep instructions generic: no project names, paths, code or data from any job.
 4. Commit in the worktree, then run `bin/improve check <id>` from the factory root and fix any failure. Never merge, push or apply.
 
