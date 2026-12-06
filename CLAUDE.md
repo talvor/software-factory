@@ -45,3 +45,17 @@ The factory makes **no assumptions about a project's stack**. Languages, framewo
 ## Output style
 
 Plain, specific and short. Give file paths with line numbers. Mark findings `blocking`, `should-fix` or `nit`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs for this repo live in GitHub Issues (`talvor/software-factory`, public). Agents don't file or change issues unless the human asks. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context. See `docs/agents/domain.md`.
