@@ -89,6 +89,8 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, assess, improve, observe-event   assessment
+bin/test                  runs term-check, config-check and script syntax checks on the factory itself
+bin/config-check          checks that agents, skills, hooks and settings agree with each other
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job worktree of the project (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
