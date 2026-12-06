@@ -5,7 +5,11 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
        assess report            average grade per agent and factory version
        assess report --version <v>
                                 per agent, jobs and average grade before and after factory version <v>
-                                (before = versions first graded earlier; "none" = no jobs on that side)"""
+                                (before = versions first graded earlier; "none" = no jobs on that side).
+                                Versions are ordered by the earliest date a grade was recorded for them,
+                                at day resolution: it fails if <v> shares that date with another version,
+                                grades with version "unknown" are left out, and re-grading an old job
+                                stamps today's date and can move that version's date later."""
 import csv, datetime, os, re, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -60,18 +64,24 @@ def report():
         print(f"{agent} | {version} | {len({r['job_id'] for r in rows})} | {avg:.2f} | {fails} | {min(r['date'] for r in rows)}")
 
 def compare(version):
-    rows = load()
+    all_rows = load()
+    rows = [r for r in all_rows if r["factory_version"] != "unknown"]
+    skipped = len(all_rows) - len(rows)
     first = {}  # versions are ordered by the date they were first graded; "before" is every earlier one
     for r in rows:
         first[r["factory_version"]] = min(first.get(r["factory_version"], r["date"]), r["date"])
-    order = sorted(first, key=lambda v: first[v])
     if version not in first:
         sys.exit(f"assess: no grades recorded for factory version {version}")
-    after_versions = set(order[order.index(version):])
+    tied = sorted(v for v in first if first[v] == first[version])
+    if len(tied) > 1:
+        sys.exit(f"assess: cannot order factory versions {', '.join(tied)}: all first graded on {first[version]}")
+    after_versions = {v for v in first if first[v] >= first[version]}
     sides = {}
     for r in rows:
         side = 1 if r["factory_version"] in after_versions else 0
         sides.setdefault(r["agent"], ([], []))[side].append(r)
+    if skipped:
+        print(f"Left out {skipped} grades with factory version unknown (they cannot be ordered).")
     def cell(group):
         if not group:
             return "0 | none"

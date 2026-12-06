@@ -59,6 +59,19 @@ case("no zero for missing side", not any("0.00" in l for l in got), out)
 code, out = run(ROWS, "report", "--version", "nope")
 case("unknown version rejected", code != 0 and "nope" in out, out)
 
+TIED = ROWS + ["2026-01-05,j4,v3,builder,1,fail,n"]
+code, out = run(TIED, "report", "--version", "v2")
+case("same-day tie rejected naming both versions", code != 0 and "v2" in out and "v3" in out and "before_jobs" not in out, out)
+code, out = run(TIED, "report", "--version", "v1")
+case("untied version still compares", code == 0 and "before_jobs" in out, out)
+
+UNKNOWN = ROWS + ["2026-01-03,j5,unknown,builder,1,fail,n"]
+code, out = run(UNKNOWN, "report", "--version", "v2")
+got = lines(out)
+case("unknown left out and said so", code == 0 and "unknown" in got[0] and "builder | 1 | 4.00 | 0 | none" in got, out)
+code, out = run(UNKNOWN, "report", "--version", "unknown")
+case("unknown cannot be chosen", code != 0, out)
+
 code, out = run(ROWS, "report", "--version")
 case("missing version argument", code != 0, out)
 
