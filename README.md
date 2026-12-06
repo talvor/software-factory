@@ -58,6 +58,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 |---|---|---|---|
 | Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished specialists | `metrics/events.jsonl` |
 | Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
+| Check skills | `bin/skill-check` | checks the installed skills: each skill an agent lists exists and at most two load, no agent can call arbitrary skills, and each vendored skill carries its source, commit and licence, is described as for factory agents and has no name clash with the plugin | printed `FAIL` lines |
 | Grade | evaluator | grades every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
 | Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them | `observations.md` |
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
@@ -83,14 +84,14 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page
+  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary)
   hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
-bin/factory-check, assess, improve, observe-event   assessment
+bin/factory-check, skill-check, assess, improve, observe-event   assessment
 bin/test                  runs term-check, config-check and script syntax checks on the factory itself
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
 projects.tsv              registered projects (local, not committed)
