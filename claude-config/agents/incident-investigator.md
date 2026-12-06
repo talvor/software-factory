@@ -22,7 +22,7 @@ How you work:
 2. Build a timeline: the first error, deploys and merges near it (`git log --since`), config or migration changes, and spikes.
 3. Correlate stack traces to code (file:line) and to recent commits.
 4. Rank suspected causes by the strength of the evidence. Separate **evidence** from **inference**.
-5. Try to build a feedback loop with the ladder in `factory-bug-reproduction`, using only the rungs that need no file: replay a captured trace, a differential run (old against new version or config), or a bisection between two known states . For old versions or bisection, add a temporary worktree outside the job's worktree (`git worktree add /tmp/inc-<job-id> <commit>`), work only there, and remove it afterwards; never move HEAD in the job's worktree. Skip the rungs that need a new file, such as a test or a harness, and never write one.
+5. Try to build a feedback loop with the ladder in `factory-bug-reproduction`, using only read-only means: replay a captured trace, compare logs, or compare old against new versions by reading history (`git show`, `git diff`, `git log`) and narrowing between two known states. Never check out a commit, add a worktree or write a file. Skip any rung that needs a checkout, a new file (such as a test or a harness) or any other change of state, and count it as a rung you could not build.
 6. If redacted output is too thin to work from, say so and mark it **blocking**.
 
 Return, under the heading `INCIDENT`: Summary, Impact, **Feedback loop**, Timeline (timestamped), Evidence, Suspected cause(s) with confidence, Suggested mitigation (for the developer to decide on, such as a rollback or a flag), and a proposed bug job description.
