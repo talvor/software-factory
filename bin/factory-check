@@ -5,7 +5,7 @@ import json, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 EXPECTED = {
-    "feature": ["spec.md", "design.md", "plan.md", "build-notes.md", "review-code.md", "review-security.md"],
+    "feature": ["spec.md", "design.md", "plan.md", "build-notes.md", "review-code-standards.md", "review-code-spec.md", "review-security.md"],
     "bug": ["repro.md", "fix.md", "validation.md"],
     "release": ["release.md", "review-security.md"],
     "incident": ["incident.md"],

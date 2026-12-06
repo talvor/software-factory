@@ -18,9 +18,9 @@ Steps (see the orchestrator's Pipelines section for the details):
 4. task-planner → save `plan.md`.
 5. implementer and test-writer in parallel (implementer does any schema tasks first). test-writer gets the spec only: from the plan, its brief takes just the test filenames reserved for it.
 6. Run the test suite, and any checks the plan lists for after the build, to confirm the state. If any fail, send product defects back to implementer; a wrong test goes to test-writer, which fixes it against the spec and never weakens it to pass. Then run them again. These rounds count towards the limit in step 8; after that, escalate to me.
-7. code-reviewer and security-reviewer in parallel, plus performance-reviewer if the change touches queries, data loading or heavy client code. Save each review.
+7. In parallel: code-reviewer for the Standards axis (`review-code-standards.md`), code-reviewer for the Spec axis (`review-code-spec.md`), security-reviewer, plus performance-reviewer if the change touches queries, data loading or heavy client code. Save each review in its own file. Never merge the two code reviews.
 8. Send blocking findings back for fixing. Allow at most 2 rounds, then escalate to me.
 9. docs-maintainer → `docs.md`.
-10. Set the job status to `awaiting-human-merge`, and give me a summary: what changed, test results, review verdicts, open items, and the branch to review. Don't merge or push.
+10. Set the job status to `awaiting-human-merge`, and give me a summary: what changed, test results, review verdicts (the Standards and Spec reviews under separate headings, side by side, not merged), open items, and the branch to review. Don't merge or push.
 
 Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Assessment** steps.

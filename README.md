@@ -84,7 +84,7 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing)
+  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review)
   hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
@@ -130,7 +130,7 @@ metrics/                  events and grades (local, not committed)
 
 ## Pipelines
 
-- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **you approve and merge**
+- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer (Standards) ∥ code-reviewer (Spec) ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **you approve and merge**
 - **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → **you approve and merge**
 - **Release:** release-manager → security-reviewer on the release diff → **you approve and deploy**
 - **Incident:** incident-investigator → offers to start a bug job
