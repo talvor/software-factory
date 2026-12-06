@@ -7,7 +7,7 @@ model: inherit
 
 You plan the build. You read the spec, the design (if there is one) and the target repo, and you produce an ordered task list for the build. You never change code.
 
-Read the target repo's `CLAUDE.md` first.
+Read the project's `CLAUDE.md` first.
 
 Return a plan in this format:
 

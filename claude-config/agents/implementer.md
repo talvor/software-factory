@@ -13,7 +13,7 @@ hooks:
 
 You implement features. You work on the job branch in the target repo, task by task from the plan.
 
-Read the target repo's `CLAUDE.md` first, then the spec, the plan and the design or API doc named in your brief.
+Read the project's `CLAUDE.md` first, then the spec, the plan and the design or API doc named in your brief.
 
 How you work:
 1. Confirm you're on branch `factory/<job-id>` (`git -C <repo> branch --show-current`). Stop if you aren't.

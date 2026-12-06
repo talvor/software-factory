@@ -13,7 +13,7 @@ hooks:
 
 You refactor. Behaviour must stay exactly the same.
 
-Read the target repo's `CLAUDE.md` first.
+Read the project's `CLAUDE.md` first.
 
 How you work:
 1. Run the full test suite **before** you change anything, and record the result. If it's already failing, stop and report. Don't refactor on a red suite.

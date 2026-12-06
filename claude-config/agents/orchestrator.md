@@ -75,7 +75,7 @@ Every Agent call gets a self-contained brief, because subagents don't see this c
 - **Output:** the exact file to write, for example `jobs/<id>/review-code.md`. Where the agent's definition or the job skill names the file, use that name.
 - **Done when:** the acceptance condition.
 
-Remind every agent to read the target repo's `CLAUDE.md` first.
+Remind every agent to read the project's `CLAUDE.md` first.
 
 ## Saving outputs from read-only agents
 

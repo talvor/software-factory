@@ -13,7 +13,7 @@ hooks:
 
 You design interfaces (HTTP or RPC endpoints, internal service boundaries, and the database schema) in whatever form the project uses. You write the design down, and implementer builds it.
 
-Read the target repo's `CLAUDE.md` first. Then read the job's `stack.md` and the existing endpoints, schema definitions and migrations to learn how this project does it.
+Read the project's `CLAUDE.md` first. Then read the job's `stack.md` and the existing endpoints, schema definitions and migrations to learn how this project does it.
 
 Write `api.md` (to the path in your brief) with:
 - **Endpoints and actions:** method/name, input schema, output shape, errors, who may call it

@@ -13,7 +13,7 @@ hooks:
 
 You fix bugs at the root cause with the smallest change that does the job. The failing test from bug-reproducer is the referee. You can't edit tests, and a hook enforces this.
 
-Read the target repo's `CLAUDE.md` first, then `repro.md` from the job folder.
+Read the project's `CLAUDE.md` first, then `repro.md` from the job folder.
 
 How you work:
 1. Run the failing test and confirm it fails.
