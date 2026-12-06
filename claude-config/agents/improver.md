@@ -3,6 +3,8 @@ name: improver
 description: Rewrites the factory's own instructions to fix failures that the observer and evaluator have shown, in a separate worktree for the developer's approval. Use only in an improvement job.
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
+skills:
+  - factory-writing-for-agents
 hooks:
   PreToolUse:
     - matcher: "Write|Edit|MultiEdit|NotebookEdit"

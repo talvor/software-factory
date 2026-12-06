@@ -10,6 +10,8 @@ import datetime, os, re, subprocess, sys
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOCKED_AGENTS = {"evaluator", "observer", "improver"}  # the factory may not rewrite its own judges
 EDITABLE = re.compile(r"CLAUDE\.md|claude-config/agents/([\w-]+)\.md|claude-config/skills/(feature|fix-bug|release|incident)/SKILL\.md")
+WORKFLOW_SKILLS = {"feature", "fix-bug", "improve", "incident", "release", "decision-page"}  # same set as bin/skill-check; any other skill is vendored
+SKILL_PATH = re.compile(r"claude-config/skills/([\w-]+)/.*")
 LOCKED_SECTIONS = {
     "CLAUDE.md": ["Guardrails (always apply)", "Questions and approvals for the developer", "Assessment"],
     "claude-config/agents/orchestrator.md": ["Talking to the developer", "Assessment", "Hard rules"],
@@ -37,6 +39,18 @@ def frontmatter(text):
     found = re.match(r"---\n.*?\n---\n", text, re.S)
     return found.group(0) if found else ""
 
+def skill_list(text):
+    """The `skills:` entry of the frontmatter: its line and any '- item' lines under it."""
+    lines, kept = frontmatter(text).splitlines(), []
+    for number, line in enumerate(lines):
+        if re.match(r"skills\s*:", line):
+            kept = [line.strip()]
+            for item in lines[number + 1:]:
+                if not re.match(r"\s+-\s*\S", item):
+                    break
+                kept.append(item.strip())
+    return kept
+
 def project_terms():
     try:
         rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(root, "projects.tsv"))]
@@ -60,6 +74,10 @@ def problems(job_id):
     for line in raw:
         meta, path = line.split("\t", 1)
         old_mode, new_mode, _, _, state = meta.lstrip(":").split()
+        skill = SKILL_PATH.fullmatch(path)
+        if skill and skill.group(1) not in WORKFLOW_SKILLS:
+            found.append(f"{path}: vendored skills are locked, so the factory cannot widen what its agents read")
+            continue
         match = EDITABLE.fullmatch(path)
         if state != "M" or old_mode != new_mode or not match:
             found.append(f"{path}: only edits to existing instruction files are allowed")
@@ -68,6 +86,8 @@ def problems(job_id):
             found.append(f"{path}: the factory's judges and improver are locked")
             continue
         old, new = git(root, "show", f"{base}:{path}"), git(root, "show", f"{branch}:{path}")
+        if skill_list(old) != skill_list(new):
+            found.append(f"{path}: an agent's skill list is locked, so the factory cannot widen what its agents read")
         if frontmatter(old) != frontmatter(new):
             found.append(f"{path}: frontmatter (tools, hooks, model, description) is locked")
         for title in LOCKED_SECTIONS.get(path, []):
