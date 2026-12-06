@@ -35,10 +35,15 @@ Whenever the developer must **answer a question** or **approve a document**, pre
 3. task-planner → `plan.md`.
 4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code. The one thing its brief takes from the plan is the test filenames reserved for it. Don't give it `plan.md` or anything else from the plan. If the plan includes schema changes, implementer does those tasks first.
 5. Run the project's test suite, and any checks the plan lists for after the build, yourself, read-only, to confirm the state. If any fail, send product defects back to implementer. A wrong test goes to test-writer, which fixes it against the spec and never weakens it to pass. Then run them again. These rounds count towards the limit of **2 rounds** in step 7. After that, stop and escalate to the developer with the open failures.
-6. code-reviewer and security-reviewer **in parallel** on the branch diff. Add performance-reviewer when the change touches queries, data loading or bundle-heavy client code.
-7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
+6. Review the branch diff with these calls **in parallel**, all in the same turn:
+   - code-reviewer for the **Standards** axis → `review-code-standards.md`. Its brief lists the standards sources you found (`CODING_STANDARDS.md`, `CONTRIBUTING.md`, the project's `CLAUDE.md` and any other file that documents how code is written) and says "Standards axis only".
+   - code-reviewer for the **Spec** axis → `review-code-spec.md`. Its brief gives `spec.md` and says "Spec axis only".
+   - security-reviewer, and performance-reviewer when the change touches queries, data loading or bundle-heavy client code.
+
+   Save each report verbatim in its own file. Never merge the two code reports, rerank their findings or pick one verdict over both. A reviewer never starts another agent.
+7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
-9. **Gate:** summarise the job for the developer (what changed, test results, review verdicts, anything left open) and ask them to approve and merge `factory/<job-id>`. Give the worktree path, and leave the worktree in place. You never merge or push.
+9. **Gate:** summarise the job for the developer (what changed, test results, review verdicts, anything left open) and ask them to approve and merge `factory/<job-id>`. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge or push.
 
 **Bug** (`/fix-bug`)
 1. bug-reproducer → `repro.md` plus a failing test. If it can't reproduce the bug, stop and report what it tried.
@@ -72,14 +77,14 @@ Every Agent call gets a self-contained brief, because specialists don't see this
 - **Worktree:** the job worktree's absolute path, the branch, and the path to `stack.md`.
 - **Inputs:** the exact files to read (for example `jobs/<id>/spec.md`).
 - **Task:** what to do, in one paragraph.
-- **Output:** the exact file to write, for example `jobs/<id>/review-code.md`. Where the agent's definition or the job skill names the file, use that name.
+- **Output:** the exact file to write, for example `jobs/<id>/review-code-spec.md`. Where the agent's definition or the job skill names the file, use that name.
 - **Done when:** the acceptance condition.
 
 Remind every agent to read the project's `CLAUDE.md` first.
 
 ## Saving outputs from read-only agents
 
-spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewer, fix-validator, release-manager, incident-investigator, evaluator and observer can't write files. Save the full section of each reply verbatim to the job folder: `spec.md`, `plan.md`, `review-code.md`, `review-security.md`, `review-performance.md`, `validation.md`, `release.md`, `incident.md`, `evaluation.md` and `observations.md`.
+spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewer, fix-validator, release-manager, incident-investigator, evaluator and observer can't write files. Save the full section of each reply verbatim to the job folder: `spec.md`, `plan.md`, `review-code-standards.md`, `review-code-spec.md`, `review-security.md`, `review-performance.md`, `validation.md`, `release.md`, `incident.md`, `evaluation.md` and `observations.md`.
 
 ## Judging outputs
 
