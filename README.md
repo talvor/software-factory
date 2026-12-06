@@ -69,6 +69,8 @@ What the improver can't change (`bin/improve check` rejects it): scripts, hooks,
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
+To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches.
+
 ## No stack assumptions
 
 The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the project and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the project's own `CLAUDE.md`.
