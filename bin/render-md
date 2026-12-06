@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render markdown files into a review page.
+"""Render markdown files into a decision page.
 usage: render-md <page.html>
 
 In the page, mark where each document goes, with a path relative to the page:
@@ -12,7 +12,7 @@ from html.parser import HTMLParser
 CONVERTER = ["npx", "-y", "markdown-it@14.1.0", "--no-html"]
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BLOCK = re.compile(r"(<!-- md (?P<path>[^\n]+?) -->).*?(<!-- /md -->)", re.S)
-# What markdown can legitimately produce. Anything else is refused, so a document can't run code in a review page.
+# What markdown can legitimately produce. Anything else is refused, so a document can't run code in a decision page.
 TAGS = {"a", "blockquote", "br", "code", "em", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "img", "li", "ol", "p",
         "pre", "s", "strong", "table", "tbody", "td", "th", "thead", "tr", "ul"}
 ATTRS = {"a": {"href", "title"}, "img": {"src", "alt", "title"}, "code": {"class"}, "ol": {"start"},
