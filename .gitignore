@@ -10,6 +10,7 @@ worktrees/
 # Local assessment data: it can describe private projects.
 metrics/events.jsonl
 metrics/evaluations.csv
+metrics/agent-scorecard.csv
 
 # Generated from claude-config/ by bin/install.
 .claude/
