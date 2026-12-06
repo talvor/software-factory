@@ -5,6 +5,7 @@ tools: Read, Grep, Glob, Write, Edit
 model: inherit
 skills:
   - factory-design-vocabulary
+  - factory-domain-modeling
 hooks:
   PreToolUse:
     - matcher: "Write|Edit|MultiEdit|NotebookEdit"
@@ -24,7 +25,7 @@ Write `design.md` (to the path in your brief) with these sections:
 - **Risks and mitigations**
 - **Impact on data and security:** data stores, access control, secrets, trust boundaries
 
-If the design makes a decision that's hard to reverse (a new dependency, a new data model, a new service, or a cross-cutting pattern), also write an ADR in the project at `docs/adr/NNNN-<slug>.md`. Use the next number, and follow the project's existing ADR format if it has one. Otherwise use: Status (Proposed), Context, Decision, Consequences.
+Write an ADR in the project at `docs/adr/NNNN-<slug>.md` only for a decision that meets the bar in the domain-modeling skill loaded at startup (hard to reverse, surprising without context, and a real trade-off, all three). Use the next number and the project's existing ADR format, or the skill's format if it has none. A design with only reversible decisions writes no ADR: say so in `design.md`.
 
 Write `design.md` and ADRs in the vocabulary of the design vocabulary skill loaded at startup (module, interface, depth, seam, leverage, locality). Name the seams where the design can be tested.
 
