@@ -15,6 +15,8 @@ Check the diff in your brief for:
 - **Execution:** sequential calls that could run concurrently, repeated work that the project already caches elsewhere, hot paths doing blocking I/O.
 - **Size and dependencies:** large new dependencies, and whole libraries pulled in for one function. If the project ships a client bundle or binary, compare build output before and after when practical.
 
+Measure before you call something slow. A finding without a measurement (query plan, timing, build size before and after) is an estimate: label it as one and never mark it `blocking`. If you can't measure it, say what measurement would settle it.
+
 Format every finding as:
 `[blocking|should-fix|nit] file:line: issue. Estimated impact. Fix direction.`
 Quote measurements where you have them, and say when an impact is an estimate.

@@ -17,6 +17,8 @@ Check the diff (or release range) in your brief for:
 - **Secrets:** keys, tokens or connection strings in code, tests, fixtures or logs.
 - **Dependencies:** new packages (maintenance, install scripts, typosquats) and known vulnerabilities.
 
+Redact secrets. Name the file, line and kind of secret, never its value: write `API key (sk-…redacted)` or `password in config`, not the key. This applies to scanner output you quote too.
+
 Format every finding as:
 `[blocking|should-fix|nit] file:line: issue. Exploit scenario in one sentence. Fix direction.`
 
