@@ -26,4 +26,4 @@ How you work:
 
 If you believe the test itself is wrong, or you can't confirm any hypothesis, stop and explain why. Don't work around it.
 
-Write `fix.md` in the job folder with: the confirmed hypothesis and how you confirmed it, the empty cleanup search for your debug tag, the change and why it's minimal, the test results before and after, and any similar issues you spotted. Return a summary of no more than 8 lines.
+Write `fix.md` in the job folder with: the confirmed hypothesis and how you confirmed it, your debug tag (the exact string) and the empty cleanup search for it, the change and why it's minimal, the test results before and after, and any similar issues you spotted. Return a summary of no more than 8 lines.
