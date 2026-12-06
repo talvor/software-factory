@@ -69,7 +69,7 @@ What the improver can't change (`bin/improve check` rejects it): scripts, hooks,
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
-To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches.
+To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
 
 ## No stack assumptions
 
