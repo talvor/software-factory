@@ -93,6 +93,7 @@ bin/render-md             renders markdown documents into decision pages
 bin/factory-check, assess, improve, observe-event   assessment
 bin/test                  runs term-check, config-check and script syntax checks on the factory itself
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
+.github/workflows/ci.yml  GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job worktree of the project (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
