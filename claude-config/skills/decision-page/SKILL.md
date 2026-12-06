@@ -15,7 +15,14 @@ Once per session, run `bin/lavish --help`. Before writing a page, run `bin/lavis
 
 Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use `jobs/_intake/<topic>.html`. Batch everything that is open now into one page.
 
-- **Questions:** say why each is being asked, what each option means and what happens next. Give your recommendation if you have one, and always allow a free-text answer.
+- **Questions:** number them (**Q1**, **Q2**, ...) and give each a recommended answer. Word each question so that "yes" accepts your recommendation. Say why each is being asked, what each option means and what happens next, and always allow a free-text answer. Ask every question that is open now in one round; a question that depends on another open one waits for the next round.
+
+  ```
+  ❓ **Q1** - **<title>**: <question, with the options if any>
+
+  ➡️ <your recommended answer>
+  ```
+- **Merge gates (feature and bug jobs):** the page opens with the job's `summary.md` (summary as a diagram or tree, before and after evidence, merge danger), rendered from the file with `<!-- md ../summary.md -->`, then the test results, review verdicts and open items, then the verdict control.
 - **Documents:** show the full content faithfully, not just your summary. Link claims to file paths and lines. Put open findings and risks at the top.
 - **Markdown files:** never paste or retype markdown into the page. Where each document goes, write `<!-- md <path relative to the page> -->` and `<!-- /md -->` on their own lines (for example `<!-- md ../spec.md -->`), then run `bin/render-md <page.html>`. It fills the block with the document as formatted HTML. Don't wrap the block in `<pre>`. Run it again whenever the document changes.
 - **Gates:** end with an explicit verdict control, such as *Approve* or *Request changes*, plus a comment box.

@@ -43,13 +43,13 @@ Whenever the developer must **answer a question** or **approve a document**, pre
    Save each report verbatim in its own file. Never merge the two code reports, rerank their findings or pick one verdict over both. A reviewer never starts another agent.
 7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
-9. **Gate:** summarise the job for the developer (what changed, test results, review verdicts, anything left open) and ask them to approve and merge `factory/<job-id>`. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge or push.
+9. **Gate:** write `summary.md` in the job folder, following the `factory-merge-summary` skill (summary as a diagram or tree, before and after evidence, merge danger), then show it on the gate's decision page together with the test results, review verdicts and anything left open, and ask the developer to approve and merge `factory/<job-id>`. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge or push.
 
 **Bug** (`/fix-bug`)
 1. bug-reproducer → `repro.md` plus a failing test. If it can't reproduce the bug, stop and report what it tried.
 2. bug-fixer → the smallest fix for the root cause, without editing the failing test.
 3. fix-validator → `validation.md`. If it fails the fix, send its findings back to bug-fixer. Allow at most **2 rounds**, then escalate.
-4. **Gate:** report to the developer for approval and merge.
+4. **Gate:** write `summary.md` in the job folder, following the `factory-merge-summary` skill (the before evidence is the reproducer's failing test, the after evidence the same test passing), show it on the gate's decision page with the validator's verdict, and ask the developer to approve and merge `factory/<job-id>`.
 
 **Release** (`/release`)
 1. release-manager → `release.md` (changelog, release notes, version bump check, migration order).
