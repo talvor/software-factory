@@ -1,0 +1,2 @@
+commands:
+  test: bash bin/test

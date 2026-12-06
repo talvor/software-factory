@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Runs every check on the factory itself: term-check, config-check and a syntax check of the scripts.
+# usage: bin/test   (works from any directory; runs all steps even if one fails)
+set -u
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$root"
+export PYTHONDONTWRITEBYTECODE=1
+failed=()
+
+step() { local name="$1"; shift; echo "== $name"; "$@" || failed+=("$name"); }
+
+# bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree).
+syntax() {
+  local rc=0 f first py=()
+  for f in bin/* claude-config/hooks/*.sh; do
+    [ -f "$f" ] || continue
+    IFS= read -r first < "$f" || true
+    case "$first" in
+      '#!/usr/bin/env bash'*|'#!/bin/bash'*) bash -n "$f" || rc=1 ;;
+      '#!/usr/bin/env python3'*) py+=("$f") ;;
+      *) case "$f" in *.sh) bash -n "$f" || rc=1 ;; esac ;;
+    esac
+  done
+  if [ "${#py[@]}" -gt 0 ]; then
+    python3 -I -B -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' "${py[@]}" || rc=1
+  fi
+  return $rc
+}
+
+step term-check python3 -I -B "$root/bin/term-check"
+step config-check python3 -I -B "$root/bin/config-check"
+step syntax syntax
+
+if [ "${#failed[@]}" -eq 0 ]; then
+  echo "bin/test: OK"
+  exit 0
+fi
+list=""
+for n in "${failed[@]}"; do list="${list:+$list, }$n"; done
+echo "bin/test: FAILED ($list)"
+exit 1
