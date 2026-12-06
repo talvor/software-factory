@@ -70,7 +70,7 @@ What the improver can't change (`bin/improve check` rejects it): scripts, hooks,
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
-To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches.
+To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
 
 ## No stack assumptions
 
@@ -94,6 +94,7 @@ bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
 bin/test                  runs term-check, config-check and script syntax checks on the factory itself
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
+.github/workflows/ci.yml  GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
 projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job worktree of the project (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
