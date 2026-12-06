@@ -2,7 +2,10 @@
 """Keep the factory's grades.
 usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluation.md
                                 (a block tagged `scores`, used by older evaluations, is also accepted)
-       assess report            average grade per agent and factory version"""
+       assess report            average grade per agent and factory version
+       assess report --version <v>
+                                per agent, jobs and average grade before and after factory version <v>
+                                (before = versions first graded earlier; "none" = no jobs on that side)"""
 import csv, datetime, os, re, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -56,9 +59,32 @@ def report():
         fails = sum(r["verdict"] == "fail" for r in rows)
         print(f"{agent} | {version} | {len({r['job_id'] for r in rows})} | {avg:.2f} | {fails} | {min(r['date'] for r in rows)}")
 
+def compare(version):
+    rows = load()
+    first = {}  # versions are ordered by the date they were first graded; "before" is every earlier one
+    for r in rows:
+        first[r["factory_version"]] = min(first.get(r["factory_version"], r["date"]), r["date"])
+    order = sorted(first, key=lambda v: first[v])
+    if version not in first:
+        sys.exit(f"assess: no grades recorded for factory version {version}")
+    after_versions = set(order[order.index(version):])
+    sides = {}
+    for r in rows:
+        side = 1 if r["factory_version"] in after_versions else 0
+        sides.setdefault(r["agent"], ([], []))[side].append(r)
+    def cell(group):
+        if not group:
+            return "0 | none"
+        return f"{len({r['job_id'] for r in group})} | {sum(int(r['score']) for r in group) / len(group):.2f}"
+    print("agent | before_jobs | before_avg | after_jobs | after_avg")
+    for agent, (before, after) in sorted(sides.items()):
+        print(f"{agent} | {cell(before)} | {cell(after)}")
+
 if len(sys.argv) == 3 and sys.argv[1] == "record":
     record(sys.argv[2])
 elif sys.argv[1:] == ["report"]:
     report()
+elif len(sys.argv) == 4 and sys.argv[1:3] == ["report", "--version"]:
+    compare(sys.argv[3])
 else:
     sys.exit(__doc__)

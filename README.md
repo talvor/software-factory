@@ -64,7 +64,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
 | Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, reinstalls | merge commit |
 
-`bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
+`bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. `bin/assess report --version <v>` shows, per agent, the jobs and average grade before and after factory version `<v>` (an agent with no jobs on one side shows `none`). To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
 
 What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools, permissions or skills for an agent), every vendored skill, the evaluator, observer and improver definitions, and the guardrail, developer-question, assessment and hard-rule sections. It also rejects instructions that name a registered project.
 
