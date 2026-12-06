@@ -2,7 +2,7 @@
 
 - **Type:** feature | bug | release | incident
 - **Project:** <project-name>
-- **Target repo:** <repo-path>
+- **Project path:** <repo-path>
 - **Worktree:** <worktree-path>
 - **Branch:** <branch>
 - **Base:** <base>
@@ -12,9 +12,9 @@
 
 ## Request
 
-<the original request, ticket or bug report, verbatim>
+<the original request or bug report, verbatim>
 
-## Decisions by the human
+## Decisions by the developer
 
 - <date>: <question> → <answer>
 

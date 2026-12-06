@@ -1,6 +1,6 @@
 # Software Factory
 
-A Claude Code setup in which one **orchestrator** agent manages each job and hands every stage to a narrow specialist subagent. It's built from the *Domain Agents for a Software Factory* doc.
+A Claude Code setup in which one **orchestrator** agent manages each job and hands every stage to the specialist that owns it. It's built from the *Domain Agents for a Software Factory* doc. The terms used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Quick start
 
@@ -15,12 +15,12 @@ Then, inside the session:
 
 ```
 /feature Let workspace owners invite teammates by email
-/fix-bug Invite link returns 404 after the user signs up. Expected: lands on /workspace
+/fix-bug Invite link returns 404 after the invitee signs up. Expected: lands on /workspace
 /release
 /incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
 ```
 
-`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_TARGET_REPO`, and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the project yourself.
+`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the project yourself.
 
 ## Projects and worktrees
 
@@ -32,7 +32,7 @@ bin/project list
 bin/project remove <name>
 ```
 
-The orchestrator opens every job with `bin/new-job`, which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so your own checkout is never switched and its uncommitted changes are not included.
+The orchestrator opens every job with `bin/new-job`, which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so the project's main checkout is never switched and its uncommitted changes are not included.
 
 A new worktree has no untracked files, so dependencies are installed per job, and any local config or secret files the project needs must be added by you.
 
@@ -42,36 +42,36 @@ Worktrees stay until you remove them:
 git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
 ```
 
-## Questions and reviews (Lavish)
+## Questions and approvals (Lavish)
 
-When the factory needs an answer from you, or a document reviewed, the orchestrator builds an HTML page and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the orchestrator picks up your feedback. Pages are saved in `jobs/<id>/review/`.
+When the factory needs an answer from you, or a document approved, the orchestrator builds a decision page (HTML) and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the orchestrator picks up your feedback. Pages are saved in `jobs/<id>/review/`.
 
 All calls go through `bin/lavish`, which needs Node (`npx`), pins the `lavish-axi` version (override with `LAVISH_AXI_VERSION`), turns its telemetry off, and refuses `share`, which would publish a page to a third-party host.
 
 Markdown documents are shown as formatted HTML: `bin/render-md <page.html>` fills each `<!-- md ../spec.md -->` … `<!-- /md -->` block in a page, using a pinned `markdown-it` through `npx`. Raw HTML in a document is not passed through.
 
-## Self-assessment
+## Assessment
 
 The factory grades its own work and proposes fixes to its own instructions. You decide whether they apply.
 
 | Step | Who | What it does | Output |
 |---|---|---|---|
-| Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished subagents | `metrics/events.jsonl` |
+| Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished specialists | `metrics/events.jsonl` |
 | Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
-| Grade | evaluator | scores every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
+| Grade | evaluator | grades every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
 | Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them | `observations.md` |
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
 | Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, reinstalls | merge commit |
 
 `bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
 
-What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools or permissions), the evaluator, observer and improver prompts, the `human-review` skill, and the guardrail, developer-question, self-assessment and hard-rule sections. It also rejects instructions that name a registered project.
+What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools or permissions), the evaluator, observer and improver definitions, and the guardrail, developer-question, assessment and hard-rule sections. It also rejects instructions that name a registered project.
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
 ## No stack assumptions
 
-The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the target repo and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the repo's own `CLAUDE.md`.
+The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the project and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the project's own `CLAUDE.md`.
 
 ## Layout
 
@@ -81,19 +81,19 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  human-review
-  hooks/path-guard.sh     keeps subagent writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
+  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page
+  hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch
-bin/lavish                questions and document reviews in the browser
-bin/render-md             renders markdown documents into review pages
-bin/factory-check, assess, improve, observe-event   self-assessment
+bin/lavish                decision pages in the browser
+bin/render-md             renders markdown documents into decision pages
+bin/factory-check, assess, improve, observe-event   assessment
 projects.tsv              registered projects (local, not committed)
-worktrees/<project>/<id>/ per-job checkout of the target repo (not committed)
+worktrees/<project>/<id>/ per-job worktree of the project (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
 jobs/_template/job.md
-metrics/agent-scorecard.csv
+metrics/                  events and grades (local, not committed)
 ```
 
 ## The agents
@@ -117,21 +117,21 @@ metrics/agent-scorecard.csv
 | Release and ops | release-manager | Read, Bash for git | none |
 | | incident-investigator | Read-only (+ logging tools once connected) | none |
 | | docs-maintainer | Read, Edit | docs only (hook) |
-| Self-assessment | evaluator | Read-only, Bash | none |
+| Assessment | evaluator | Read-only, Bash | none |
 | | observer | Read-only, Bash | none |
 | | improver | Read, Edit, Bash | factory instructions in an improvement worktree (hook) |
 
 ## Pipelines
 
-- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **human merges**
-- **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → **human merges**
-- **Release:** release-manager → security-reviewer on the release diff → **human approves and deploys**
+- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **you approve and merge**
+- **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → **you approve and merge**
+- **Release:** release-manager → security-reviewer on the release diff → **you approve and deploy**
 - **Incident:** incident-investigator → offers to start a bug job
 
 ## Guardrails
 
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
-- Agents commit only to `factory/<job-id>` branches in the target repo. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agent prompts, not by a settings rule.
+- Agents commit only to `factory/<job-id>` branches in the job's worktree. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
 - Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.
@@ -142,9 +142,9 @@ Everything is installed, but trust it in this order: **code-reviewer** first (it
 
 ## Hooking up your tools
 
-- **Ticketing (Jira or Linear)** for spec-writer, and **an error tracker or log source** for incident-investigator: add the MCP server with `claude mcp add ...`, then add its tools to that agent's `tools:` line, or add `mcpServers:` to its frontmatter.
+- **An issue tracker (Jira or Linear)** for spec-writer, and **an error tracker or log source** for incident-investigator: add the MCP server with `claude mcp add ...`, then add its tools to that agent's `tools:` line, or add `mcpServers:` to its frontmatter.
 - **Models:** every agent uses `model: inherit`. To save cost, set `model: sonnet` on docs-maintainer, release-manager and task-planner.
 
 ## Keeping agents honest
 
-After each job, the orchestrator appends a row per agent to `metrics/agent-scorecard.csv` (findings, findings acted on, fix rounds). If a reviewer's findings keep being ignored, tighten its prompt or remove it.
+Every job's evaluation grades each agent, and `bin/assess report` shows the averages per agent and factory version. If a reviewer's findings keep being ignored, tighten its instructions or remove it.

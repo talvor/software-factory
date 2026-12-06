@@ -3,7 +3,7 @@
 usage: improve start <slug>    open an improvement job with its own worktree of the factory
        improve check <id>      verify the proposed change stays within what may be rewritten
        improve diff <id>       show the proposed change
-       improve apply <id>      HUMAN ONLY, from a terminal: merge the change and reinstall
+       improve apply <id>      DEVELOPER ONLY, from a terminal: merge the change and reinstall
        improve discard <id>    drop the proposal (its worktree and branch)"""
 import datetime, os, re, subprocess, sys
 
@@ -11,8 +11,8 @@ root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOCKED_AGENTS = {"evaluator", "observer", "improver"}  # the factory may not rewrite its own judges
 EDITABLE = re.compile(r"CLAUDE\.md|claude-config/agents/([\w-]+)\.md|claude-config/skills/(feature|fix-bug|release|incident)/SKILL\.md")
 LOCKED_SECTIONS = {
-    "CLAUDE.md": ["Guardrails (always apply)", "Questions and reviews for the developer", "Self-assessment"],
-    "claude-config/agents/orchestrator.md": ["Talking to the developer", "Self-assessment", "Hard rules"],
+    "CLAUDE.md": ["Guardrails (always apply)", "Questions and approvals for the developer", "Assessment"],
+    "claude-config/agents/orchestrator.md": ["Talking to the developer", "Assessment", "Hard rules"],
 }
 
 def die(message):
@@ -103,14 +103,14 @@ def start(slug):
     os.makedirs(job_dir)
     with open(os.path.join(job_dir, "job.md"), "w") as f:
         f.write(f"# Job: {job_id}\n\n- **Type:** improve\n- **Worktree:** {tree}\n- **Branch:** {branch}\n"
-                f"- **Status:** new\n\n## Decisions by the human\n\n## Log\n")
+                f"- **Status:** new\n\n## Decisions by the developer\n\n## Log\n")
     if git(root, "status", "--porcelain", "--", "CLAUDE.md", "claude-config"):
         print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
     print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
 
 def apply(job_id):
     if not sys.stdin.isatty():
-        die("apply must be run by a human in a terminal")
+        die("apply must be run by the developer in a terminal")
     verify(job_id)
     tree, branch = paths(job_id)
     if git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):

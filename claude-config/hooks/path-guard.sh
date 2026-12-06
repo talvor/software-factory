@@ -6,7 +6,7 @@
 #   docs      -> may write docs only, in a project job worktree      (architect, api-designer, docs-maintainer)
 #   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test)
 #   factory   -> the orchestrator may write only in jobs/ and metrics/ of the factory. This hook also runs
-#                on subagents' writes, which it leaves to the subagent's own hook.
+#                on specialists' writes, which it leaves to the specialist's own hook.
 #   instructions -> may write instruction files in a factory improvement worktree only (improver)
 # A project job worktree is <factory>/worktrees/<project>/<job-id>/..., where <project> is not .factory.
 # Any agent may always write inside the factory's jobs/ folder (its job output files).
@@ -68,7 +68,7 @@ case "$mode" in
     [ -n "$caller" ] && [ "$caller" != orchestrator ] && exit 0
     case "$path" in
       "$factory"/metrics/*|metrics/*) exit 0 ;;
-      *) block "the orchestrator delegates code changes to subagents" ;;
+      *) block "the orchestrator delegates code changes to specialists" ;;
     esac ;;
   *) exit 0 ;;
 esac

@@ -20,5 +20,6 @@ if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
 fi
 
 cd "$here"
-export FACTORY_TARGET_REPO="$repo"
+export FACTORY_PROJECT="$repo"
+export FACTORY_TARGET_REPO="$repo"  # old name, kept for now so nothing that still reads it breaks
 exec claude --agent orchestrator --add-dir "$repo" "$@"

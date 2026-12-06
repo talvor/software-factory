@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open a job for a registered project: job folder, git worktree and (for feature and bug jobs) branch.
 #   bin/new-job <feature|bug|release|incident> <slug> [--project <name|path>] [--base <ref>]
-# --project defaults to $FACTORY_TARGET_REPO. --base defaults to the project's default branch.
+# --project defaults to $FACTORY_PROJECT. --base defaults to the project's default branch.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -12,7 +12,7 @@ usage() { echo "usage: new-job <feature|bug|release|incident> <slug> [--project 
 
 [ $# -ge 2 ] || usage
 type="$1"; slug="$2"; shift 2
-project="${FACTORY_TARGET_REPO:-}"; base=""
+project="${FACTORY_PROJECT:-${FACTORY_TARGET_REPO:-}}"; base=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --project) [ $# -ge 2 ] || usage; project="$2"; shift 2 ;;
