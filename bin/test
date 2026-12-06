@@ -30,6 +30,7 @@ syntax() {
 step term-check python3 -I -B "$root/bin/term-check"
 step config-check python3 -I -B "$root/bin/config-check"
 step improve-test python3 -I -B "$root/bin/improve-test"
+step assess-test python3 -I -B "$root/bin/assess-test"
 step syntax syntax
 
 if [ "${#failed[@]}" -eq 0 ]; then
