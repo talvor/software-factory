@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, improve-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -29,6 +29,7 @@ syntax() {
 
 step term-check python3 -I -B "$root/bin/term-check"
 step config-check python3 -I -B "$root/bin/config-check"
+step improve-test python3 -I -B "$root/bin/improve-test"
 step syntax syntax
 
 if [ "${#failed[@]}" -eq 0 ]; then

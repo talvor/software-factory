@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Test `bin/improve check` against a throwaway copy of the factory.
+usage: improve-test        exit 1 if any case fails
+
+Each case opens an improvement job in a temporary git repo, makes one change, commits it and
+runs `improve check`. Proposals that widen an agent's inputs (skill list, vendored skill) must be
+rejected; ordinary instruction edits must pass. Writes only to a temporary directory."""
+import os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+AGENT = "---\nname: helper\ndescription: Helps.\ntools: Read\nmodel: inherit\n{extra}---\n\nYou help.\n"
+VENDORED = "---\nname: factory-vocab\ndescription: For factory agents. Words.\n---\n\nSource skill: x\n"
+WORKFLOW = "---\nname: feature\ndescription: Runs a feature.\n---\n\nStep one.\n"
+
+def run(repo, *cmd, check=True):
+    done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    if check and done.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}: {done.stderr or done.stdout}")
+    return done
+
+def write(repo, rel, text):
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+def build():
+    repo = tempfile.mkdtemp(prefix="improve-test-")
+    os.makedirs(os.path.join(repo, "bin"))
+    shutil.copy(os.path.join(root, "bin", "improve"), os.path.join(repo, "bin", "improve"))
+    write(repo, "CLAUDE.md", "# Rules\n\nBe plain.\n")
+    write(repo, "claude-config/agents/helper.md", AGENT.format(extra="skills:\n  - factory-vocab\n"))
+    write(repo, "claude-config/agents/other.md", AGENT.format(extra=""))
+    write(repo, "claude-config/skills/factory-vocab/SKILL.md", VENDORED)
+    write(repo, "claude-config/skills/feature/SKILL.md", WORKFLOW)
+    run(repo, "git", "init", "-q", "-b", "main")
+    run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "add", ".")
+    run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+    return repo
+
+def check(change):
+    """Apply change(tree) in a new improvement job and return (exit code, output) of `improve check`."""
+    repo = build()
+    try:
+        started = run(repo, "python3", "-I", "-B", "bin/improve", "start", "case").stdout
+        job = re.search(r"job_id=(\S+)", started).group(1)
+        tree = re.search(r"worktree=(\S+)", started).group(1)
+        change(tree)
+        run(tree, "git", "add", "-A")
+        run(tree, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "proposal")
+        done = run(repo, "python3", "-I", "-B", "bin/improve", "check", job, check=False)
+        return done.returncode, done.stdout + done.stderr
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+
+def edit(rel, old, new):
+    def change(tree):
+        path = os.path.join(tree, rel)
+        text = open(path, encoding="utf-8").read()
+        assert old in text, f"{old!r} not in {rel}"
+        write(tree, rel, text.replace(old, new, 1))
+    return change
+
+helper = "claude-config/agents/helper.md"
+other = "claude-config/agents/other.md"
+vendored = "claude-config/skills/factory-vocab/SKILL.md"
+cases = [
+    ("skill added to an agent", edit(other, "model: inherit\n", "model: inherit\nskills:\n  - factory-vocab\n"), 1, "skill list"),
+    ("skill removed from an agent", edit(helper, "skills:\n  - factory-vocab\n", ""), 1, "skill list"),
+    ("skill swapped on an agent", edit(helper, "- factory-vocab", "- other-skill"), 1, "skill list"),
+    ("inline skill list added", edit(other, "model: inherit\n", "model: inherit\nskills: [factory-vocab]\n"), 1, "skill list"),
+    ("vendored skill body edited", edit(vendored, "Words.", "Words and more."), 1, "vendored skill"),
+    ("vendored skill added", lambda tree: write(tree, "claude-config/skills/factory-new/SKILL.md", VENDORED), 1, "vendored skill"),
+    ("agent body edited", edit(helper, "You help.", "You help, briefly."), 0, "OK"),
+    ("rule in CLAUDE.md edited", edit("CLAUDE.md", "Be plain.", "Be plain and short."), 0, "OK"),
+    ("workflow skill edited", edit("claude-config/skills/feature/SKILL.md", "Step one.", "Step one, then two."), 0, "OK"),
+]
+
+failed = 0
+for name, change, code, expect in cases:
+    got, output = check(change)
+    ok = got == code and expect in output
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": exit {got}, wanted {code} with '{expect}'\n{output}"))
+print("improve-test: " + ("FAILED" if failed else "OK"))
+sys.exit(1 if failed else 0)

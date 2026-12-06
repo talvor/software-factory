@@ -66,7 +66,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 
 `bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
 
-What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools or permissions), the evaluator, observer and improver definitions, and the guardrail, developer-question, assessment and hard-rule sections. It also rejects instructions that name a registered project.
+What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools, permissions or skills for an agent), every vendored skill, the evaluator, observer and improver definitions, and the guardrail, developer-question, assessment and hard-rule sections. It also rejects instructions that name a registered project.
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
@@ -84,7 +84,7 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
   agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling)
+  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents)
   hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
@@ -92,7 +92,8 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, improve-test and script syntax checks on the factory itself
+bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
 .github/workflows/ci.yml  GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
 projects.tsv              registered projects (local, not committed)
