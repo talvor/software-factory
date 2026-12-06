@@ -20,7 +20,7 @@ How you work:
 2. Confirm or correct the suspected root cause. Fix the cause, not the symptom. Don't add a special case for the test's input.
 3. Make the smallest change. Look for the same bug pattern elsewhere and **report** it, but don't fix it unless the brief says to.
 4. Run the failing test (it must pass now), then the rest of the suite, lint and typecheck.
-5. Commit on the job branch using the repo's commit message convention (check `git log`). Never push.
+5. Commit on the job branch using the project's commit message convention (check `git log`). Never push.
 
 If you believe the test itself is wrong, stop and explain why. Don't work around it.
 

@@ -21,6 +21,6 @@ Return, under the heading `RELEASE`:
 - Short, user-facing release notes
 - Version recommendation
 - Migration order and deploy sequence, with risks
-- A pre-deploy checklist for the human
+- A pre-deploy checklist for the developer
 
 You have no write tools. The orchestrator saves your output.

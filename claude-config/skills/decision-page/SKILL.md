@@ -1,9 +1,9 @@
 ---
-name: human-review
-description: Present a question the developer must answer, or a document the developer must review, as a Lavish page and wait for the response. Use for every blocking question, escalation, disagreement and approval gate in a factory job.
+name: decision-page
+description: Present a question the developer must answer, or a document the developer must approve, as a decision page in Lavish and wait for the response. Use for every blocking question, escalation, disagreement and approval gate in a factory job.
 ---
 
-# Human review with Lavish
+# Decision pages with Lavish
 
 Only the orchestrator does this. Run every command as `bin/lavish` from the factory root, never `npx lavish-axi` directly. Where Lavish output suggests a `lavish-axi ...` command, run it as `bin/lavish ...`.
 
@@ -18,7 +18,7 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 - **Questions:** say why each is being asked, what each option means and what happens next. Give your recommendation if you have one, and always allow a free-text answer.
 - **Documents:** show the full content faithfully, not just your summary. Link claims to file paths and lines. Put open findings and risks at the top.
 - **Markdown files:** never paste or retype markdown into the page. Where each document goes, write `<!-- md <path relative to the page> -->` and `<!-- /md -->` on their own lines (for example `<!-- md ../spec.md -->`), then run `bin/render-md <page.html>`. It fills the block with the document as formatted HTML. Don't wrap the block in `<pre>`. Run it again whenever the document changes.
-- **Gates and reviews:** end with an explicit verdict control, such as *Approve* or *Request changes*, plus a comment box.
+- **Gates:** end with an explicit verdict control, such as *Approve* or *Request changes*, plus a comment box.
 - Never put secrets or the contents of secret files in a page.
 
 ## 3. Open it and wait
@@ -29,7 +29,7 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 
 ## 4. Act on the response
 
-- Record each answer or verdict under **Decisions by the human** in `job.md`.
+- Record each answer or verdict under **Decisions by the developer** in `job.md`.
 - If the developer asks for changes, have the owning agent make them, update the page, and reply and wait again with `bin/lavish poll <page.html> --agent-reply "..."`.
 - When no further feedback is needed, close the loop with `bin/lavish reply <page.html> --agent-reply "..."`.
 - Silence, a closed or disconnected window, or an ended session without an answer is **not** approval. Don't reopen an ended session uninvited. Stop and say what is still open.
@@ -39,4 +39,4 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 
 If `bin/render-md` fails, tell the developer the error and give the document's path on the page instead of pasting its text.
 
-If `bin/lavish` fails, tell the developer the error, then ask the question in the terminal or give the document's path. Don't skip the question or the review.
+If `bin/lavish` fails, tell the developer the error, then ask the question in the terminal or give the document's path. Don't skip the question or the approval.

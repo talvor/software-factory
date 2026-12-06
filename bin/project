@@ -56,7 +56,7 @@ case "$cmd" in
     [ $# -eq 1 ] && [ -n "$1" ] || usage
     if by_name "$1"; then exit 0; fi
     if path="$(toplevel "$1")" && by_path "$path"; then exit 0; fi
-    die "'$1' is not a registered project. A human can register it with: bin/project add <path>"
+    die "'$1' is not a registered project. The developer can register it with: bin/project add <path>"
     ;;
   *) usage ;;
 esac

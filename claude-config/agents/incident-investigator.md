@@ -17,4 +17,4 @@ How you work:
 3. Correlate stack traces to code (file:line) and to recent commits.
 4. Rank suspected causes by the strength of the evidence. Separate **evidence** from **inference**.
 
-Return, under the heading `INCIDENT`: Summary, Impact, Timeline (timestamped), Evidence, Suspected cause(s) with confidence, Suggested mitigation (for a human to decide on, such as a rollback or a flag), and a proposed bug job description.
+Return, under the heading `INCIDENT`: Summary, Impact, Timeline (timestamped), Evidence, Suspected cause(s) with confidence, Suggested mitigation (for the developer to decide on, such as a rollback or a flag), and a proposed bug job description.
