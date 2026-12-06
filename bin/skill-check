@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Mechanical checks on the installed skills: do the agents get what they are meant to get?
+usage: skill-check [config-dir]     default: .claude in the factory; exit 1 if any check FAILs
+
+Checks every agent's `skills:` list and every vendored skill. A vendored skill is any skill that is not
+one of the factory's own workflow skills (WORKFLOW below).
+Plugin skill names are read from SKILL_CHECK_PLUGINS (default ~/.claude/plugins/cache), if it exists."""
+import os, re, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+config = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(root, ".claude")
+plugins = os.environ.get("SKILL_CHECK_PLUGINS", os.path.expanduser("~/.claude/plugins/cache"))
+WORKFLOW = {"feature", "fix-bug", "improve", "incident", "release", "decision-page"}
+MAX_SKILLS = 2
+TRACKER = re.compile(r"\b(issue[- ]?trackers?|trackers?|labels?|set[- ]?up)\b", re.I)
+failed = False
+
+def report(level, check, detail):
+    global failed
+    failed |= level == "FAIL"
+    print(f"{level} {check}: {detail}")
+
+def read(path):
+    try:
+        return open(path, encoding="utf-8").read()
+    except OSError:
+        return None
+
+def split(text):
+    """-> (frontmatter lines, body)"""
+    found = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+    return (found.group(1).splitlines(), found.group(2)) if found else ([], text)
+
+def scalar(front, key):
+    for line in front:
+        found = re.match(rf"{re.escape(key)}:\s*(.*)$", line)
+        if found:
+            return found.group(1).strip().strip("\"'")
+    return None
+
+def listed(front, key):
+    """Values of a list key, written inline [a, b] or as '- a' lines."""
+    for number, line in enumerate(front):
+        found = re.match(rf"{re.escape(key)}:\s*(.*)$", line)
+        if not found:
+            continue
+        rest = found.group(1).strip()
+        if rest.startswith("["):
+            return [v.strip().strip("\"'") for v in rest.strip("[]").split(",") if v.strip()]
+        if rest:
+            return [v.strip() for v in rest.split(",") if v.strip()]
+        values = []
+        for item in front[number + 1:]:
+            bullet = re.match(r"\s+-\s*(.+)$", item)
+            if not bullet:
+                break
+            values.append(bullet.group(1).strip().strip("\"'"))
+        return values
+    return []
+
+if not os.path.isdir(config):
+    sys.exit(f"skill-check: no installed configuration at {config} (run bin/install)")
+
+skills = {}
+skills_dir = os.path.join(config, "skills")
+for name in sorted(os.listdir(skills_dir)) if os.path.isdir(skills_dir) else []:
+    text = read(os.path.join(skills_dir, name, "SKILL.md"))
+    if text is not None:
+        skills[name] = split(text)
+
+plugin_names = set()
+for folder, _, names in os.walk(plugins):
+    if "SKILL.md" in names:
+        plugin_names.add(os.path.basename(folder))
+        front, _ = split(read(os.path.join(folder, "SKILL.md")) or "")
+        plugin_names.add(scalar(front, "name") or "")
+
+# Agents: every listed skill exists, at most MAX_SKILLS, and no general ability to call skills.
+agents_dir = os.path.join(config, "agents")
+for file in sorted(os.listdir(agents_dir)) if os.path.isdir(agents_dir) else []:
+    if not file.endswith(".md"):
+        continue
+    agent = file[:-3]
+    front, _ = split(read(os.path.join(agents_dir, file)))
+    wanted = listed(front, "skills")
+    for skill in wanted:
+        if skill not in skills:
+            report("FAIL", "missing-skill", f"{agent} lists '{skill}', which is not installed")
+    if len(wanted) > MAX_SKILLS:
+        report("FAIL", "too-many-skills", f"{agent} loads {len(wanted)} skills ({', '.join(wanted)}), the limit is {MAX_SKILLS}")
+    tools = [t.strip() for t in re.split(r",(?![^()]*\))", scalar(front, "tools") or "")]
+    if agent != "orchestrator" and "Skill" in tools:
+        report("FAIL", "skill-tool", f"{agent} can call arbitrary skills; only the orchestrator may")
+
+# Vendored skills: credit, licence, naming, description and content rules.
+for name, (front, body) in skills.items():
+    if name in WORKFLOW:
+        continue
+    where = f"{name}"
+    declared = scalar(front, "name")
+    if declared != name:
+        report("FAIL", "skill-name", f"{where}: name '{declared}' does not match its folder")
+    if any(line.startswith("disable-model-invocation") for line in front):
+        report("FAIL", "disable-model-invocation", f"{where} sets disable-model-invocation, so it cannot be preloaded")
+    if not re.search(r"\bfor factory agents\b", scalar(front, "description") or "", re.I):
+        report("FAIL", "description", f"{where}: description does not say it is 'for factory agents'")
+    if not re.search(r"^\W*Source skill\W*:\W*\S", body, re.M | re.I):
+        report("FAIL", "source", f"{where} does not name its source skill ('Source skill:')")
+    if not re.search(r"^\W*Commit\W*:\W*`?[0-9a-f]{7,40}\b", body, re.M | re.I):
+        report("FAIL", "commit", f"{where} does not state the commit it was taken from ('Commit: <sha>')")
+    if not re.search(r"^\W*Licen[cs]e\W*:.*\bMIT\b.*Copyright", body, re.M | re.I):
+        report("FAIL", "licence", f"{where} lacks a licence notice ('Licence: MIT, Copyright ...')")
+    hit = TRACKER.search(body)
+    if hit:
+        report("FAIL", "tracker", f"{where} still mentions '{hit.group(0)}'")
+    if name in plugin_names:
+        report("FAIL", "name-collision", f"{where} has the same name as a plugin skill")
+
+print("RESULT: " + ("FAILED" if failed else "OK"))
+sys.exit(1 if failed else 0)
