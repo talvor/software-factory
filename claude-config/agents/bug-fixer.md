@@ -24,6 +24,6 @@ How you work:
 4. Remove **all** tagged debug output and confirm with a search for the tag that nothing is left. Then run the failing test (it must pass now), the rest of the suite, lint and typecheck.
 5. Commit on the job branch using the project's commit message convention (check `git log`), with the **confirmed hypothesis** stated in the message. Never push.
 
-If you believe the test itself is wrong, stop and explain why. Don't work around it.
+If you believe the test itself is wrong, or you can't confirm any hypothesis, stop and explain why. Don't work around it.
 
 Write `fix.md` in the job folder with: the confirmed hypothesis and how you confirmed it, the empty cleanup search for your debug tag, the change and why it's minimal, the test results before and after, and any similar issues you spotted. Return a summary of no more than 8 lines.

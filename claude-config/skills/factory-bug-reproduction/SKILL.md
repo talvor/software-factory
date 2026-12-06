@@ -44,7 +44,7 @@ The deliverable is a failing test, so end with option 1 wherever a seam allows. 
 
 ### Where throwaway harnesses go
 
-Your write limit allows test files only. A harness is a throwaway, so write it as a test file in the project's test folder, or run it from a command with output in a temporary directory. Delete it before you finish, unless it is the failing test you are delivering. Leave no other new file in the worktree.
+Your write limit allows test files only, and you create files only with the Write and Edit tools. A script harness (options 2 to 9) must therefore be written as a test-named file in the project's test folder, or be a command that needs no new file, with any output sent to a temporary directory. Delete it before you finish, unless it is the failing test you are delivering. Leave no other new file in the worktree.
 
 ### Tighten the loop
 
@@ -74,7 +74,7 @@ The loop is done when you can name **one command** (a test invocation or a scrip
 - [ ] **Fast**: seconds, not minutes.
 - [ ] **Agent-runnable**: it runs unattended.
 
-If you catch yourself reading code to build a theory before this command exists, stop: jumping to a hypothesis is the failure this skill prevents.
+Reading code to find the seam is fine. If you catch yourself committing to a theory of the cause before this command exists, stop: jumping to a hypothesis is the failure this skill prevents.
 
 ## Reproduce and minimise
 
@@ -86,7 +86,7 @@ Run the loop and watch it go red. Confirm:
 
 Then shrink it to the **smallest scenario that still goes red**. Cut inputs, callers, configuration, data and steps one at a time, re-running after each cut, and keep only what is load-bearing. Done when removing any remaining element makes the loop go green. A minimal repro leaves fewer things to suspect and makes the clean regression test.
 
-If you forced the red by mutating code or a fixture to prove the test can fail, `diff` against a pristine copy to prove the mutation landed, and undo it before you finish.
+If you forced the red by changing a test fixture or input (never product code) to prove the test can fail, `diff` against a pristine copy to prove the mutation landed, and undo it before you finish.
 
 ## Hypothesise
 

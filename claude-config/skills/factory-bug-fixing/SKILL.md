@@ -36,7 +36,7 @@ Tool preference:
 
 ### Where throwaway harnesses go
 
-Your write limit excludes test files. Keep any throwaway script out of the project's test folders: run it from a command with output in a temporary directory, or put it in the worktree under a clearly marked name and delete it before you finish. Never add or change a test to make a probe easier.
+Your write limit excludes test files. Keep any throwaway script out of the project's test folders: run it from a command with output in a temporary directory, or put it in the worktree under a clearly marked name that does not look like a test file (the write limit blocks those names) and delete it before you finish. Stage only the fix files when you commit, never the harness. Never add or change a test to make a probe easier.
 
 ## Fix
 
