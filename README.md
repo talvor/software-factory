@@ -92,8 +92,9 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, improve-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, improve-test, assess-test, job-open-test and script syntax checks on the factory itself
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
+bin/job-open-test.py      checks that a job opened by bin/new-job or bin/improve start records its local date and time in job.md
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
 .github/workflows/ci.yml  GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
 projects.tsv              registered projects (local, not committed)
