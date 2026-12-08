@@ -123,7 +123,7 @@ def start(slug):
     os.makedirs(job_dir)
     with open(os.path.join(job_dir, "job.md"), "w") as f:
         f.write(f"# Job: {job_id}\n\n- **Type:** improve\n- **Worktree:** {tree}\n- **Branch:** {branch}\n"
-                f"- **Status:** new\n\n## Decisions by the developer\n\n## Log\n")
+                f"- **Status:** new\n- **Opened:** {datetime.datetime.now():%Y-%m-%d %H:%M}\n\n## Decisions by the developer\n\n## Log\n")
     if git(root, "status", "--porcelain", "--", "CLAUDE.md", "claude-config"):
         print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
     print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
