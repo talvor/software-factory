@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, job-open-test, push-guard-ci-test and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-check-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
