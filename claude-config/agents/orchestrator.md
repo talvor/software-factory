@@ -50,13 +50,21 @@ Whenever the developer must **answer a question** or **approve a document**, pre
    Save each report verbatim in its own file. Never merge the two code reports, rerank their findings or pick one verdict over both. A reviewer never starts another agent.
 7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
-9. **Gate:** write `summary.md` in the job folder, following the `factory-merge-summary` skill (summary as a diagram or tree, before and after evidence, merge danger), then show it on the gate's decision page together with the test results, review verdicts and anything left open, and ask the developer to approve and merge `factory/<job-id>`. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge or push.
+9. **Summary and PR:** write `summary.md` in the job folder (summary as a diagram or tree, before and after evidence, merge danger), using the `mattpocock-skills:pr` skill if it is installed and the `factory-merge-summary` skill, its adapted copy, if not. `summary.md` is the one source: it is the PR body, so the gate and the PR cannot differ. Then follow **Push and PR** below.
+10. **Gate:** show `summary.md` on the gate's decision page together with the PR URL (or "no PR: <reason>"), the test results, review verdicts and anything left open, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge.
 
 **Bug** (`/fix-bug`)
 1. bug-reproducer → `repro.md` plus a failing test. If it can't reproduce the bug, stop and report what it tried.
 2. bug-fixer → the smallest fix for the root cause, without editing the failing test.
 3. fix-validator → `validation.md`. If it fails the fix, send its findings back to bug-fixer. Allow at most **2 rounds**, then escalate.
-4. **Gate:** write `summary.md` in the job folder, following the `factory-merge-summary` skill (the before evidence is the reproducer's failing test, the after evidence the same test passing), show it on the gate's decision page with the validator's verdict, and ask the developer to approve and merge `factory/<job-id>`.
+4. **Summary and PR:** write `summary.md` in the job folder as in the feature pipeline (the before evidence is the reproducer's failing test, the after evidence the same test passing), then follow **Push and PR** below.
+5. **Gate:** show `summary.md` on the gate's decision page with the PR URL (or "no PR: <reason>") and the validator's verdict, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally.
+
+**Push and PR** (feature and bug jobs only, once the branch is final and before the gate; release, incident and improve jobs never push; this is the one exception to the Hard rules' "Never push")
+- Precheck: the worktree has an `origin` remote (`git remote get-url origin`), `gh auth status` succeeds, and the remote is a GitHub host. If any check fails, push nothing, create no remote, write "no PR: <reason>" on the gate page and carry on to the gate.
+- Otherwise push with `git push -u origin factory/<job-id>` and open the PR non-interactively: `gh pr create --base <default-branch> --head factory/<job-id> --title "<the job's request as one line>" --body-file summary.md`, where `<default-branch>` is the project's default branch recorded in `job.md` or `stack.md` (if none is recorded, write "no PR: default branch unknown"). Done when you hold the PR URL.
+- If `git push` or `gh pr create` fails after the precheck passed, write "no PR: <reason>", carry on to the gate and do not retry.
+- After a fix round, push the new commits normally, run `gh pr edit --body-file summary.md` with the updated summary, and update the gate page. Push only `factory/<job-id>`, and never force-push, push main or master, or run `gh pr merge`.
 
 **Release** (`/release`)
 1. release-manager → `release.md` (changelog, release notes, version bump check, migration order).

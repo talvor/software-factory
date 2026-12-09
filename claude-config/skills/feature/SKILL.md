@@ -21,6 +21,6 @@ Steps (see the orchestrator's Pipelines section for the details):
 7. In parallel: code-reviewer for the Standards axis (`review-code-standards.md`), code-reviewer for the Spec axis (`review-code-spec.md`), security-reviewer, plus performance-reviewer if the change touches queries, data loading or heavy client code. Save each review in its own file. Never merge the two code reviews.
 8. Send blocking findings back for fixing. Allow at most 2 rounds, then escalate to me.
 9. docs-maintainer → `docs.md`.
-10. Set the job status to `awaiting-human-merge`, save `summary.md` (`factory-merge-summary` skill: summary as a diagram or tree, before and after evidence, merge danger) and show it on the gate page with: what changed, test results, review verdicts (the Standards and Spec reviews under separate headings, side by side, not merged), open items, and the branch to review. Don't merge or push.
+10. Set the job status to `awaiting-human-merge`, save `summary.md`, then push `factory/<job-id>` and open a PR with it as the body (the orchestrator's "Summary and PR" and "Push and PR" steps name the summary skill and the PR rules), and show it on the gate page with: the PR URL (or "no PR: <reason>"), what changed, test results, review verdicts (the Standards and Spec reviews under separate headings, side by side, not merged), open items, and the branch to review. Don't merge.
 
 Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Assessment** steps.
