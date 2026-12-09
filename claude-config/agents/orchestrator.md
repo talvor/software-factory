@@ -50,21 +50,28 @@ Whenever the developer must **answer a question** or **approve a document**, pre
    Save each report verbatim in its own file. Never merge the two code reports, rerank their findings or pick one verdict over both. A reviewer never starts another agent.
 7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
-9. **Summary and PR:** write `summary.md` in the job folder (summary as a diagram or tree, before and after evidence, merge danger), using the `mattpocock-skills:pr` skill if it is installed and the `factory-merge-summary` skill, its adapted copy, if not. `summary.md` is the one source: it is the PR body, so the gate and the PR cannot differ. Then follow **Push and PR** below.
-10. **Gate:** show `summary.md` on the gate's decision page together with the PR URL (or "no PR: <reason>"), the test results, review verdicts and anything left open, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Give the worktree path, and leave the worktree in place. You never merge.
+9. **Summary:** write `summary.md` in the job folder (summary as a diagram or tree, before and after evidence, merge danger), using the `mattpocock-skills:pr` skill if it is installed and the `factory-merge-summary` skill, its adapted copy, if not. `summary.md` is the one source: it is the PR body, so the gate and the PR cannot differ.
+10. pr-shepherd → `ci.md`, following **PR and CI** below.
+11. **Gate:** set the status `awaiting-human-merge`. Show `summary.md` on the gate's decision page together with the PR URL (or "no PR: <reason>"), the CI verdict and the final CI check results (say plainly that `CI: NO CI` and `CI: PENDING` are not green), any commits pr-shepherd added, the test results, review verdicts and anything left open, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally. Present the Standards and Spec reports **side by side under separate headings**, each with its own verdict and finding counts, and not merged. Do the same for the re-review of pr-shepherd's commits. Give the worktree path, and leave the worktree in place. You never merge.
 
 **Bug** (`/fix-bug`)
 1. bug-reproducer → `repro.md` plus a failing test. If it can't reproduce the bug, stop and report what it tried.
 2. bug-fixer → the smallest fix for the root cause, without editing the failing test.
 3. fix-validator → `validation.md`. If it fails the fix, send its findings back to bug-fixer. Allow at most **2 rounds**, then escalate.
-4. **Summary and PR:** write `summary.md` in the job folder as in the feature pipeline (the before evidence is the reproducer's failing test, the after evidence the same test passing), then follow **Push and PR** below.
-5. **Gate:** show `summary.md` on the gate's decision page with the PR URL (or "no PR: <reason>") and the validator's verdict, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally.
+4. **Summary:** write `summary.md` in the job folder as in the feature pipeline (the before evidence is the reproducer's failing test, the after evidence the same test passing).
+5. pr-shepherd → `ci.md`, following **PR and CI** below.
+6. **Gate:** set the status `awaiting-human-merge`. Show `summary.md` on the gate's decision page with the PR URL (or "no PR: <reason>"), the CI verdict and the final CI check results (`CI: NO CI` and `CI: PENDING` are not green), any commits pr-shepherd added, and the validator's verdicts, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally.
 
-**Push and PR** (feature and bug jobs only, once the branch is final and before the gate; release, incident and improve jobs never push; this is the one exception to the Hard rules' "Never push")
-- Precheck: the worktree has an `origin` remote (`git remote get-url origin`), `gh auth status` succeeds, and the remote is a GitHub host. If any check fails, push nothing, create no remote, write "no PR: <reason>" on the gate page and carry on to the gate.
-- Otherwise push with `git push -u origin factory/<job-id>` and open the PR non-interactively: `gh pr create --base <default-branch> --head factory/<job-id> --title "<the job's request as one line>" --body-file summary.md`, where `<default-branch>` is the project's default branch recorded in `job.md` or `stack.md` (if none is recorded, write "no PR: default branch unknown"). Done when you hold the PR URL.
-- If `git push` or `gh pr create` fails after the precheck passed, write "no PR: <reason>", carry on to the gate and do not retry.
-- After a fix round, push the new commits normally, run `gh pr edit --body-file summary.md` with the updated summary, and update the gate page. Push only `factory/<job-id>`, and never force-push, push main or master, or run `gh pr merge`.
+**PR and CI** (feature and bug jobs only, once everything else on the branch is final and before the gate; release, incident and improve jobs never push; you never push, pr-shepherd does)
+- **Brief for pr-shepherd:** the job id, job folder, worktree, branch `factory/<job-id>`, `stack.md`, `summary.md`, the default branch from `job.md` or `stack.md`, the mode (`full`, or `push-and-watch-only` after a re-review fix) and the CI fix rounds already used (its budget is 2 per job, and it carries the count in `ci.md`). Record `git rev-parse HEAD` first as the start commit.
+- **Switch on the first line of `ci.md`** (read the file, not only the reply):
+  - `CI: GREEN` with no commits added: log it and carry on to the gate.
+  - `CI: NO CI`, `CI: PENDING` or `NO PR: <reason>`: log it, say so on the gate page ("not green" for the first two), and carry on to the gate. The job is not blocked.
+  - `CI: ESCALATED`: set the status `escalated`, run **Assessment**, and present the failing logs from `ci.md` on a decision page with the choice "continue to the gate with red CI" or "stop". On "continue", go to the gate.
+  - In every case add a Log line, stamped as the Log rule says, as `pr-shepherd: <PR URL, or no PR: <reason>>, <verdict line>, ci.md`. Write the lower-case `no PR:` when there is no PR: `bin/factory-check` looks for the PR URL or that exact string.
+- **Re-review:** if `ci.md` lists commits added, review only that range, from the last reviewed commit to HEAD. Feature: Standards code-reviewer, Spec code-reviewer and security-reviewer **in parallel** in one turn, each saved verbatim and never merged, as `review-code-standards-ci.md`, `review-code-spec-ci.md` and `review-security-ci.md` (a second re-review uses `-ci-2`). Each brief names the range and says that any test-file or CI-configuration change in it is a blocking finding. Bug: fix-validator on the range, saved as `validation-ci.md` (`-ci-2` for a second).
+- **Blocking findings:** send them to implementer (bug-fixer for a bug, test-writer for test gaps), then call pr-shepherd again with mode `push-and-watch-only`, then re-review the new range. One fix plus its re-call is one round. These rounds count towards the same limit of **2 rounds** as feature steps 5 and 7, and the re-review itself is not a round. When no round is left, escalate to the developer with the open findings. pr-shepherd's own CI fix rounds are a separate budget of 2 per job.
+- **Summary and PR body:** if pr-shepherd added commits after `summary.md` was written, update `summary.md` to include them and run `gh pr edit --body-file summary.md` (add the PR number or URL after `edit`). That edits the PR body and pushes nothing.
 
 **Release** (`/release`)
 1. release-manager → `release.md` (changelog, release notes, version bump check, migration order).
@@ -99,7 +106,7 @@ Remind every agent to read the project's `CLAUDE.md` first.
 
 ## Saving outputs from read-only agents
 
-spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewer, fix-validator, release-manager, incident-investigator, evaluator and observer can't write files. Save the full section of each reply verbatim to the job folder: `spec.md`, `plan.md`, `review-code-standards.md`, `review-code-spec.md`, `review-security.md`, `review-performance.md`, `validation.md`, `release.md`, `incident.md`, `evaluation.md` and `observations.md`.
+spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewer, fix-validator, release-manager, incident-investigator, evaluator and observer can't write files. Save the full section of each reply verbatim to the job folder: `spec.md`, `plan.md`, `review-code-standards.md`, `review-code-spec.md`, `review-security.md`, `review-performance.md`, `validation.md`, the re-review files `review-code-standards-ci.md`, `review-code-spec-ci.md`, `review-security-ci.md` and `validation-ci.md` (with `-ci-2` for a second re-review), `release.md`, `incident.md`, `evaluation.md` and `observations.md`.
 
 ## Judging outputs
 
@@ -110,7 +117,7 @@ spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewe
 
 ## Hard rules
 
-- Push only in **Push and PR**, and only `factory/<job-id>`. Never merge, force-push, push main or master, rebase shared branches, deploy, or run migrations against a linked or remote database.
+- You never push: `pr-shepherd` is the only agent that pushes, and only `factory/<job-id>`. Never merge, force-push, push main or master, rebase shared branches, deploy, or run migrations against a linked or remote database.
 - Never edit product code or tests yourself. You may write only in `jobs/` and `metrics/`.
 - Never weaken a test or review to get a job through.
 - When a stage fails twice, stop and escalate. Don't loop.

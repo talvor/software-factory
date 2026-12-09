@@ -318,7 +318,7 @@ PUSH_GUARD = "push-guard.sh"
 
 
 def check_push_rules(tools_by_name):
-    """Only the orchestrator pushes, and only factory/<job-id>: settings and agent files must keep it so."""
+    """Only pr-shepherd pushes, and only factory/<job-id>: settings, agent files and CLAUDE.md must keep it so."""
     try:
         data = json.loads(read(SETTINGS) or "")
     except ValueError:
@@ -343,15 +343,36 @@ def check_push_rules(tools_by_name):
     if not guarded:
         fail(SETTINGS, "hooks.PreToolUse", "push-guard", f"no PreToolUse hook on Bash runs {PUSH_GUARD}")
     for name, tools in sorted(tools_by_name.items()):
-        if name == "orchestrator" or name in READONLY or "Bash" not in tools:
+        if name in ("orchestrator", "pr-shepherd") or name in READONLY or "Bash" not in tools:
             continue
         rel = os.path.join(AGENTS, name + ".md")
         if not NEVER_PUSH.search(read(rel) or ""):
             fail(rel, 1, "push-rule", f"{name} has Bash but its instructions don't say it never pushes")
-    orchestrator = read(ORCHESTRATOR) or ""
-    for phrase in ("never force-push", "gh pr merge", "factory/<job-id>"):
+    shepherd_rel = os.path.join(AGENTS, "pr-shepherd.md")
+    shepherd = read(shepherd_rel)
+    if shepherd is not None:  # a missing file is already reported by the roster checks
+        text = shepherd.lower()
+        for phrase in ("never force-push", "gh pr merge", "factory/<job-id>"):
+            if phrase not in text:
+                fail(shepherd_rel, 1, "push-rule", f"pr-shepherd no longer says '{phrase}'")
+        if not re.search(r"never push(es)? main or master", text):
+            fail(shepherd_rel, 1, "push-rule", "pr-shepherd no longer says 'never push main or master'")
+        if 'path-guard.sh" no-tests' not in shepherd:
+            fail(shepherd_rel, 1, "push-rule", "pr-shepherd's hook line no longer runs path-guard.sh in no-tests mode")
+    orchestrator = (read(ORCHESTRATOR) or "").lower()
+    for phrase in ("you never push", "pr-shepherd"):
         if phrase not in orchestrator:
-            fail(ORCHESTRATOR, 1, "push-rule", f"the Push and PR step no longer says '{phrase}'")
+            fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator no longer says '{phrase}'")
+    for phrase in ("git push", "gh pr create"):
+        if phrase in orchestrator:
+            fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator must not carry '{phrase}': only pr-shepherd pushes")
+    guardrails = read("CLAUDE.md")
+    if guardrails is None:
+        return  # a root without a CLAUDE.md (such as a test copy) has no guardrail to check
+    guardrails = guardrails.lower()
+    for phrase in ("pr-shepherd", "no one else pushes"):
+        if phrase not in guardrails:
+            fail("CLAUDE.md", 1, "push-rule", f"the push guardrail no longer says '{phrase}'")
 
 
 def main():
