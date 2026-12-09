@@ -62,7 +62,8 @@ Whenever the developer must **answer a question** or **approve a document**, pre
 
 **Push and PR** (feature and bug jobs only, once the branch is final and before the gate; release, incident and improve jobs never push; this is the one exception to the Hard rules' "Never push")
 - Precheck: the worktree has an `origin` remote (`git remote get-url origin`), `gh auth status` succeeds, and the remote is a GitHub host. If any check fails, push nothing, create no remote, write "no PR: <reason>" on the gate page and carry on to the gate.
-- Otherwise push with `git push -u origin factory/<job-id>` and open the PR with `gh pr create --body-file summary.md`. Done when you hold the PR URL.
+- Otherwise push with `git push -u origin factory/<job-id>` and open the PR non-interactively: `gh pr create --base <default-branch> --head factory/<job-id> --title "<the job's request as one line>" --body-file summary.md`, where `<default-branch>` is the project's default branch recorded in `job.md` or `stack.md` (if none is recorded, write "no PR: default branch unknown"). Done when you hold the PR URL.
+- If `git push` or `gh pr create` fails after the precheck passed, write "no PR: <reason>", carry on to the gate and do not retry.
 - After a fix round, push the new commits normally, run `gh pr edit --body-file summary.md` with the updated summary, and update the gate page. Push only `factory/<job-id>`, and never force-push, push main or master, or run `gh pr merge`.
 
 **Release** (`/release`)
