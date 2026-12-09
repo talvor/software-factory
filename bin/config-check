@@ -368,7 +368,8 @@ def check_push_rules(tools_by_name):
             fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator must not carry '{phrase}': only pr-shepherd pushes")
     guardrails = read("CLAUDE.md")
     if guardrails is None:
-        return  # a root without a CLAUDE.md (such as a test copy) has no guardrail to check
+        fail("CLAUDE.md", 1, "push-rule", "CLAUDE.md is missing, so the push guardrail cannot be checked")
+        return
     guardrails = guardrails.lower()
     for phrase in ("pr-shepherd", "no one else pushes"):
         if phrase not in guardrails:
