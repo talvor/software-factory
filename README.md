@@ -139,7 +139,7 @@ metrics/                  events and grades (local, not committed)
 ## Guardrails
 
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
-- Agents commit only to `factory/<job-id>` branches in the job's worktree. They never push, merge, deploy, or run migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
+- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only the orchestrator pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR before the gate. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
 - Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.

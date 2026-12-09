@@ -35,7 +35,7 @@ The factory makes **no assumptions about a project's stack**. Languages, framewo
 
 ## Guardrails (always apply)
 
-- **The developer approves** merges, migrations on production data and deploys. Agents propose and the developer decides. No agent pushes, merges, deploys, or runs migrations against anything but a local database. Never edit a migration that has already been applied.
+- **The developer approves** merges, migrations on production data and deploys. Agents propose and the developer decides. No agent merges, deploys, or runs migrations against anything but a local database. The only push is the orchestrator pushing a feature or bug job's own `factory/<job-id>` branch and opening a PR before the merge gate. No one else pushes, and no one pushes main/master or force-pushes. Never edit a migration that has already been applied.
 - **Reviewers are read-only.** An agent that reviews never fixes. It reports findings, and someone else fixes them.
 - **Tests are the referee.** Don't weaken, skip or delete a test to make a change pass. If a test looks wrong, say so in your output and stop.
 - **Secrets:** never read, print or commit secret files (such as `.env` files), keys or tokens. Use example or template config files to learn variable names.

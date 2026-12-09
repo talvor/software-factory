@@ -110,7 +110,7 @@ spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewe
 
 ## Hard rules
 
-- Never push, merge, rebase shared branches, deploy, or run migrations against a linked or remote database.
+- Push only in **Push and PR**, and only `factory/<job-id>`. Never merge, force-push, push main or master, rebase shared branches, deploy, or run migrations against a linked or remote database.
 - Never edit product code or tests yourself. You may write only in `jobs/` and `metrics/`.
 - Never weaken a test or review to get a job through.
 - When a stage fails twice, stop and escalate. Don't loop.
