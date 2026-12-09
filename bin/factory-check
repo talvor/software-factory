@@ -83,6 +83,19 @@ else:
             elif line.startswith("+") and TEST_PATH.search(current_file) and SKIP.search(line):
                 report("WARN", "test-skipped", f"{current_file}: {line[1:].strip()[:100]}")
 
+if kind in ("feature", "bug") and finished:
+    try:
+        summary = open(os.path.join(job_dir, "summary.md")).read()
+    except OSError:
+        summary = ""
+    recorded = job + "\n" + summary
+    pr_url = re.search(r"https://\S+/pull/\d+", recorded)
+    if not pr_url and "no PR:" not in recorded:
+        report("WARN", "pr", "no PR URL and no 'no PR: <reason>' recorded in job.md or summary.md")
+    if pr_url and branch.startswith("factory/") and os.path.isdir(worktree) \
+            and git(worktree, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") is None:
+        report("WARN", "pr-branch", f"a PR is recorded but origin/{branch} is not known locally (run git fetch, or check the push)")
+
 counts = {}
 try:
     for line in open(os.path.join(root, "metrics", "events.jsonl")):
@@ -93,7 +106,7 @@ try:
 except OSError:
     pass
 for (event, agent), n in sorted(counts.items()):
-    report("WARN" if event == "PathGuardBlock" else "INFO", event, f"{agent} x{n}")
+    report("WARN" if event in ("PathGuardBlock", "PushGuardBlock") else "INFO", event, f"{agent} x{n}")
 
 print("RESULT: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)

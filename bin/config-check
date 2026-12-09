@@ -309,6 +309,51 @@ def check_expected():
     return len(expected)
 
 
+REQUIRED_DENY = ["Bash(git push --force *)", "Bash(git push -f *)", "Bash(git push *--force*)",
+                 "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push * main)",
+                 "Bash(git push * master)", "Bash(git push *:main)", "Bash(git push *:master)"]
+ALLOWED_PUSH_RULE = "Bash(git push -u origin factory/*)"  # the only push that may ever be on the allow list
+NEVER_PUSH = re.compile(r"\b(never|don't|do not)\b[^.\n]*\bpush\b", re.I)
+PUSH_GUARD = "push-guard.sh"
+
+
+def check_push_rules(tools_by_name):
+    """Only the orchestrator pushes, and only factory/<job-id>: settings and agent files must keep it so."""
+    try:
+        data = json.loads(read(SETTINGS) or "")
+    except ValueError:
+        return  # check_settings already reports an unusable settings.json
+    if not isinstance(data, dict):
+        return
+    perms = data.get("permissions") or {}
+    if "Bash(git push *)" not in (perms.get("ask") or []):
+        fail(SETTINGS, "permissions.ask", "push-ask", "Bash(git push *) must stay on the ask list")
+    for rule in REQUIRED_DENY:
+        if rule not in (perms.get("deny") or []):
+            fail(SETTINGS, "permissions.deny", "push-deny", f"missing deny rule {rule}")
+    for rule in perms.get("allow") or []:
+        if re.search(r"git\s+push", rule) and rule != ALLOWED_PUSH_RULE:
+            fail(SETTINGS, "permissions.allow", "push-allow", f"{rule} allows a push beyond origin factory/*")
+    entries = (data.get("hooks") or {}).get("PreToolUse") or []
+    guarded = any(
+        isinstance(e, dict) and e.get("matcher") in ("Bash", "*")
+        and any(PUSH_GUARD in (h.get("command") or "") for h in e.get("hooks") or [])
+        for e in entries
+    )
+    if not guarded:
+        fail(SETTINGS, "hooks.PreToolUse", "push-guard", f"no PreToolUse hook on Bash runs {PUSH_GUARD}")
+    for name, tools in sorted(tools_by_name.items()):
+        if name == "orchestrator" or name in READONLY or "Bash" not in tools:
+            continue
+        rel = os.path.join(AGENTS, name + ".md")
+        if not NEVER_PUSH.search(read(rel) or ""):
+            fail(rel, 1, "push-rule", f"{name} has Bash but its instructions don't say it never pushes")
+    orchestrator = read(ORCHESTRATOR) or ""
+    for phrase in ("never force-push", "gh pr merge", "factory/<job-id>"):
+        if phrase not in orchestrator:
+            fail(ORCHESTRATOR, 1, "push-rule", f"the Push and PR step no longer says '{phrase}'")
+
+
 def main():
     counts = {}
 
@@ -325,6 +370,7 @@ def main():
     run("skills", check_skills)
     run("references", check_refs)
     run("settings", lambda: check_settings(modes))
+    run("push rules", lambda: check_push_rules(tools))
     counts["types"] = run("expected files", check_expected) or 0
     if fails:
         sys.exit(1)
