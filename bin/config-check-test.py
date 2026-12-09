@@ -2,8 +2,9 @@
 """Test bin/config-check against the pr-shepherd rules, on throwaway copies of the factory's instructions.
 usage: config-check-test.py        exit 1 if any case fails
 
-Spec criteria 1, 2, 5, 10, 30, 31 and 32 (job 20261209-pr-shepherd-agent). Each case copies bin/config-check,
-bin/factory-check and claude-config/ into a temporary root, changes one thing, runs the copy and checks the
+Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
+to push, and that breaking any part of that rule makes config-check fail. Each case copies bin/, claude-config/
+and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
 exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the spec names
 (the guardrail in CLAUDE.md, the verdict lines, the glossary term). Writes only to a temporary directory."""
 import ast, json, os, re, shutil, subprocess, sys, tempfile
@@ -34,6 +35,7 @@ def make_copy(tmp):
         if os.path.isfile(source):
             shutil.copy(source, os.path.join(tmp, "bin", script))
     shutil.copytree(os.path.join(root, "claude-config"), os.path.join(tmp, "claude-config"))
+    shutil.copy(os.path.join(root, "CLAUDE.md"), os.path.join(tmp, "CLAUDE.md"))  # the push guardrail text is checked there
 
 
 def edit(tmp, rel, func):
@@ -173,6 +175,9 @@ scenario("10 push-guard: the push-guard hook removed",
          lambda tmp: edit_json(tmp, lambda d: d["hooks"]["PreToolUse"].__setitem__(
              slice(None), [e for e in d["hooks"]["PreToolUse"] if "push-guard.sh" not in json.dumps(e)])),
          kinds={"push-guard"})
+
+scenario("30/31 push-rule: a root without CLAUDE.md must not pass the push guardrail check",
+         lambda tmp: os.remove(os.path.join(tmp, "CLAUDE.md")), kinds={"push-rule"})
 
 # --- criterion 30: the guardrail in CLAUDE.md
 guard = next((l for l in read_repo("CLAUDE.md").splitlines() if "no one else pushes" in l.lower()), "")
