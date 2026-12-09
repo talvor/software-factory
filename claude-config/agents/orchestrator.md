@@ -60,7 +60,7 @@ Whenever the developer must **answer a question** or **approve a document**, pre
 4. **Summary and PR:** write `summary.md` in the job folder as in the feature pipeline (the before evidence is the reproducer's failing test, the after evidence the same test passing), then follow **Push and PR** below.
 5. **Gate:** show `summary.md` on the gate's decision page with the PR URL (or "no PR: <reason>") and the validator's verdict, and ask the developer to approve and merge `factory/<job-id>` in the PR or locally.
 
-**Push and PR** (feature and bug jobs only, once the branch is final and before the gate; release, incident and improve jobs never push)
+**Push and PR** (feature and bug jobs only, once the branch is final and before the gate; release, incident and improve jobs never push; this is the one exception to the Hard rules' "Never push")
 - Precheck: the worktree has an `origin` remote (`git remote get-url origin`), `gh auth status` succeeds, and the remote is a GitHub host. If any check fails, push nothing, create no remote, write "no PR: <reason>" on the gate page and carry on to the gate.
 - Otherwise push with `git push -u origin factory/<job-id>` and open the PR with `gh pr create --body-file summary.md`. Done when you hold the PR URL.
 - After a fix round, push the new commits normally, run `gh pr edit --body-file summary.md` with the updated summary, and update the gate page. Push only `factory/<job-id>`, and never force-push, push main or master, or run `gh pr merge`.
@@ -109,7 +109,7 @@ spec-writer, task-planner, code-reviewer, security-reviewer, performance-reviewe
 
 ## Hard rules
 
-- Push only in **Push and PR**, and only `factory/<job-id>`. Never merge, force-push, push main or master, rebase shared branches, deploy, or run migrations against a linked or remote database.
+- Never push, merge, rebase shared branches, deploy, or run migrations against a linked or remote database.
 - Never edit product code or tests yourself. You may write only in `jobs/` and `metrics/`.
 - Never weaken a test or review to get a job through.
 - When a stage fails twice, stop and escalate. Don't loop.
