@@ -5,7 +5,7 @@ usage: config-check-test.py        exit 1 if any case fails
 Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
 to push, and that breaking any part of that rule makes config-check fail. Each case copies bin/, claude-config/
 and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
-exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the spec names
+exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the rules name
 (the guardrail in CLAUDE.md, the verdict lines, the glossary term). Writes only to a temporary directory."""
 import ast, json, os, re, shutil, subprocess, sys, tempfile
 
@@ -176,7 +176,7 @@ scenario("10 push-guard: the push-guard hook removed",
              slice(None), [e for e in d["hooks"]["PreToolUse"] if "push-guard.sh" not in json.dumps(e)])),
          kinds={"push-guard"})
 
-scenario("30/31 push-rule: a root without CLAUDE.md must not pass the push guardrail check",
+scenario("push-rule: a root without CLAUDE.md must not pass the push guardrail check",
          lambda tmp: os.remove(os.path.join(tmp, "CLAUDE.md")), kinds={"push-rule"})
 
 # --- criterion 30: the guardrail in CLAUDE.md

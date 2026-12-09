@@ -3,8 +3,9 @@
 and pushes to main or master and force pushes stay blocked, also when chained after a CI command.
 usage: push-guard-ci-test.py        exit 1 if any case fails
 
-The existing bin/push-guard-test keeps its own cases. Feeds claude-config/hooks/push-guard.sh the JSON a PreToolUse hook receives and checks the exit
-code (0 allows, 2 blocks). Logging is switched off, so it writes nothing."""
+The existing bin/push-guard-test keeps its own cases. Feeds claude-config/hooks/push-guard.sh the JSON
+a PreToolUse hook receives and checks the exit code (0 allows, 2 blocks).
+Logging is switched off, so it writes nothing."""
 import json, os, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
