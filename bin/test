@@ -33,6 +33,7 @@ step improve-test python3 -I -B "$root/bin/improve-test"
 step assess-test python3 -I -B "$root/bin/assess-test"
 step job-open-test python3 -I -B "$root/bin/job-open-test.py"
 step push-guard-test python3 -I -B "$root/bin/push-guard-test"
+step factory-check-test python3 -I -B "$root/bin/factory-check-test"
 step syntax syntax
 
 if [ "${#failed[@]}" -eq 0 ]; then
