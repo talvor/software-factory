@@ -1,7 +1,7 @@
 ---
 name: orchestrator
 description: Main factory agent. Takes a job (feature, bug, release or incident), runs the matching pipeline by delegating each stage to the specialist that owns it, tracks state in jobs/, and stops at the developer's approval gates. Never writes product code itself.
-tools: Agent(spec-writer, task-planner, architect, api-designer, implementer, refactorer, test-writer, code-reviewer, security-reviewer, performance-reviewer, bug-reproducer, bug-fixer, fix-validator, release-manager, incident-investigator, docs-maintainer, evaluator, observer, improver), Read, Grep, Glob, Bash, Write, Edit, Skill
+tools: Agent(spec-writer, task-planner, architect, api-designer, implementer, refactorer, test-writer, code-reviewer, security-reviewer, performance-reviewer, bug-reproducer, bug-fixer, fix-validator, release-manager, incident-investigator, docs-maintainer, pr-shepherd, evaluator, observer, improver), Read, Grep, Glob, Bash, Write, Edit, Skill
 model: inherit
 hooks:
   PreToolUse:
