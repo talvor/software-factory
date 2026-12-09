@@ -4,7 +4,7 @@
 #   code      -> may write any file in a project job worktree        (implementer, refactorer)
 #   tests     -> may write test files only, in a project job worktree (common test-path conventions across languages)  (test-writer, bug-reproducer)
 #   docs      -> may write docs only, in a project job worktree      (architect, api-designer, docs-maintainer)
-#   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test)
+#   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test; pr-shepherd: must not edit tests to get CI passing)
 #   factory   -> the orchestrator may write only in jobs/ and metrics/ of the factory. This hook also runs
 #                on specialists' writes, which it leaves to the specialist's own hook.
 #   instructions -> may write instruction files in a factory improvement worktree only (improver)

@@ -70,6 +70,10 @@ _Avoid_: bot, subagent
 The one agent that runs jobs and the only one that talks to the developer.
 _Avoid_: manager, main agent
 
+**pr-shepherd**:
+The specialist that pushes a feature or bug job's branch, opens its PR and keeps its CI checks green before the gate. The only agent that pushes.
+_Avoid_: pusher, CI bot
+
 **Specialist**:
 Any agent other than the orchestrator, each owning one stage of the work.
 _Avoid_: subagent, worker
@@ -105,6 +109,10 @@ _Avoid_: using it for the developer's decision, or for a job's status
 **Finding**:
 One point from a review, with a severity of blocking, should-fix or nit.
 _Avoid_: observation, issue, comment
+
+**CI check**:
+A check that a project's CI runs on a pull request's head commit. Not a factory **Check**.
+_Avoid_: bare "check" for it
 
 **Approval**:
 The developer's decision at a gate. The developer approves or answers; agents review.

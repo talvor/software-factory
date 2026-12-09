@@ -92,7 +92,9 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, improve-test, assess-test, job-open-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test and script syntax checks on the factory itself
+bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
+bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
 bin/job-open-test.py      checks that a job opened by bin/new-job or bin/improve start records its local date and time in job.md
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
@@ -122,6 +124,7 @@ metrics/                  events and grades (local, not committed)
 | Bugs | bug-reproducer | Read, Bash, Write | tests only (hook) |
 | | bug-fixer | Read, Edit, Bash | anything **except** tests (hook) |
 | | fix-validator | Read-only, Bash | none |
+| PR and CI | pr-shepherd | Read, Edit, Write, Bash | anything **except** tests (hook); the only agent that pushes |
 | Release and ops | release-manager | Read, Bash for git | none |
 | | incident-investigator | Read-only (+ logging tools once connected) | none |
 | | docs-maintainer | Read, Edit | docs only (hook) |
@@ -131,15 +134,17 @@ metrics/                  events and grades (local, not committed)
 
 ## Pipelines
 
-- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer (Standards) ∥ code-reviewer (Spec) ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → **you approve and merge**
-- **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → **you approve and merge**
+- **Feature:** spec-writer → architect (+ api-designer) → task-planner → implementer ∥ test-writer → code-reviewer (Standards) ∥ code-reviewer (Spec) ∥ security-reviewer (∥ performance-reviewer) → fix loop (at most 2 rounds) → docs-maintainer → pr-shepherd (push, PR, CI) → re-review of its commits → **you approve and merge**
+- **Bug:** bug-reproducer → bug-fixer → fix-validator (at most 2 rounds) → pr-shepherd (push, PR, CI) → fix-validator on its commits → **you approve and merge**
 - **Release:** release-manager → security-reviewer on the release diff → **you approve and deploy**
 - **Incident:** incident-investigator → offers to start a bug job
+
+**PR and CI.** pr-shepherd writes `ci.md` in the job folder, and its first line is one of `CI: GREEN`, `CI: NO CI`, `CI: PENDING`, `CI: ESCALATED` or `NO PR: <reason>`. It waits 3 minutes for checks to appear and 20 minutes for them to finish, and it never reruns a CI run. It fixes only what CI reports, at most 2 CI fix rounds per job. Only `CI: GREEN` is green: the gate says so plainly for `CI: NO CI` and `CI: PENDING`, and the developer chooses on `CI: ESCALATED`. The orchestrator works out the commits pr-shepherd added and the files they changed, and sends them to re-review. A changed test, CI workflow file or lock file is a blocking finding. Wider tooling config is judged by the reviewers and listed on the gate.
 
 ## Guardrails
 
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
-- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only the orchestrator pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR before the gate. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
+- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only `pr-shepherd` pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR and keep it green before the gate. Every push still asks you. Known limits: the path-guard hook stops Write and Edit on tests but not writes made through the shell, and the push-guard cannot tell which agent pushes, and `gh api`, `gh run rerun` and `gh pr review` are not covered by `settings.json`, so these rely on pr-shepherd's written rules and the re-review of its commits. `bin/config-check` enforces that the guardrail line in `CLAUDE.md` matches the agents and settings. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
 - Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.

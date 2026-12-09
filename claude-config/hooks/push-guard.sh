@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # PreToolUse guard for Bash. Blocks every `git push` except exactly:
 #   git [-C <path>] push [-u|--set-upstream] origin factory/<job-id>
-# That is the one push the orchestrator's "Push and PR" step makes. Anything
-# else (main/master, force, +refspec, --delete, --mirror, bare `git push`,
+# That is the one push pr-shepherd makes. The hook cannot tell which agent
+# pushes. Anything else (main/master, force, +refspec, --delete, --mirror, bare `git push`,
 # another remote) is refused, however it is spelled.
 #
 # Usage (from settings.json): bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"

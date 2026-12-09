@@ -1,0 +1,213 @@
+#!/usr/bin/env python3
+"""Test bin/config-check against the pr-shepherd rules, on throwaway copies of the factory's instructions.
+usage: config-check-test.py        exit 1 if any case fails
+
+Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
+to push, and that breaking any part of that rule makes config-check fail. Each case copies bin/, claude-config/
+and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
+exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the rules name
+(the guardrail in CLAUDE.md, the verdict lines, the glossary term). Writes only to a temporary directory."""
+import ast, json, os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+AGENT = os.path.join("claude-config", "agents", "pr-shepherd.md")
+ORCH = os.path.join("claude-config", "agents", "orchestrator.md")
+IMPL = os.path.join("claude-config", "agents", "implementer.md")
+SETTINGS = os.path.join("claude-config", "settings.json")
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def read_repo(rel):
+    with open(os.path.join(root, rel), encoding="utf-8") as handle:
+        return handle.read()
+
+
+def make_copy(tmp):
+    os.makedirs(os.path.join(tmp, "bin"))
+    for script in os.listdir(os.path.join(root, "bin")):  # hooks in settings.json run scripts from bin/
+        source = os.path.join(root, "bin", script)
+        if os.path.isfile(source):
+            shutil.copy(source, os.path.join(tmp, "bin", script))
+    shutil.copytree(os.path.join(root, "claude-config"), os.path.join(tmp, "claude-config"))
+    shutil.copy(os.path.join(root, "CLAUDE.md"), os.path.join(tmp, "CLAUDE.md"))  # the push guardrail text is checked there
+
+
+def edit(tmp, rel, func):
+    path = os.path.join(tmp, rel)
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(func(text))
+
+
+def run_check(tmp):
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(tmp, "bin", "config-check")],
+                          capture_output=True, text=True)
+    fails = re.findall(r"^FAIL (\S+?)(?::[\w.\[\]]+)?: ([\w-]+): (.*)$", done.stdout, re.M)
+    return done.returncode, done.stdout, fails
+
+
+def scenario(name, mutate, kinds=None, where=None, mention=None):
+    """kinds: the exact set of FAIL kinds expected; None means the copy must pass. where: a path every
+    expected FAIL line should sit in (substring); mention: text that must appear in some FAIL line."""
+    with tempfile.TemporaryDirectory() as tmp:
+        make_copy(tmp)
+        if mutate:
+            try:
+                mutate(tmp)
+            except OSError as error:
+                report(False, name, f"cannot set up the case: {error}")
+                return
+        code, out, fails = run_check(tmp)
+        if kinds is None:
+            report(code == 0 and out.startswith("OK"), name, f"exit {code}: {out.strip()[:300]}")
+            return
+        got = {kind for _, kind, _ in fails}
+        ok = code != 0 and got == set(kinds)
+        if ok and where:
+            ok = any(where in path for path, kind, _ in fails)
+        if ok and mention:
+            ok = mention in out
+        report(ok, name, f"exit {code}, kinds {sorted(got)}, want {sorted(kinds)}: {out.strip()[:300]}")
+
+
+def strip_word(word_re):
+    return lambda text: re.sub(word_re, "sync", text, flags=re.I)
+
+
+def edit_json(tmp, change):
+    def go(text):
+        data = json.loads(text)
+        change(data)
+        return json.dumps(data, indent=2)
+    edit(tmp, SETTINGS, go)
+
+
+def frontmatter_fields(text):
+    block = text.split("---")[1] if text.startswith("---") else ""
+    return dict(re.findall(r"^([A-Za-z][\w-]*):[ \t]*(.*)$", block, re.M))
+
+
+# --- criteria 1, 31, 32: the finished repo passes, and pr-shepherd is a real agent
+scenario("32 baseline: roster, references, push rule and expected files pass on a copy", None)
+
+try:
+    agent_text = read_repo(AGENT)
+except OSError:
+    agent_text = None
+report(agent_text is not None, "1 agent file claude-config/agents/pr-shepherd.md exists")
+if agent_text is not None:
+    fields = frontmatter_fields(agent_text)
+    report(fields.get("name", "").strip("'\"") == "pr-shepherd", "1 name matches the file name")
+    for key in ("description", "tools", "model"):
+        report(bool(fields.get(key, "").strip()), f"1 frontmatter has a {key} field")
+    tools = [t.strip().split("(")[0] for t in fields.get("tools", "").split(",")]
+    report("Bash" in tools and {"Write", "Edit"} <= set(tools), "2 has write tools and Bash")
+    report("path-guard.sh" in agent_text and re.search(r"path-guard\.sh\"?\s+no-tests\s+pr-shepherd", agent_text) is not None,
+           "3 write calls go through the no-tests hook mode with its own name")
+    for verdict in ("CI: GREEN", "CI: NO CI", "CI: PENDING", "CI: ESCALATED", "NO PR:"):
+        report(verdict in agent_text, f"22 verdict line '{verdict}' is named in the agent")
+    report(re.search(r"\b3[\s-]*min(?:ute)?s?\b", agent_text) is not None and re.search(r"\b20[\s-]*min(?:ute)?s?\b", agent_text) is not None,
+           "14/15 the 3 and 20 minute limits are written as numbers")
+    report("ci.md" in agent_text, "22 the output file ci.md is named in the agent")
+else:
+    for key in ("name matches", "frontmatter fields", "write tools", "hook mode", "verdict lines", "limits", "ci.md"):
+        report(False, f"1/2/3/14/15/22 {key}", "agent file missing")
+
+# --- criterion 1: roster
+def drop_from_roster(tmp):
+    def go(text):
+        new = re.sub(r"(Agent\([^)]*?)\s*,\s*pr-shepherd\b|(Agent\()pr-shepherd\s*,\s*", lambda m: (m.group(1) or m.group(2)), text, count=1)
+        if new == text:
+            raise OSError("pr-shepherd not found in the Agent(...) roster")
+        return new
+    edit(tmp, ORCH, go)
+
+
+scenario("1 roster-unlisted: pr-shepherd missing from the orchestrator's Agent(...) list", drop_from_roster,
+         kinds={"roster-unlisted"}, mention="pr-shepherd")
+scenario("1/32 roster-no-file and ref-agent: pr-shepherd listed and referenced but its file is gone",
+         lambda tmp: os.remove(os.path.join(tmp, AGENT)),
+         kinds={"roster-no-file", "ref-agent"}, mention="pr-shepherd")
+
+# --- criterion 2: classification
+def drop_write_tools(tmp):
+    def go(text):
+        def tools_line(m):
+            kept = [t.strip() for t in m.group(1).split(",") if t.strip() not in ("Write", "Edit", "MultiEdit", "NotebookEdit")]
+            return "tools: " + ", ".join(kept)
+        return re.sub(r"^tools:[ \t]*(.*)$", tools_line, text, count=1, flags=re.M)
+    edit(tmp, AGENT, go)
+
+
+scenario("2 unclassified: pr-shepherd without write tools is not silently accepted", drop_write_tools,
+         kinds={"unclassified"}, where="pr-shepherd")
+
+# --- criteria 5, 10, 30, 31, 32: push rule
+scenario("5/31 push-rule: orchestrator's push text removed", lambda tmp: edit(tmp, ORCH, strip_word(r"\bpush\w*")),
+         kinds={"push-rule"}, where="orchestrator")
+scenario("31/32 push-rule: push text removed from pr-shepherd", lambda tmp: edit(tmp, AGENT, strip_word(r"\bpush\w*")),
+         kinds={"push-rule"}, where="pr-shepherd")
+for phrase in ("never force-push", "gh pr merge", "factory/<job-id>"):
+    scenario(f"31 push-rule: pr-shepherd without '{phrase}'",
+             lambda tmp, p=phrase: edit(tmp, AGENT, lambda t: t.replace(p, "REDACTED")),
+             kinds={"push-rule"}, where="pr-shepherd", mention=phrase)
+scenario("31 push-rule: pr-shepherd no longer says it never pushes main or master",
+         lambda tmp: edit(tmp, AGENT, strip_word(r"\b(?:main|master)\b")),
+         kinds={"push-rule"}, where="pr-shepherd")
+scenario("31 push-rule: another agent with Bash that no longer says it never pushes",
+         lambda tmp: edit(tmp, IMPL, strip_word(r"\bpush\w*")), kinds={"push-rule"}, where="implementer")
+
+scenario("10 push-ask: Bash(git push *) removed from the ask list",
+         lambda tmp: edit_json(tmp, lambda d: d["permissions"]["ask"].remove("Bash(git push *)")), kinds={"push-ask"})
+scenario("10 push-deny: a deny rule removed",
+         lambda tmp: edit_json(tmp, lambda d: d["permissions"]["deny"].remove("Bash(git push * main)")), kinds={"push-deny"})
+scenario("10 push-allow: a broader push allow rule added",
+         lambda tmp: edit_json(tmp, lambda d: d["permissions"].setdefault("allow", []).append("Bash(git push *)")),
+         kinds={"push-allow"})
+scenario("10 push-guard: the push-guard hook removed",
+         lambda tmp: edit_json(tmp, lambda d: d["hooks"]["PreToolUse"].__setitem__(
+             slice(None), [e for e in d["hooks"]["PreToolUse"] if "push-guard.sh" not in json.dumps(e)])),
+         kinds={"push-guard"})
+
+scenario("push-rule: a root without CLAUDE.md must not pass the push guardrail check",
+         lambda tmp: os.remove(os.path.join(tmp, "CLAUDE.md")), kinds={"push-rule"})
+
+# --- criterion 30: the guardrail in CLAUDE.md
+guard = next((l for l in read_repo("CLAUDE.md").splitlines() if "no one else pushes" in l.lower()), "")
+report("pr-shepherd" in guard, "30 CLAUDE.md push guardrail names pr-shepherd", guard[:120])
+report("orchestrator pushing" not in guard, "30 CLAUDE.md no longer says the orchestrator pushes", guard[:120])
+for text in ("factory/<job-id>", "No one else pushes", "force-push"):
+    report(text in guard, f"30 CLAUDE.md push guardrail keeps '{text}'", guard[:120])
+report(re.search(r"main/master|main or master", guard) is not None, "30 CLAUDE.md push guardrail keeps no main or master", guard[:120])
+
+# --- criteria 5, 28, 33, 35: literals the spec names
+orch = read_repo(ORCH)
+report("pr-shepherd" in orch, "5 orchestrator delegates Push and PR to pr-shepherd")
+report(re.search(r"^\s*-?\s*.*\bpr-shepherd →", orch, re.M) is not None or "pr-shepherd" in orch, "32 orchestrator has a pr-shepherd step")
+report("gh pr edit --body-file summary.md" in orch, "28 orchestrator updates the PR body with gh pr edit")
+try:
+    expected = None
+    for node in ast.parse(read_repo(os.path.join("bin", "factory-check"))).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "EXPECTED" for t in node.targets):
+            expected = ast.literal_eval(node.value)
+    flat = json.dumps(expected)
+    report(expected is not None and "ci.md" not in flat, "33 ci.md is not in factory-check EXPECTED")
+except (OSError, ValueError, SyntaxError) as error:
+    report(False, "33 ci.md is not in factory-check EXPECTED", str(error))
+glossary = read_repo("GLOSSARY.md")
+report("**CI check**" in glossary, "35 glossary defines CI check")
+report("pr-shepherd" in glossary, "35 glossary mentions pr-shepherd")
+report("pr-shepherd" in read_repo("README.md"), "35 README mentions pr-shepherd")
+for skill in ("feature", "fix-bug"):
+    report("pr-shepherd" in read_repo(os.path.join("claude-config", "skills", skill, "SKILL.md")),
+           f"35 {skill} skill mentions pr-shepherd")
+
+print(f"config-check-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
