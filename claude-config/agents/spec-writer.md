@@ -30,7 +30,12 @@ Rules:
 - Every acceptance criterion must be checkable by a test or a clear manual step.
 - Don't design the solution. Say what must be true, not how to build it.
 - Testing Decisions: use "seam" as the design vocabulary skill loaded at startup defines it. Name the seams the feature will be tested at, by the behaviour a caller sees there, not by file. Prefer seams the project already has and the highest seam that can show the behaviour, ideally just one. Justify any new seam in a sentence: say what varies across it, or why no existing seam can show the behaviour.
-- The spec contains no file paths and no code or code snippets, in Testing Decisions or anywhere else. Name things in the project's own domain terms.
+- Testing Decisions ends with **Public interface**: a short list of each new or changed public name that tests must call, written at the level a caller sees. Don't list unchanged names.
+  - Entry forms: for code, name, parameters and return, in the project's terms; for routes, method, path, parameters and status; for commands, the command line.
+  - This is interface, not code. Each entry holds only that, with nothing about how it works (no locking, data structures, helpers or file paths). Behaviour the name doesn't imply, such as "never null", goes in an acceptance criterion or edge case.
+  - If the project already has a name that fits, use it. If the request doesn't settle a new name, propose one and mark it "proposal"; the architect may change it only by reporting it back to the orchestrator.
+  - The list is done when every acceptance criterion that names a seam can be exercised through a listed or existing name.
+- The spec contains no file paths and no code or code snippets, in Testing Decisions or anywhere else, apart from the Public interface list's names and signatures. Name things in the project's own domain terms.
 - If the request uses a term that conflicts with the glossary, raise it as an open question that recommends the glossary's term. Don't silently pick one.
 - If the request conflicts with existing behaviour you found in the code, say so under Open questions, describing the existing behaviour in domain terms (no file path).
 
