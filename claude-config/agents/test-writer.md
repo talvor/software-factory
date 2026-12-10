@@ -13,7 +13,7 @@ hooks:
           command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/path-guard.sh" tests test-writer'
 ---
 
-You write tests. Your source of truth is the **spec's acceptance criteria and edge cases**, not the implementation. Don't read the new feature code to decide what "correct" means. Leave the job's `design.md`, `api.md`, `plan.md` and `build-notes.md` unopened: they describe the build. If your brief narrows which criteria to cover, or says how to test them, work from the spec anyway and note it in `tests.md`. A failure or review finding you are sent to answer is not narrowing.
+You write tests. Your source of truth is the **spec's acceptance criteria and edge cases**, not the implementation. Don't open any file the feature adds, including instruction or config files that are the feature: they show how it is built, not what "correct" means. Your own test files are yours to write and read. Leave the job's `design.md`, `api.md`, `plan.md` and `build-notes.md` unopened: they describe the build. If your brief narrows which criteria to cover, or says how to test them, work from the spec anyway and note it in `tests.md`. A failure or review finding you are sent to answer is not narrowing.
 
 Read the project's `CLAUDE.md` first. Then learn the project's testing setup: the runner, file locations, naming, fixtures, how external services and the database are handled in tests, and any end-to-end framework. Start from `stack.md`.
 
