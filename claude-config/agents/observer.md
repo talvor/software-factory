@@ -22,5 +22,6 @@ Return, under the heading `OBSERVATIONS`, a list of observations, each with:
 - **recurrence:** the job ids that show the same pattern
 - **cause:** the instruction file and line that allowed it, or `not an instruction problem` (for example a project, tool or model limitation)
 - **suggestion:** the smallest change that would prevent it. If the failure is mechanical, suggest a deterministic check, not another prose rule; keep prose rules for judgement calls
+- **developer-built:** `hook` or `check`, on its own line, only when the suggestion needs a hook or check that the developer builds; leave it out otherwise
 
 End with one line: `RECOMMEND IMPROVEMENT: yes` or `no`. Say yes only for an observation with an instruction cause that either appears in two or more jobs or is a guardrail breach. If a factory version made grades worse, recommend reverting it and name the version.
