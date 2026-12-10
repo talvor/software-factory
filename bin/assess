@@ -9,12 +9,22 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
                                 Versions are ordered by the earliest date a grade was recorded for them,
                                 at day resolution: it fails if <v> shares that date with another version,
                                 grades with version "unknown" are left out, and re-grading an old job
-                                stamps today's date and can move that version's date later."""
+                                stamps today's date and can move that version's date later.
+       assess open-suggestions  observer suggestions marked `developer-built: <kind>` that are not closed yet
+                                (job | observation | severity | kind | suggestion, by job id then observation number)"""
 import csv, datetime, os, re, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 store = os.path.join(root, "metrics", "evaluations.csv")
 FIELDS = ["date", "job_id", "factory_version", "agent", "score", "verdict", "note"]
+jobs_dir = os.path.join(root, "jobs")
+# Observation parsing. Every pattern is matched at column 0 of a line outside a fenced block.
+OBS_HEADER = re.compile(r"(?:#{1,6}\s+)?\**(O\d+)\s*\((blocking|should-fix|nit)\)", re.I)
+OBS_END = re.compile(r"#|RECOMMEND IMPROVEMENT")
+MARKER = re.compile(r"(?:[-*+]\s+)?\**developer-built\**\s*:\s*\**\s*(.*)$", re.I)
+SUGGESTION = re.compile(r"(?:[-*+]\s+)?\**suggestion\**\s*:\s*\**\s*(.*)$", re.I)
+FENCE = re.compile(r"```")
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 def load():
     if not os.path.isfile(store):
@@ -90,11 +100,73 @@ def compare(version):
     for agent, (before, after) in sorted(sides.items()):
         print(f"{agent} | {cell(before)} | {cell(after)}")
 
+def marked(job_id):
+    """The observations in jobs/<job_id>/observations.md whose own fields carry a developer-built marker, as dicts
+    with id, num, severity, kind and suggestion; the first marked occurrence of an id wins. A field counts only
+    when it starts a column-0 line of the observation's body outside a fence, so a passing mention never does.
+    A missing or unreadable file gives []. job_id must already be valid."""
+    try:
+        with open(os.path.join(jobs_dir, job_id, "observations.md"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    observations, current, fenced = [], None, False
+    for line in lines:
+        if FENCE.match(line.lstrip()):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        structural = bool(line) and not line[0].isspace()
+        if structural and (header := OBS_HEADER.match(line)):
+            current = {"id": header.group(1), "severity": header.group(2), "body": []}
+            observations.append(current)
+        elif structural and OBS_END.match(line):
+            current = None
+        elif current is not None:
+            current["body"].append((structural, line))
+    found, seen = [], set()
+    for obs in observations:
+        kind = suggestion = None
+        body = obs["body"]
+        for i, (structural, line) in enumerate(body):
+            if not structural:
+                continue
+            if kind is None and (marker := MARKER.match(line)):
+                value = marker.group(1).replace("`", "").replace("*", "").split()
+                kind = value[0].rstrip(".,;") if value else ""
+            elif suggestion is None and (field := SUGGESTION.match(line)):
+                suggestion = field.group(1).strip()
+                if not suggestion:  # the suggestion starts on the next line
+                    following = next((l for _, l in body[i + 1:] if l.strip()), "")
+                    suggestion = re.sub(r"^[-*]\s*", "", following.strip())
+        if kind is not None and obs["id"] not in seen:
+            seen.add(obs["id"])
+            found.append({"id": obs["id"], "num": int(obs["id"][1:]), "severity": obs["severity"],
+                          "kind": kind, "suggestion": suggestion or ""})
+    return found
+
+def open_suggestions():
+    try:
+        names = sorted(os.listdir(jobs_dir))
+    except OSError:  # no jobs folder
+        names = []
+    rows = [(job_id, item) for job_id in names if re.fullmatch(r"[\w-]+", job_id) for item in marked(job_id)]
+    if not rows:
+        print("No open suggestions.")
+        return
+    print("job | observation | severity | kind | suggestion")
+    for job_id, item in sorted(rows, key=lambda r: (r[0], r[1]["num"])):
+        cells = [CONTROL.sub("", c) for c in (job_id, item["id"], item["severity"], item["kind"], item["suggestion"])]
+        print(" | ".join(cells))
+
 if len(sys.argv) == 3 and sys.argv[1] == "record":
     record(sys.argv[2])
 elif sys.argv[1:] == ["report"]:
     report()
 elif len(sys.argv) == 4 and sys.argv[1:3] == ["report", "--version"]:
     compare(sys.argv[3])
+elif sys.argv[1:] == ["open-suggestions"]:
+    open_suggestions()
 else:
     sys.exit(__doc__)
