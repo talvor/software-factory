@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Test the timestamp check in `bin/factory-check` against a throwaway factory root.
+"""Test `bin/factory-check` against a throwaway factory root.
 usage: factory-check-test        exit 1 if any case fails
 
-Each case writes a job.md into a temporary jobs/ folder next to a copy of bin/factory-check and checks
-whether `WARN timestamps` appears. Entries in the Log and in the Decisions section must be read from the
-clock: not in the future, not earlier than the entry before, and (Log only) not earlier than the time the
-job opened.
-The second part tests stack order, the CI record, statuses and cleaned-up worktrees (see below).
-Writes only to a temporary directory."""
+The first part tests the timestamp check. Each case writes a job.md into a temporary jobs/ folder next to a
+copy of bin/factory-check and checks whether `WARN timestamps` appears. Entries in the Log and in the
+Decisions section must be read from the clock: not in the future, not earlier than the entry before, and
+(Log only) not earlier than the time the job opened.
+The second part tests stack order, the CI record, statuses, cleaned-up worktrees and the `INFO self-job`
+line (see below). Writes only to a temporary directory."""
 import datetime, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -193,7 +193,10 @@ LEGACY_AGENT = "human"  # Agent value found in older job Logs
 SELF = "INFO self-job"
 
 # Defaults: feature job, status awaiting-human-merge, Factory version NEW, Log FINISHED_LOG, worktree missing,
-# no ci.md, no expected outputs, no Project path field.
+# no ci.md, no expected outputs, no Project path field. The worktree key takes "missing" (a path that does not
+# exist), "real" (a git worktree of a test project), "real+commit" (the same, with one commit on top), or any other
+# string, which is written as the Worktree field as it is, after placeholders such as {ROOT} are filled ("" leaves
+# the field empty).
 CASES2 = [
     # 2a. Stack order
     case("criterion 1: stack.md in row 1 before the implementer", [count("FAIL stack-order", 0)], log=[STACK, IMPL]),
@@ -419,7 +422,7 @@ def run_job(job_id, job):
                 gitrun(path, "add", ".")
                 gitrun(path, "commit", "-q", "-m", "work")
         worktree = path
-    else:
+    else:  # any other value is the Worktree field itself, as written, with placeholders filled (see Defaults)
         worktree = fill(worktree, ids)
     version = job.get("version", "{NEW}")
     version = "" if version is None else f"- **Factory version:** {fill(version, ids)}\n"
