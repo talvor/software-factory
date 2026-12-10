@@ -189,6 +189,7 @@ LINE_STACK_LATE = "FAIL stack-order: stack.md is first named in the Log at row 3
 LINE_CI_MISSING = "WARN ci-record: ci.md is missing"
 LINE_NO_SHEPHERD = "WARN ci-record: the Log has no 'pr-shepherd:' line"
 LINE_CLEANUP = "INFO worktree: removed after merge (Log has a cleanup row)"
+LEGACY_AGENT = "human"  # Agent value found in older job Logs
 
 # Defaults: feature job, status awaiting-human-merge, Factory version NEW, Log FINISHED_LOG, worktree missing,
 # no ci.md, no expected outputs.
@@ -214,9 +215,9 @@ CASES2 = [
          log=[SETUP, IMPL, STACK]),
     case("edge: a bullet-style Log has no data rows, so no stack-order finding", [count("FAIL stack-order", 0)],
          log=["- {t} implementer: built", "- {t} orchestrator: stack.md"]),
-    case("edge: human in the Agent cell is a specialist",
-         [line("FAIL stack-order: stack.md is first named in the Log at row 2, after human at row 1")],
-         log=[("review", "human", "looked", "-"), STACK]),
+    case("edge: a legacy Agent value is a specialist",
+         [line(f"FAIL stack-order: stack.md is first named in the Log at row 2, after {LEGACY_AGENT} at row 1")],
+         log=[("review", LEGACY_AGENT, "looked", "-"), STACK]),
     case("edge: a cell listing several reviewers is a specialist", [count("FAIL stack-order", 1)],
          log=[("review", "code-reviewer, security-reviewer", "reviewed", "-")]),
     case("edge: only the first row naming stack.md counts", [count("FAIL stack-order", 0)], log=[STACK, IMPL, STACK]),
