@@ -17,18 +17,29 @@ ROWS = [
     "2026-01-05,j3,v2,tester,3,pass,n",
 ]
 
-def run(rows, *args):
+def new_copy():
+    """A throwaway factory root holding a copy of bin/assess and an empty metrics folder."""
     repo = tempfile.mkdtemp(prefix="assess-test-")
+    os.makedirs(os.path.join(repo, "bin"))
+    os.makedirs(os.path.join(repo, "metrics"))
+    shutil.copy(os.path.join(root, "bin", "assess"), os.path.join(repo, "bin", "assess"))
+    return repo
+
+def call(repo, *args):
+    """Run bin/assess in repo. Returns (exit code, stdout, stderr)."""
+    done = subprocess.run(["python3", "-I", "-B", "bin/assess", *args], cwd=repo, capture_output=True,
+                          text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    return done.returncode, done.stdout, done.stderr
+
+def run(rows, *args):
+    """Run bin/assess in a fresh copy whose grades file holds rows (no file if None). Returns (exit code, output)."""
+    repo = new_copy()
     try:
-        os.makedirs(os.path.join(repo, "bin"))
-        os.makedirs(os.path.join(repo, "metrics"))
-        shutil.copy(os.path.join(root, "bin", "assess"), os.path.join(repo, "bin", "assess"))
         if rows is not None:
             with open(os.path.join(repo, "metrics", "evaluations.csv"), "w", encoding="utf-8") as f:
                 f.write(HEADER + "".join(r + "\n" for r in rows))
-        done = subprocess.run(["python3", "-I", "-B", "bin/assess", *args], cwd=repo, capture_output=True,
-                              text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-        return done.returncode, done.stdout + done.stderr
+        code, out, err = call(repo, *args)
+        return code, out + err
     finally:
         shutil.rmtree(repo, ignore_errors=True)
 
@@ -132,20 +143,6 @@ Job `{job}`, assessment.
 
 def obs(header, *body):
     return header + "\n" + "".join(l + "\n" for l in body) + "\n"
-
-
-def new_copy():
-    repo = tempfile.mkdtemp(prefix="assess-test-")
-    os.makedirs(os.path.join(repo, "bin"))
-    os.makedirs(os.path.join(repo, "metrics"))
-    shutil.copy(os.path.join(root, "bin", "assess"), os.path.join(repo, "bin", "assess"))
-    return repo
-
-
-def call(repo, *args):
-    done = subprocess.run(["python3", "-I", "-B", "bin/assess", *args], cwd=repo, capture_output=True,
-                          text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-    return done.returncode, done.stdout, done.stderr
 
 
 def write(repo, rel, text):
@@ -287,6 +284,25 @@ try:
     case("edge: a long suggestion is shown as its first line only",
          any(r[:2] == ["20260101-a", "O4"] and "the first line only." in r[4] and "second line" not in r[4]
              for r in rows), out)
+
+    # Security review (bin/assess:32): terminal controls taken from a suggestion must not reach the output. C1 controls
+    # (U+0080-U+009F; U+009B is a one-character CSI, U+009D is OSC) and bidi overrides or isolates (U+202A-U+202E,
+    # U+2066-U+2069). U+0085 is left out of the fixture because it also ends a line.
+    C1 = {chr(c) for c in range(0x80, 0xA0)}
+    BIDI = {chr(c) for c in [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]}
+    repo = new_copy(); copies.append(repo)
+    observe(repo, "20260101-controls", obs(
+        "O1 (should-fix) category: automated checks",
+        "Suggestion: add \x9b31mred\x9b0m and \x9d0;title\x9c then \x80\x9f and ‮esrever‬ with"
+        " ‪‫‭⁦⁧⁨⁩ marks.",
+        "developer-built: check"))
+    code, header, rows, out = listing(repo)
+    case("security: open-suggestions output has no C1 control characters taken from a suggestion",
+         code == 0 and not C1 & set(out), ascii(out))
+    case("security: open-suggestions output has no bidi override or isolate taken from a suggestion",
+         code == 0 and not BIDI & set(out), ascii(out))
+    case("security: a suggestion with control characters is still listed",
+         any(r[:4] == ["20260101-controls", "O1", "should-fix", "check"] for r in rows), ascii(out))
 
     # AC 14 - AC 18 and the closure edge cases, in one copy, in order
     repo = new_copy(); copies.append(repo)
