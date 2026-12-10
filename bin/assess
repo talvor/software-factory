@@ -28,7 +28,8 @@ OBS_HEADER = re.compile(r"(?:#{1,6}\s+)?\**(O\d+)\s*\((blocking|should-fix|nit)\
 OBS_END = re.compile(r"#|RECOMMEND IMPROVEMENT")
 MARKER = re.compile(r"(?:[-*+]\s+)?\**developer-built\**\s*:\s*\**\s*(.*)$", re.I)
 SUGGESTION = re.compile(r"(?:[-*+]\s+)?\**suggestion\**\s*:\s*\**\s*(.*)$", re.I)
-FENCE = re.compile(r"```")
+BULLET = re.compile(r"[-*+]\s")
+FENCE = re.compile(r"```|~~~")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\U0000202a-\U0000202e\U00002066-\U00002069]")
 
 def load():
@@ -108,19 +109,23 @@ def compare(version):
 def marked(job_id):
     """The observations in jobs/<job_id>/observations.md whose own fields carry a developer-built marker, as dicts
     with id, num, severity, kind and suggestion; the first marked occurrence of an id wins. A field counts only
-    when it starts a column-0 line of the observation's body outside a fence, so a passing mention never does.
+    when it starts a line of the observation's body outside a fence, at column 0 or as an indented (nested)
+    bullet, so a passing mention never does.
     A missing or unreadable file gives []. job_id must already be valid."""
     try:
         with open(os.path.join(jobs_dir, job_id, "observations.md"), encoding="utf-8") as f:
             lines = f.read().splitlines()
     except (OSError, UnicodeDecodeError):
         return []
-    observations, current, fenced = [], None, False
+    observations, current, fenced = [], None, None  # fenced: the fence that opened the current block
     for line in lines:
-        if FENCE.match(line.lstrip()):
-            fenced = not fenced
-            continue
+        fence = FENCE.match(line.lstrip())
         if fenced:
+            if fence and fence.group() == fenced:
+                fenced = None
+            continue
+        if fence:
+            fenced = fence.group()
             continue
         structural = bool(line) and not line[0].isspace()
         if structural and (header := OBS_HEADER.match(line)):
@@ -129,20 +134,21 @@ def marked(job_id):
         elif structural and OBS_END.match(line):
             current = None
         elif current is not None:
-            current["body"].append((structural, line))
+            current["body"].append(line)
     found, seen = [], set()
     for obs in observations:
         kind = suggestion = None
         body = obs["body"]
-        for i, (structural, line) in enumerate(body):
-            if not structural:
-                continue
-            if kind is None and (marker := MARKER.match(line)):
+        for i, line in enumerate(body):
+            field_line = line.lstrip()
+            if field_line != line and not BULLET.match(field_line):
+                continue  # an indented line that is not a nested bullet continues the field above it
+            if kind is None and (marker := MARKER.match(field_line)):
                 kind = marker.group(1).replace("`", "").replace("*", "").strip()
-            elif suggestion is None and (field := SUGGESTION.match(line)):
+            elif suggestion is None and (field := SUGGESTION.match(field_line)):
                 suggestion = field.group(1).strip()
                 if not suggestion:  # the suggestion starts on the next line
-                    following = next((l for _, l in body[i + 1:] if l.strip()), "")
+                    following = next((l for l in body[i + 1:] if l.strip()), "")
                     suggestion = re.sub(r"^[-*]\s*", "", following.strip())
         if kind is not None and obs["id"] not in seen:
             seen.add(obs["id"])
