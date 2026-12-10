@@ -31,7 +31,7 @@ esac
 
 is_test() {
   printf '%s' "$1" | grep -Eq \
-    '(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.[A-Za-z0-9]+$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.[A-Za-z0-9]+$'
+    '(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.[A-Za-z0-9]+$|[._-](test|spec)s?$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.[A-Za-z0-9]+$'
 }
 is_doc() {
   printf '%s' "$1" | grep -Eq \
