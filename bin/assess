@@ -15,7 +15,7 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
        assess close-suggestion <job-id> <observation-id> "<reason>"
                                 close one of them on the developer's decision; the date and reason are kept
                                 in metrics/suggestion-closures.csv, and a closed item cannot be closed again"""
-import csv, datetime, os, re, sys
+import csv, datetime, os, re, sys, unicodedata
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 store = os.path.join(root, "metrics", "evaluations.csv")
@@ -179,7 +179,8 @@ def open_suggestions():
         return
     print("job | observation | severity | kind | suggestion")
     for job_id, item in sorted(rows, key=lambda r: (r[0], r[1]["num"])):
-        cells = [CONTROL.sub("", c) for c in (job_id, item["id"], item["severity"], item["kind"], item["suggestion"])]
+        cells = ["".join(ch for ch in CONTROL.sub("", c) if unicodedata.category(ch) != "Cf")  # Cf: format characters
+                 for c in (job_id, item["id"], item["severity"], item["kind"], item["suggestion"])]
         print(" | ".join(cells))
 
 def close_suggestion(job_id, obs_id, reason):
