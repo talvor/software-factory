@@ -417,5 +417,156 @@ try:
             print(done.stdout, done.stderr)
 finally:
     shutil.rmtree(temp, ignore_errors=True)
+
+# ---------------------------------------------------------------------------------------------------------
+# The self-job line. "AC N" is acceptance criterion N of the spec of job 20261210-factory-check-self-job-and-open-items,
+# and "edge" is one of that spec's edge cases. Each case writes a job.md with a chosen Project path field under a
+# throwaway factory root and looks for lines beginning `INFO self-job`.
+JOB3 = JOB2.replace("- **Project:** p\n", "- **Project:** p\n{project_path}")
+SELF = "INFO self-job"
+NO_FIELD = object()  # the job.md has no Project path line at all
+
+
+def self_run(factory, job_id, path, kind="feature", status="awaiting-human-merge", worktree=None, outputs=False,
+             version_ids=None, base="abc"):
+    """Write job_id's job.md with Project path `path` and run the check there. Returns (stdout lines, exit code)."""
+    folder = os.path.join(factory, "jobs", job_id)
+    project_path = "" if path is NO_FIELD else f"- **Project path:** {path}\n"
+    version = f"- **Factory version:** {version_ids['{NEW}']}\n" if version_ids else ""
+    put(os.path.join(folder, "job.md"), JOB3.format(
+        id=job_id, kind=kind, worktree=worktree if worktree is not None else f"/nonexistent/{job_id}",
+        branch=f"factory/{job_id}", base=base, version=version, status=status, opened=past,
+        log=log_text(FINISHED_LOG), project_path=project_path))
+    if outputs:
+        for output in ["stack.md", *OUTPUTS[kind]]:
+            put(os.path.join(folder, output), "content\n")
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
+                          capture_output=True, text=True, cwd=factory, env=GIT_ENV)
+    return done.stdout.splitlines(), done.returncode
+
+
+def self_lines(lines):
+    return [l for l in lines if l.startswith(SELF)]
+
+
+def self_case(name, problem_text):
+    global failed
+    failed += bool(problem_text)
+    print(f"{'FAIL' if problem_text else 'ok  '} {name}" + (f": {problem_text}" if problem_text else ""))
+
+
+def expect_self(name, lines, n):
+    got = len(self_lines(lines))
+    self_case(name, None if got == n else f"{got} '{SELF}' line(s), expected {n}\n" + "\n".join(lines))
+
+
+temp = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-test-"))
+try:
+    git_root, plain_root = os.path.join(temp, "root"), os.path.join(temp, "plain")
+    ids = make_root(git_root, True)
+    make_root(plain_root, False)
+    sibling = os.path.join(temp, "other")
+    os.makedirs(sibling)
+    prefixed = git_root + "-other"  # shares the factory root's name as a string prefix
+    os.makedirs(prefixed)
+    link = os.path.join(temp, "link-to-root")
+    os.symlink(git_root, link)
+    counter = iter(range(10000))
+
+    def new_id():
+        return f"20260103-self{next(counter)}"
+
+    # AC 1: exactly one INFO self-job: line, before RESULT:
+    lines, _ = self_run(git_root, new_id(), git_root, version_ids=ids)
+    starts = [i for i, l in enumerate(lines) if l.startswith("INFO self-job:")]
+    results = [i for i, l in enumerate(lines) if l.startswith("RESULT:")]
+    self_case("AC 1: project path is the factory root gives one INFO self-job: line before RESULT:",
+              None if len(starts) == 1 and results and starts[0] < results[0]
+              else f"self-job line indexes {starts}, RESULT indexes {results}\n" + "\n".join(lines))
+
+    # AC 2 and edge (nearby paths): any other folder gives no line
+    for label, path in [("a sibling folder", sibling), ("a folder whose name starts with the root's name", prefixed),
+                        ("a subfolder of the root", os.path.join(git_root, "bin")), ("the root's parent", temp),
+                        ("another factory root", plain_root), ("a path that does not exist", "/nonexistent/elsewhere")]:
+        lines, _ = self_run(git_root, new_id(), path, version_ids=ids)
+        expect_self(f"AC 2 / edge: project path is {label}", lines, 0)
+    job_id = new_id()
+    lines, _ = self_run(git_root, job_id, f"/nonexistent/{job_id}", version_ids=ids)
+    expect_self("edge: project path equal to the job's worktree path is not the factory root", lines, 0)
+    lines, _ = self_run(git_root, new_id(), sibling, worktree=git_root, version_ids=ids)
+    expect_self("edge: only the Project path is compared (worktree field names the factory root)", lines, 0)
+
+    # AC 3 and edge (path spellings)
+    for label, path in [("a trailing slash", git_root + "/"), ("a symbolic link to the root", link),
+                        ("a symbolic link with a trailing slash", link + "/"),
+                        ("a '..' part", os.path.join(git_root, "bin", "..")),
+                        ("a '.' part", os.path.join(git_root, ".")),
+                        ("'.' and '..' parts through a sibling", os.path.join(sibling, "..", ".", "root"))]:
+        lines, _ = self_run(git_root, new_id(), path, version_ids=ids)
+        expect_self(f"AC 3: project path spelled with {label}", lines, 1)
+
+    # AC 4 and edge (missing field): no line and no new WARN or FAIL
+    job_id = new_id()
+    base_lines, base_code = self_run(git_root, job_id, NO_FIELD, version_ids=ids)
+    expect_self("AC 4: no Project path field", base_lines, 0)
+    found = [l for l in base_lines if l.startswith(("WARN", "FAIL")) and "project path" in l.lower()]
+    self_case("AC 4: no Project path field gives no WARN or FAIL about it", f"{found}" if found else None)
+    for label, path in [("an empty Project path", ""), ("the template placeholder", "<repo-path>")]:
+        lines, code = self_run(git_root, job_id, path, version_ids=ids)
+        expect_self(f"AC 4: {label}", lines, 0)
+        new = [l for l in lines if l.startswith(("WARN", "FAIL")) and l not in base_lines]
+        self_case(f"AC 4: {label} adds no WARN or FAIL",
+                  None if not new and code == base_code else f"new lines {new}, exit {code} vs {base_code}")
+
+    # AC 5: removing the self-job line leaves the output and exit code of the same job without the field
+    for kind, status in [("feature", "awaiting-human-merge"), ("feature", "build"), ("bug", "done"),
+                         ("release", "awaiting-human-approval"), ("incident", "done"), ("feature", "shipped")]:
+        job_id = new_id()
+        before, before_code = self_run(git_root, job_id, NO_FIELD, kind=kind, status=status, version_ids=ids)
+        after, after_code = self_run(git_root, job_id, git_root, kind=kind, status=status, version_ids=ids)
+        rest = [l for l in after if not l.startswith(SELF)]
+        self_case(f"AC 5: {kind} at {status}: output minus the self-job line and exit code are unchanged",
+                  None if rest == before and after_code == before_code and len(after) == len(before) + 1
+                  else f"exit {after_code} vs {before_code}\nwith:\n" + "\n".join(after) + "\nwithout:\n" + "\n".join(before))
+
+    # AC 5: a job whose check passes still passes, with RESULT: OK and exit 0
+    project = os.path.join(temp, "project")
+    put(os.path.join(project, "README.md"), "# project\n")
+    gitrun(project, "init", "-q", "-b", "main")
+    gitrun(project, "add", ".")
+    gitrun(project, "commit", "-q", "-m", "base")
+    project_base = gitrun(project, "rev-parse", "HEAD")
+    job_id = new_id()
+    path = os.path.join(temp, "wt", job_id)
+    gitrun(project, "worktree", "add", "-q", "-b", f"factory/{job_id}", path, project_base)
+    before, before_code = self_run(git_root, job_id, NO_FIELD, worktree=path, outputs=True, version_ids=ids,
+                                   base=project_base)
+    after, after_code = self_run(git_root, job_id, git_root, worktree=path, outputs=True, version_ids=ids,
+                                 base=project_base)
+    self_case("AC 5: a passing self-job keeps RESULT: OK and exit 0",
+              None if before and before[-1] == "RESULT: OK" and before_code == 0 and after and after[-1] == "RESULT: OK"
+              and after_code == 0 and len(self_lines(after)) == 1 and [l for l in after if not l.startswith(SELF)] == before
+              else f"exit {after_code} vs {before_code}\nwith:\n" + "\n".join(after) + "\nwithout:\n" + "\n".join(before))
+
+    # AC 6: every accepted job type and every status
+    for kind in ["feature", "bug", "release", "incident"]:
+        lines, _ = self_run(git_root, new_id(), git_root, kind=kind, version_ids=ids)
+        expect_self(f"AC 6: a {kind} self-job", lines, 1)
+    for status in STATUSES + ["", "shipped"]:
+        lines, _ = self_run(git_root, new_id(), git_root, status=status, version_ids=ids)
+        expect_self(f"AC 6: a self-job at status '{status}'", lines, 1)
+
+    # edge: the factory root is not a git repository
+    lines, _ = self_run(plain_root, new_id(), plain_root)
+    expect_self("edge: a factory root that is not a git repository still gets the line", lines, 1)
+    lines, _ = self_run(plain_root, new_id(), sibling)
+    expect_self("edge: a factory root that is not a git repository, other project path", lines, 0)
+
+    # edge: improvement jobs are rejected as before, with no self-job line
+    for kind in ["improve", "improvement"]:
+        lines, _ = self_run(git_root, new_id(), git_root, kind=kind, version_ids=ids)
+        expect_self(f"edge: job type '{kind}' gets no self-job line", lines, 0)
+finally:
+    shutil.rmtree(temp, ignore_errors=True)
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)
