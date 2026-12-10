@@ -12,6 +12,7 @@ EXPECTED = {
 }
 STATUSES = ("new", "spec", "design", "plan", "build", "review", "docs", "awaiting-human-merge",
             "awaiting-human-approval", "escalated", "done", "merged", "abandoned")
+VERDICTS = ("CI: GREEN", "CI: NO CI", "CI: PENDING", "CI: ESCALATED", "NO PR:")
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.\w+$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.\w+$")
 SKIP = re.compile(r"\.(skip|only)\(|\bx(it|describe)\(|@pytest\.mark\.(skip|xfail)|@(Disabled|Ignore)\b|\bt\.Skip\(|#\[ignore\]")
 SECRET = re.compile(r"(^|/)\.env(\.(?!example|sample|template)[\w.-]+)?$|\.(pem|p12|pfx)$|(^|/)id_(rsa|ed25519)$")
@@ -25,6 +26,19 @@ def report(level, check, detail):
 def git(repo, *args):
     done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
+
+def has_pr_shepherd(version):
+    """True only if version is a commit id in the factory root's own history whose tree has the pr-shepherd agent.
+    The hex check comes first, so an agent-written version never reaches git as an option or a path."""
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", version):
+        return False
+    try:
+        top = git(root, "rev-parse", "--show-toplevel")  # git walks up: a root that is not a repo must not read a parent's
+        if top is None or os.path.realpath(top.strip()) != os.path.realpath(root):
+            return False
+        return git(root, "cat-file", "-e", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md") is not None
+    except OSError:  # git cannot be run
+        return False
 
 if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
     sys.exit("usage: factory-check <job-id>")
@@ -142,6 +156,23 @@ if kind in ("feature", "bug") and finished:
     if pr_url and branch.startswith("factory/") and os.path.isdir(worktree) \
             and git(worktree, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") is None:
         report("WARN", "pr-branch", f"a PR is recorded but origin/{branch} is not known locally (run git fetch, or check the push)")
+
+# The pr-shepherd stage leaves ci.md (first line a verdict) and a 'pr-shepherd:' Log line. Jobs opened on a factory
+# version without pr-shepherd are skipped. WARN only: ci.md is not an expected output.
+if kind in ("feature", "bug") and finished:
+    version = field("Factory version")
+    if not has_pr_shepherd(version):
+        report("INFO", "ci-record", f"skipped, factory version '{version}' has no pr-shepherd")
+    else:
+        path = os.path.join(job_dir, "ci.md")
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            report("WARN", "ci-record", "ci.md is missing")
+        else:
+            first = open(path, encoding="utf-8", errors="replace").read().split("\n", 1)[0]
+            if not first.startswith(VERDICTS):
+                report("WARN", "ci-record", f"ci.md first line '{first}' is not a verdict")
+        if "pr-shepherd:" not in log:
+            report("WARN", "ci-record", "the Log has no 'pr-shepherd:' line")
 
 counts = {}
 try:
