@@ -5,7 +5,8 @@ usage: job-open-test.py        exit 1 if any case fails
 Each case opens a job from the command line (`new-job` for a throwaway project, or
 `improve start`) and reads the job.md it produces. The opened field must be the machine's local
 time as YYYY-MM-DD HH:MM, which is shown by opening jobs in two time zones 26 hours apart.
-"Criterion N" refers to the acceptance criteria of the job log timestamps spec.
+"Criterion N" refers to the acceptance criteria of the job log timestamps spec; "stack-order spec
+criterion 35" to the spec of the factory-check stack order, CI record and merged status job.
 Writes only to a temporary directory and needs no git identity."""
 import datetime, os, re, shutil, subprocess, sys, tempfile
 
@@ -91,6 +92,22 @@ def placeholder_problem(text):
         return None
     return f"the opened field is missing or still a placeholder: {values}"
 
+def status_problem(text):
+    # Stack-order spec criterion 35: a new job starts as `new`, with no leftover list of statuses.
+    values = [v.strip() for v in re.findall(r"^- \*\*Status:\*\*(.*)$", text, re.M)]
+    if values == ["new"]:
+        return None
+    return f"wanted one Status line '- **Status:** new', got {values}"
+
+def template_status_problem():
+    # Stack-order spec criterion 35: the job template's Status list includes `merged`.
+    with open(os.path.join(root, "jobs", "_template", "job.md"), encoding="utf-8") as handle:
+        found = re.search(r"^- \*\*Status:\*\*(.*)$", handle.read(), re.M)
+    listed = [v.strip() for v in found.group(1).split("|")] if found else []
+    if "merged" in listed:
+        return None
+    return f"the template's Status list should include 'merged', got {listed}"
+
 def example_problem(text):
     with open(os.path.join(root, "jobs", "_template", "job.md"), encoding="utf-8") as handle:
         wanted = decisions(handle.read())
@@ -122,6 +139,9 @@ for label, command, format_criterion, time_criterion in jobs:
         if label != "improvement job":
             report(f"criterion 3: {name}: no opened placeholder remains", placeholder_problem(text))
             report(f"criterion 3: {name}: decision example is not filled in", example_problem(text))
+            report(f"stack-order spec criterion 35: {name}: Status is new with no leftover list", status_problem(text))
+
+report("stack-order spec criterion 35: the job template's Status list includes merged", template_status_problem())
 
 print("job-open-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)
