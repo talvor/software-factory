@@ -23,11 +23,17 @@ FIELDS = ["date", "job_id", "factory_version", "agent", "score", "verdict", "not
 jobs_dir = os.path.join(root, "jobs")
 closures_store = os.path.join(root, "metrics", "suggestion-closures.csv")
 CLOSURE_FIELDS = ["date", "job_id", "observation_id", "reason"]
-# Observation parsing. Every pattern is matched at column 0 of a line outside a fenced block.
+# Observation parsing, outside fenced blocks. OBS_HEADER and OBS_END are matched at column 0; MARKER and
+# SUGGESTION at column 0 or after the indent of a nested BULLET; FENCE after any indent.
 OBS_HEADER = re.compile(r"(?:#{1,6}\s+)?\**(O\d+)\s*\((blocking|should-fix|nit)\)", re.I)
 OBS_END = re.compile(r"#|RECOMMEND IMPROVEMENT")
-MARKER = re.compile(r"(?:[-*+]\s+)?\**developer-built\**\s*:\s*\**\s*(.*)$", re.I)
-SUGGESTION = re.compile(r"(?:[-*+]\s+)?\**suggestion(?:\s*\([^)]*\))?\**\s*:\s*\**\s*(.*)$", re.I)
+
+def field_pattern(name):
+    """A field line `name: value`, bulleted or not, bold or not; group 1 is the value."""
+    return re.compile(r"(?:[-*+]\s+)?\**" + name + r"\**\s*:\s*\**\s*(.*)$", re.I)
+
+MARKER = field_pattern(r"developer-built")
+SUGGESTION = field_pattern(r"suggestion(?:\s*\([^)]*\))?")
 BULLET = re.compile(r"[-*+]\s")
 FENCE = re.compile(r"```|~~~")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\U0000202a-\U0000202e\U00002066-\U00002069]")
@@ -41,7 +47,7 @@ def load():
 def record(job_id):
     if not re.fullmatch(r"[\w-]+", job_id):
         sys.exit("assess: invalid job id")
-    job_dir = os.path.join(root, "jobs", job_id)
+    job_dir = os.path.join(jobs_dir, job_id)
     try:
         text = open(os.path.join(job_dir, "evaluation.md")).read()
         job = open(os.path.join(job_dir, "job.md")).read()
@@ -168,7 +174,7 @@ def closures():
 
 def open_suggestions():
     try:
-        names = sorted(os.listdir(jobs_dir))
+        names = os.listdir(jobs_dir)
     except OSError:  # no jobs folder
         names = []
     closed = closures()
@@ -196,10 +202,10 @@ def close_suggestion(job_id, obs_id, reason):
     if earlier:
         sys.exit(f"assess: {job_id} {obs_id} was already closed on {earlier['date']}")
     os.makedirs(os.path.dirname(closures_store), exist_ok=True)
-    new = not os.path.isfile(closures_store) or os.path.getsize(closures_store) == 0
+    needs_header = not os.path.isfile(closures_store) or os.path.getsize(closures_store) == 0
     with open(closures_store, "a", newline="") as f:  # append only: an earlier closure is never rewritten
         writer = csv.DictWriter(f, CLOSURE_FIELDS)
-        if new:
+        if needs_header:
             writer.writeheader()
         writer.writerow({"date": datetime.date.today().isoformat(), "job_id": job_id,
                          "observation_id": obs_id, "reason": reason.strip()})
