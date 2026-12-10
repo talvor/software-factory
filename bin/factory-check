@@ -10,6 +10,8 @@ EXPECTED = {
     "release": ["release.md", "review-security.md"],
     "incident": ["incident.md"],
 }
+STATUSES = ("new", "spec", "design", "plan", "build", "review", "docs", "awaiting-human-merge",
+            "awaiting-human-approval", "escalated", "done", "merged", "abandoned")
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.\w+$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.\w+$")
 SKIP = re.compile(r"\.(skip|only)\(|\bx(it|describe)\(|@pytest\.mark\.(skip|xfail)|@(Disabled|Ignore)\b|\bt\.Skip\(|#\[ignore\]")
 SECRET = re.compile(r"(^|/)\.env(\.(?!example|sample|template)[\w.-]+)?$|\.(pem|p12|pfx)$|(^|/)id_(rsa|ed25519)$")
@@ -40,7 +42,7 @@ def field(name):
 kind, status, worktree, branch = field("Type"), field("Status"), field("Worktree"), field("Branch")
 if kind not in EXPECTED:
     sys.exit(f"factory-check: unsupported job type '{kind}'")
-finished = status.startswith("awaiting-human") or status == "done"
+finished = status.startswith("awaiting-human") or status in ("done", "merged")
 
 if "<the original request" in job:
     report("FAIL", "request", "job.md still has the request placeholder")
@@ -67,6 +69,8 @@ for section, text in (("Decisions", decisions), ("Log", log)):
         previous = stamp
 if status in ("", "new"):
     report("FAIL", "status", "status was never updated")
+elif status not in STATUSES:
+    report("WARN", "status", f"'{status}' is not a known status")
 for name in ["stack.md", *EXPECTED[kind]]:
     path = os.path.join(job_dir, name)
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
