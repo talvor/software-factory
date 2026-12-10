@@ -98,8 +98,12 @@ for name in ["stack.md", *EXPECTED[kind]]:
         report("FAIL" if finished else "WARN", "output", f"{name} is missing or empty")
 
 base = field("Base").split("@")[-1].strip()
+cleaned = status in ("merged", "done") and any(row[1].lower() == "cleanup" for row in rows)
 if not os.path.isdir(worktree):
-    report("FAIL", "worktree", f"{worktree or '(none recorded)'} does not exist")
+    if cleaned:
+        report("INFO", "worktree", "removed after merge (Log has a cleanup row)")
+    else:
+        report("FAIL", "worktree", f"{worktree or '(none recorded)'} does not exist")
 else:
     current = (git(worktree, "branch", "--show-current") or "").strip()
     expected = branch if branch.startswith("factory/") else ""
