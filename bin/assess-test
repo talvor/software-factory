@@ -293,8 +293,8 @@ try:
     repo = new_copy(); copies.append(repo)
     observe(repo, "20260101-controls", obs(
         "O1 (should-fix) category: automated checks",
-        "Suggestion: add \x9b31mred\x9b0m and \x9d0;title\x9c then \x80\x9f and ‮esrever‬ with"
-        " ‪‫‭⁦⁧⁨⁩ marks.",
+        "Suggestion: add \x9b31mred\x9b0m and \x9d0;title\x9c then \x80\x9f and \U0000202eesrever\U0000202c with"
+        " \U0000202a\U0000202b\U0000202d\U00002066\U00002067\U00002068\U00002069 marks.",
         "developer-built: check"))
     code, header, rows, out = listing(repo)
     case("security: open-suggestions output has no C1 control characters taken from a suggestion",
