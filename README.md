@@ -57,7 +57,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 | Step | Who | What it does | Output |
 |---|---|---|---|
 | Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished specialists | `metrics/events.jsonl` |
-| Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
+| Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, `stack.md` written after a specialist ran, a missing CI record, an unknown status, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
 | Check skills | `bin/skill-check` | checks the installed skills: each skill an agent lists exists and at most two load, no agent can call arbitrary skills, and each vendored skill carries its source, commit and licence, is described as for factory agents and has no name clash with the plugin | printed `FAIL` lines |
 | Grade | evaluator | grades every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
 | Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them | `observations.md` |
