@@ -21,8 +21,8 @@ AVOID = {
     r"humans?": "developer",
     r"human-review": "decision-page",
 }
-# A line containing one of these is an identifier or a record kept for compatibility, not wording.
-ALLOWED = ["FACTORY_TARGET_REPO", "awaiting-human", "Decisions by the human", "SubagentStop"]
+# A line containing one of these is an identifier, a record kept for compatibility or a legacy Log value a test uses, not wording.
+ALLOWED = ["FACTORY_TARGET_REPO", "awaiting-human", "Decisions by the human", "SubagentStop", 'LEGACY_AGENT = "human"']
 
 def files():
     for entry in SCAN:
