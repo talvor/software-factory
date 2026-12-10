@@ -7,7 +7,7 @@
 - **Branch:** <branch>
 - **Base:** <base>
 - **Factory version:** <factory-version>
-- **Status:** new | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | abandoned
+- **Status:** new | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | merged | abandoned
 - **Opened:** <YYYY-MM-DD HH:MM>
 
 ## Request
