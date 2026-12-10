@@ -138,8 +138,7 @@ def marked(job_id):
             if not structural:
                 continue
             if kind is None and (marker := MARKER.match(line)):
-                value = marker.group(1).replace("`", "").replace("*", "").split()
-                kind = value[0].rstrip(".,;") if value else ""
+                kind = marker.group(1).replace("`", "").replace("*", "").strip()
             elif suggestion is None and (field := SUGGESTION.match(line)):
                 suggestion = field.group(1).strip()
                 if not suggestion:  # the suggestion starts on the next line
