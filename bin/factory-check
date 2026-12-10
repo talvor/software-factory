@@ -47,6 +47,18 @@ finished = status.startswith("awaiting-human") or status in ("done", "merged")
 if "<the original request" in job:
     report("FAIL", "request", "job.md still has the request placeholder")
 log = job.split("## Log", 1)[-1]
+
+def log_rows(text):
+    """Data rows of the first Markdown table in text (the rows after its |---| line), as lists of stripped cells,
+    padded to at least five cells. No separator line means no data rows (a bullet-style Log)."""
+    lines = [l.strip() for l in text.splitlines() if l.strip().startswith("|")]
+    for i, line in enumerate(lines):
+        if re.fullmatch(r"\|[\s:|-]*", line) and "-" in line:
+            rows = [[cell.strip() for cell in l.strip("|").split("|")] for l in lines[i + 1:]]
+            return [row + [""] * (5 - len(row)) for row in rows]
+    return []
+
+rows = log_rows(log)
 if len([l for l in log.splitlines() if l.startswith("|")]) <= 2:
     report("FAIL", "log", "job.md has no stage log entries")
 # Times in the Log and in the Decisions section come from the clock: never in the future, never earlier than
@@ -71,6 +83,15 @@ if status in ("", "new"):
     report("FAIL", "status", "status was never updated")
 elif status not in STATUSES:
     report("WARN", "status", f"'{status}' is not a known status")
+# stack.md is written before any specialist runs: the first Log row naming it in its Output cell must come
+# before the first row whose Agent is not the orchestrator or the developer (rows with no Agent are skipped).
+if kind in ("feature", "bug"):
+    first_agent = next((i for i, row in enumerate(rows) if row[2] and row[2].lower() not in ("orchestrator", "developer")), None)
+    first_stack = next((i for i, row in enumerate(rows) if "stack.md" in row[4]), None)
+    if first_agent is not None and first_stack is None:
+        report("FAIL", "stack-order", f"no Log row names stack.md, but {rows[first_agent][2]} ran at row {first_agent + 1}")
+    elif first_agent is not None and first_stack > first_agent:
+        report("FAIL", "stack-order", f"stack.md is first named in the Log at row {first_stack + 1}, after {rows[first_agent][2]} at row {first_agent + 1}")
 for name in ["stack.md", *EXPECTED[kind]]:
     path = os.path.join(job_dir, name)
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
