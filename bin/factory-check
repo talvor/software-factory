@@ -57,6 +57,9 @@ kind, status, worktree, branch = field("Type"), field("Status"), field("Worktree
 if kind not in EXPECTED:
     sys.exit(f"factory-check: unsupported job type '{kind}'")
 finished = status.startswith("awaiting-human") or status in ("done", "merged")
+project_path = field("Project path")
+if os.path.isabs(project_path) and os.path.realpath(project_path) == root:
+    report("INFO", "self-job", "project path is the factory root")
 
 if "<the original request" in job:
     report("FAIL", "request", "job.md still has the request placeholder")
