@@ -134,6 +134,7 @@ CLEANUP = ("cleanup", "orchestrator", "worktree removed", "-")
 FSTACK = ("survey", "foreman", "stack surveyed", "`stack.md`")
 DISPATCH = ("intake", "dispatcher", "job opened, foreman started", "`job.md`")
 DISPATCH_CLEANUP = ("cleanup", "dispatcher", "merged, window closed", "-")
+HANDOVER = ("handover", "dispatcher", "took over job.md, window closed", "-")
 ASSESS = ("assessment", "evaluator", "graded", "`evaluation.md`")
 SESSION = "window=factory:x\nsession_id=3deaf1a8-3d91-4d1e-816a-90c06f2b4db6\nstarted=2026-12-11 10:00\nmode=start\n"
 LINE_FOREMAN_SKIP = "INFO foreman: skipped, no foreman.session (a job opened before foremen)"
@@ -387,6 +388,12 @@ CASES2 = [
          session=SESSION, state="stage=cleanup\n", log=[DISPATCH, FSTACK, IMPL, ASSESS, DISPATCH_CLEANUP]),
     case("with no Assessment row yet, a dispatcher row after the foreman's first row fails",
          [count("FAIL foreman-owner", 1)], session=SESSION, state="stage=build\n", log=[FSTACK, DISPATCH, IMPL]),
+    case("with no Assessment, the dispatcher's handover row ends the foreman's ownership (stopping failed)",
+         [count("FAIL foreman-owner", 0)], session=SESSION, state="stage=build\nfinished=stop-failed\n",
+         log=[FSTACK, IMPL, HANDOVER, ("abandoned", "dispatcher", "abandoned; Assessment not run: worktree gone", "-")]),
+    case("a handover row before Assessment is itself a dispatcher row while the foreman owns job.md",
+         [count("FAIL foreman-owner", 1)], session=SESSION, state="stage=assessment\n",
+         log=[FSTACK, IMPL, HANDOVER, ASSESS]),
     case("an evaluator row ends the foreman's ownership", [count("FAIL foreman-owner", 0)], session=SESSION,
          state="stage=cleanup\n",
          log=[FSTACK, ("assessment", "evaluator, observer", "graded", "`evaluation.md`"), DISPATCH_CLEANUP]),

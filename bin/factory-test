@@ -1,16 +1,128 @@
 #!/usr/bin/env python3
-"""Test the command line bin/factory starts Claude Code with, against a throwaway copy of the factory.
+"""Test bin/factory, which starts the dispatcher in the tmux session `factory` (or goes back to it).
 usage: factory-test        exit 1 if any case fails
 
-Registers a throwaway project, puts a stub `claude` first on PATH that records its arguments, runs
-bin/factory and checks what it passed: the orchestrator agent, the installed factory settings (hooks that a
-plain session in the folder must not get), the installed factory-rules skill as an appended system prompt
-(a main session started with --agent doesn't preload its `skills:`), the project directory, and any extra
-arguments. Writes only to a temporary directory and needs no git identity."""
-import os, shutil, subprocess, sys, tempfile
+Runs a copy of bin/factory in a throwaway factory root with stubs first on PATH: `tmux` keeps a made-up server's
+sessions, windows and options in a JSON file (and runs a respawned window's command at once), and `claude`
+records its working folder, arguments and environment, or prints made-up sessions for `claude agents --json`.
+No real tmux session or Claude session is touched. Writes only to a temporary directory."""
+import json, os, re, shutil, subprocess, sys, tempfile, traceback
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-STUB = "#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$FACTORY_TEST_ARGS\"\n"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+NESTING = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+           "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
+           "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+           "CLAUDE_PID", "CLAUDE_EFFORT"]
+CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+out = os.environ["FACTORY_TEST"]
+if sys.argv[1:3] == ["agents", "--json"]:
+    path = os.path.join(out, "agents.json")
+    print(open(path).read() if os.path.exists(path) else "[]")
+    sys.exit(0)
+n = len([f for f in os.listdir(out) if f.startswith("claude-")])
+env = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "CLAUDE"))}
+try:
+    record = open(os.path.join(os.getcwd(), "jobs", "_dispatcher", "session")).read()
+except OSError:
+    record = None
+json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env, "record": record},
+          open(os.path.join(out, f"claude-{n}.json"), "w"))
+"""
+# A made-up tmux. state.json: {"sessions": {name: {options}}, "windows": [{id, session, index, name, dead, options}]}.
+# New sessions number their first window from 1, like a tmux with base-index 1.
+TMUX = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+out = os.environ["FACTORY_TEST"]
+path = os.path.join(out, "tmux-state.json")
+state = json.load(open(path)) if os.path.exists(path) else {"sessions": {}, "windows": []}
+with open(os.path.join(out, "tmux-calls"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+verb, rest = args[0], args[1:]
+VALUED = {"-s", "-n", "-t", "-c", "-F"}
+opts, i = {}, 0
+while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+    if rest[i] in VALUED:
+        opts[rest[i]] = rest[i + 1]; i += 2
+    else:
+        opts[rest[i]] = True; i += 1
+if i < len(rest) and rest[i] == "--":
+    i += 1
+command = rest[i:]
+def save():
+    json.dump(state, open(path, "w"))
+def split(target):
+    session, _, window = target.lstrip("=").partition(":")
+    return session, window
+def find(target):
+    if target.startswith("@"):
+        return [w for w in state["windows"] if w["id"] == target]
+    session, window = split(target)
+    return [w for w in state["windows"] if w["session"] == session and window in (w["name"], str(w["index"]))]
+def fmt(w):
+    return (opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
+            .replace("#{pane_dead}", str(w["dead"])).replace("#{window_index}", str(w["index"])))
+def open_window(session, index):
+    if any(w["session"] == session and w["index"] == index for w in state["windows"]):
+        sys.exit("index in use")
+    w = {"id": "@%d" % (len(state["windows"]) + 10), "session": session, "index": index,
+         "name": opts.get("-n", "x"), "dead": 0, "options": {}, "first": command}
+    state["windows"].append(w)
+    save()
+    if "-P" in opts:
+        print(fmt(w))
+if verb == "has-session":
+    sys.exit(0 if split(opts["-t"])[0] in state["sessions"] else 1)
+elif verb == "new-session":
+    if opts["-s"] in state["sessions"]:
+        sys.exit("duplicate session")
+    state["sessions"][opts["-s"]] = {}
+    open_window(opts["-s"], 1)
+elif verb == "new-window":
+    session, window = split(opts["-t"])
+    if session not in state["sessions"]:
+        sys.exit("no such session")
+    used = {w["index"] for w in state["windows"] if w["session"] == session}
+    open_window(session, int(window) if window else max(used | {0}) + 1)
+elif verb == "list-windows":
+    session = split(opts["-t"])[0]
+    if session not in state["sessions"]:
+        sys.exit("no such session")
+    for w in state["windows"]:
+        if w["session"] == session:
+            print(fmt(w))
+elif verb == "move-window":
+    session, window = split(opts["-t"])
+    if any(w["session"] == session and str(w["index"]) == window for w in state["windows"]):
+        sys.exit("index in use")
+    for w in find(opts["-s"]):
+        w["index"] = int(window)
+    save()
+elif verb == "kill-window":
+    gone = find(opts["-t"])
+    state["windows"] = [w for w in state["windows"] if w not in gone]
+    save()
+elif verb == "respawn-window":
+    for w in find(opts["-t"]):
+        w["options_at_respawn"] = dict(w["options"])
+        w["respawned"] = command
+    save()
+    subprocess.run(command, cwd=opts.get("-c", "."))
+elif verb == "set-option":
+    if "-w" in opts:
+        for w in find(opts["-t"]):
+            w["options"][command[0]] = command[1]
+    else:
+        state["sessions"][split(opts["-t"])[0]][command[0]] = command[1]
+    save()
+elif verb in ("attach-session", "switch-client", "select-window"):
+    pass
+else:
+    sys.exit("stub tmux: unknown command " + verb)
+"""
 failed = 0
 
 
@@ -20,58 +132,202 @@ def report(ok, name, detail=""):
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
 
 
-def run(cwd, env, *cmd):
-    done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
-    if done.returncode:
-        raise RuntimeError(f"{' '.join(cmd)}: exit {done.returncode}: {done.stderr or done.stdout}")
-    return done.stdout
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode:
+        os.chmod(path, mode)
 
 
-def build(base, env):
-    factory, project = os.path.join(base, "factory"), os.path.join(base, "project")
-    os.makedirs(os.path.join(factory, "bin"))
-    for script in ("factory", "project"):
-        shutil.copy(os.path.join(root, "bin", script), os.path.join(factory, "bin", script))
-    os.makedirs(project)
-    with open(os.path.join(project, "README.md"), "w", encoding="utf-8") as handle:
-        handle.write("# Throwaway\n")
-    run(project, env, "git", "init", "-q", "-b", "main")
-    run(project, env, "git", "add", ".")
-    run(project, env, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
-    run(factory, env, "bash", "bin/project", "add", project, "throwaway")
-    stubs = os.path.join(base, "stubs")
-    os.makedirs(stubs)
-    with open(os.path.join(stubs, "claude"), "w", encoding="utf-8") as handle:
-        handle.write(STUB)
-    os.chmod(os.path.join(stubs, "claude"), 0o755)
-    return factory, project, stubs
+def flag(args, name):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
 
 
-def flag_value(args, flag):
-    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+class Factory:
+    def __init__(self, base):
+        self.base, self.root, self.out = base, os.path.join(base, "factory"), os.path.join(base, "out")
+        os.makedirs(self.out)
+        os.makedirs(os.path.join(self.root, "bin"))
+        shutil.copy(os.path.join(root, "bin", "factory"), os.path.join(self.root, "bin", "factory"))
+        os.makedirs(os.path.join(self.root, "jobs"))
+        stubs = os.path.join(base, "stubs")
+        write(os.path.join(stubs, "claude"), CLAUDE, 0o755)
+        write(os.path.join(stubs, "tmux"), TMUX, 0o755)
+        tools = os.path.join(base, "tools")
+        os.makedirs(tools)
+        for tool in ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
+                     "dirname", "pwd", "uuidgen"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(tools, tool))
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
+        self.env.update(PATH=stubs + os.pathsep + tools, FACTORY_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
+                        FACTORY_PROJECT="/stale/project", FACTORY_TARGET_REPO="/stale/project", FACTORY_JOB="stale")
+        # As if bin/factory was run from a shell inside a Claude Code session.
+        self.env.update({name: "1" for name in NESTING}, CLAUDE_CODE_USE_BEDROCK="1")
+
+    def run(self, *args, inside_tmux=False):
+        env = dict(self.env, **({"TMUX": "/tmp/tmux-1/default,1,0"} if inside_tmux else {}))
+        return subprocess.run([os.path.join(self.root, "bin", "factory"), *args], cwd=self.base, env=env,
+                              capture_output=True, text=True)
+
+    def tmux(self):
+        path = os.path.join(self.out, "tmux-state.json")
+        return json.load(open(path)) if os.path.exists(path) else {"sessions": {}, "windows": []}
+
+    def set_tmux(self, state):
+        json.dump(state, open(os.path.join(self.out, "tmux-state.json"), "w"))
+
+    def calls(self):
+        path = os.path.join(self.out, "tmux-calls")
+        return [json.loads(line) for line in open(path)] if os.path.exists(path) else []
+
+    def claude_runs(self):
+        names = sorted((f for f in os.listdir(self.out) if f.startswith("claude-")), key=lambda f: int(f[7:-5]))
+        return [json.load(open(os.path.join(self.out, f))) for f in names]
+
+    def record(self):
+        try:
+            text = open(os.path.join(self.root, "jobs", "_dispatcher", "session")).read()
+        except OSError:
+            return None
+        return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def test_fresh(base):
+    f = Factory(base)
+    done = f.run()
+    report(done.returncode == 0, "bin/factory starts with no arguments", done.stderr)
+    tmux = f.tmux()
+    report(list(tmux["sessions"]) == ["factory"], "it creates the tmux session 'factory'", str(tmux["sessions"]))
+    created = [c for c in f.calls() if c[0] == "new-session"]
+    report(bool(created) and "-d" in created[0], "the session is created detached", str(created))
+    windows = tmux["windows"]
+    report([(w["name"], w["index"]) for w in windows] == [("dispatcher", 0)],
+           "it has one window, 0, named dispatcher (even with tmux numbering from 1)", str(windows))
+    report(bool(windows) and windows[0].get("options_at_respawn", {}).get("remain-on-exit") == "on",
+           "remain-on-exit is on before the dispatcher starts, so an exit leaves a dead pane to see", str(windows))
+    options = tmux["sessions"].get("factory", {})
+    report(options.get("status-interval") == "30", "the status line refreshes every 30 seconds", str(options))
+    report(re.search(r"#\(.*bin/jobs'? --summary\)", options.get("status-right", "")) is not None,
+           "the status line shows bin/jobs --summary",
+           str(options))
+    runs = f.claude_runs()
+    report(len(runs) == 1, "it runs claude once", str(runs))
+    if not runs:
+        return
+    run = runs[0]
+    args = run["args"]
+    report(run["cwd"] == f.root, "claude runs from the factory root", run["cwd"])
+    report(flag(args, "--agent") == "dispatcher", "claude --agent dispatcher", str(args))
+    report(flag(args, "--settings") == ".claude/factory-settings.json", "--settings .claude/factory-settings.json",
+           str(args))
+    report(flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
+           "the factory-rules skill is appended to the system prompt", str(args))
+    session_id = flag(args, "--session-id") or ""
+    report(re.fullmatch(UUID, session_id) is not None, "a new --session-id uuid", str(args))
+    report(flag(args, "--name") == "factory-dispatcher", "the session is named factory-dispatcher", str(args))
+    report("--add-dir" not in args, "no --add-dir: the dispatcher spans projects", str(args))
+    report(len(args) >= 2 and args[-2] == "--" and args[-1], "a first prompt, after `--`", str(args))
+    report(not any(a.startswith(("--permission-mode", "--dangerously", "--allowed")) for a in args),
+           "no permission flags", str(args))
+    report(not set(NESTING) & set(run["env"]), "the calling Claude session's variables are not passed on",
+           str(sorted(set(NESTING) & set(run["env"]))))
+    report(not any(k.startswith("FACTORY_") and k != "FACTORY_TEST" for k in run["env"]),
+           "no FACTORY_* variables are passed on (FACTORY_TEST is the stubs' own)",
+           str(run["env"]))
+    report(run["env"].get("CLAUDE_CODE_USE_BEDROCK") == "1", "the developer's own Claude Code settings are kept",
+           str(run["env"]))
+    record = f.record() or {}
+    report(record.get("session_id") == session_id and record.get("name") == "factory-dispatcher"
+           and record.get("window") == "factory:dispatcher" and re.fullmatch(STAMP, record.get("started", "")),
+           "jobs/_dispatcher/session records the session id, name, window and start time", str(record))
+    report(run["record"] is not None and f"session_id={session_id}" in run["record"],
+           "the record is written before the dispatcher starts, so its hooks see it", str(run["record"]))
+    attach = [c for c in f.calls() if c[0] in ("attach-session", "switch-client")]
+    report(len(attach) == 1 and attach[0][0] == "attach-session", "outside tmux it attaches", str(attach))
+
+
+def test_again(base):
+    f = Factory(base)
+    f.run()
+    before = f.record()
+    done = f.run(inside_tmux=True)
+    report(done.returncode == 0 and len(f.claude_runs()) == 1, "a second run with a live dispatcher starts none",
+           done.stderr)
+    report(f.record() == before, "a live dispatcher's record is kept", f"{before} {f.record()}")
+    report([w["name"] for w in f.tmux()["windows"]] == ["dispatcher"], "no second dispatcher window",
+           str(f.tmux()["windows"]))
+    attach = [c for c in f.calls() if c[0] in ("attach-session", "switch-client")]
+    report(attach[-1][0] == "switch-client", "inside tmux it switches the client instead of attaching", str(attach))
+    done = f.run("some-project")
+    report(done.returncode != 0 and len(f.claude_runs()) == 1, "any argument is refused (no project, no -p)",
+           done.stderr)
+    done = f.run("-p", "/fix-bug x")
+    report(done.returncode != 0 and len(f.claude_runs()) == 1, "-p is refused", done.stderr)
+
+
+def test_dead(base):
+    f = Factory(base)
+    f.run()
+    first = f.record()
+    state = f.tmux()
+    state["windows"][0]["dead"] = 1
+    state["windows"].append({"id": "@99", "session": "factory", "index": 1, "name": "20261211-job", "dead": 0,
+                             "options": {}})
+    f.set_tmux(state)
+    done = f.run()
+    runs = f.claude_runs()
+    report(done.returncode == 0 and len(runs) == 2, "a dead dispatcher window is replaced by a new dispatcher",
+           done.stderr)
+    windows = f.tmux()["windows"]
+    report(sorted((w["name"], w["index"], w["dead"]) for w in windows) == [("20261211-job", 1, 0), ("dispatcher", 0, 0)],
+           "the dead window is closed, a foreman's window is left alone, and the new one is window 0", str(windows))
+    record = f.record() or {}
+    report(len(runs) == 2 and record.get("session_id") == flag(runs[1]["args"], "--session-id")
+           and record.get("session_id") != (first or {}).get("session_id"),
+           "the record is replaced with the new session id", f"{first} {record}")
+
+
+def test_window_gone(base):
+    f = Factory(base)
+    f.set_tmux({"sessions": {"factory": {}}, "windows": [
+        {"id": "@5", "session": "factory", "index": 0, "name": "20261211-job", "dead": 0, "options": {}}]})
+    write(os.path.join(f.root, "jobs", "_dispatcher", "session"),
+          "window=factory:dispatcher\nsession_id=11111111-1111-4111-8111-111111111111\nname=factory-dispatcher\n")
+    done = f.run()
+    runs = f.claude_runs()
+    report(done.returncode == 0 and len(runs) == 1, "a session with no dispatcher window gets one", done.stderr)
+    names = sorted((w["name"], w["dead"]) for w in f.tmux()["windows"])
+    report(names == [("20261211-job", 0), ("dispatcher", 0)], "the foreman's window is kept beside it", str(names))
+    report(runs and (f.record() or {}).get("session_id") == flag(runs[0]["args"], "--session-id"),
+           "a record whose session is no longer alive is replaced", str(f.record()))
+    options = f.tmux()["sessions"]["factory"]
+    report(re.search(r"#\(.*bin/jobs'? --summary\)", options.get("status-right", "")) is not None,
+           "the status line is set on an existing session",
+           str(options))
+
+
+def test_alive_elsewhere(base):
+    f = Factory(base)
+    alive = "33333333-3333-4333-8333-333333333333"
+    write(os.path.join(f.root, "jobs", "_dispatcher", "session"), f"session_id={alive}\nname=factory-dispatcher\n")
+    write(os.path.join(f.out, "agents.json"), json.dumps([{"sessionId": alive, "status": "idle", "kind": "interactive"}]))
+    done = f.run()
+    report(done.returncode != 0 and not f.claude_runs(),
+           "it refuses to start a dispatcher while the recorded session is still alive elsewhere", done.stderr)
+    report((f.record() or {}).get("session_id") == alive, "and keeps that record", str(f.record()))
 
 
 base = os.path.realpath(tempfile.mkdtemp(prefix="factory-test-"))
 try:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_"))}
-    env.update(HOME=base, XDG_CONFIG_HOME=base, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    factory, project, stubs = build(base, env)
-    env.update(PATH=stubs + os.pathsep + env.get("PATH", ""), FACTORY_TEST_ARGS=os.path.join(base, "args"))
-    run(base, env, "bash", os.path.join(factory, "bin", "factory"), "throwaway", "-p", "/fix-bug x")
-    with open(env["FACTORY_TEST_ARGS"], encoding="utf-8") as handle:
-        cwd, *args = handle.read().splitlines()
-    report(cwd == factory, "runs claude from the factory root", cwd)
-    report(flag_value(args, "--agent") == "orchestrator", "starts the orchestrator agent", str(args))
-    report(flag_value(args, "--settings") == ".claude/factory-settings.json",
-           "passes the installed factory settings with --settings", str(args))
-    report(flag_value(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
-           "appends the installed factory-rules skill to the system prompt", str(args))
-    report(flag_value(args, "--add-dir") == project, "gives Claude the project directory", str(args))
-    report(args[-2:] == ["-p", "/fix-bug x"], "passes extra arguments through, last", str(args))
-except (OSError, RuntimeError, ValueError) as error:
-    report(False, "run bin/factory against a throwaway project", str(error))
+    for name, test in [("fresh", test_fresh), ("again", test_again), ("dead", test_dead),
+                       ("gone", test_window_gone), ("elsewhere", test_alive_elsewhere)]:
+        test(os.path.join(base, name))
+except (OSError, ValueError, KeyError) as error:
+    report(False, "run bin/factory", "".join(traceback.format_exception(error)))
 finally:
     shutil.rmtree(base, ignore_errors=True)
-
 print(f"factory-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)

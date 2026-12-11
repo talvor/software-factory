@@ -277,6 +277,8 @@ def test_start(base):
     args = run["args"]
     report(run["cwd"] == f.root, "claude runs from the factory root", run["cwd"])
     report(flag(args, "--agent") == "foreman", "claude --agent foreman", str(args))
+    report(flag(args, "--name") == JOB, "the session is named by the job id, the address the dispatcher nudges",
+           str(args))
     report(re.fullmatch(UUID, flag(args, "--session-id") or "") is not None, "a new --session-id uuid", str(args))
     report(flag(args, "--settings") == ".claude/factory-settings.json", "--settings .claude/factory-settings.json", str(args))
     report(flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
@@ -295,8 +297,8 @@ def test_start(base):
     report(run["env"].get("FACTORY_PROJECT") == f.project, "FACTORY_PROJECT is the job's project", str(run["env"]))
     record = session_of(f)
     report(record.get("window") == f"factory:{JOB}" and record.get("session_id") == flag(args, "--session-id")
-           and re.fullmatch(STAMP, record.get("started", "")) is not None,
-           "foreman.session records the window, the session id and the start time", str(record))
+           and re.fullmatch(STAMP, record.get("started", "")) is not None and record.get("name") == JOB,
+           "foreman.session records the window, the session id, its name and the start time", str(record))
 
     done = f.run("start-foreman", JOB)
     report(done.returncode != 0 and len(f.claude_runs()) == 1, "a second plain start is refused", done.stderr)
@@ -368,7 +370,7 @@ def test_recovery(base, option):
                f"{option} ({how}): the dead window is closed and one live window remains", str(windows))
         args, env = runs[1]["args"], runs[1]["env"]
         report(flag(args, "--agent") == "foreman" and flag(args, "--settings") == ".claude/factory-settings.json"
-               and flag(args, "--add-dir") == f.project
+               and flag(args, "--add-dir") == f.project and flag(args, "--name") == JOB
                and flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md"
                and env.get("FACTORY_JOB") == JOB and env.get("FACTORY_PROJECT") == f.project,
                f"{option} ({how}): the same flags and environment", f"{args} {env}")
