@@ -205,6 +205,22 @@ scenario("10/slice1-5 push-guard: the push-guard hook removed from pr-shepherd's
 scenario("10/slice1-5 push-guard: the push-guard hook removed from the orchestrator's frontmatter",
          drop_push_guard(ORCH), kinds={"push-guard"}, where="orchestrator")
 
+def move_push_guard_to_post(rel):
+    """Put the push-guard Bash entry under a PostToolUse key instead of PreToolUse."""
+    def go(text):
+        new = text.replace('    - matcher: "Bash"\n', '  PostToolUse:\n    - matcher: "Bash"\n', 1)
+        if new == text:
+            raise OSError(f"no Bash matcher found in {rel}")
+        return new
+    return lambda tmp: edit(tmp, rel, go)
+
+
+scenario("slice1-5 push-guard: a push-guard entry under PostToolUse instead of PreToolUse fails",
+         move_push_guard_to_post(ORCH), kinds={"push-guard"}, where="orchestrator")
+scenario("slice1-5 push-guard: a push-guard entry with a matcher other than Bash fails",
+         lambda tmp: edit(tmp, AGENT, lambda t: t.replace('- matcher: "Bash"', '- matcher: "Read"', 1)),
+         kinds={"push-guard"}, where="pr-shepherd")
+
 scenario("push-rule: a root without the factory-rules skill file must not pass the push guardrail check",
          lambda tmp: os.remove(os.path.join(tmp, RULES)), kinds={"push-rule", "skill-no-file"})
 

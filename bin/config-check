@@ -354,6 +354,20 @@ GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?(?:Bash|\*)[\"']?\s*\n\s*hooks
                          r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(PUSH_GUARD), re.M)
 
 
+def pre_tool_use_block(rows):
+    """The lines under `PreToolUse:` inside the frontmatter's `hooks:`, up to the next key at the same depth."""
+    for number, row in enumerate(rows):
+        key = re.match(r"^(\s+)PreToolUse:\s*$", row)
+        if key and any(re.match(r"^hooks:\s*$", r) for r in rows[:number]):
+            depth, block = len(key.group(1)), []
+            for line in rows[number + 1:]:
+                if line.strip() and len(line) - len(line.lstrip()) <= depth:
+                    break
+                block.append(line)
+            return "\n".join(block) + "\n"
+    return ""
+
+
 def check_push_rules(tools_by_name):
     """Only pr-shepherd pushes, and only factory/<job-id>: settings, agent files and the factory-rules skill
     must keep it so."""
@@ -377,8 +391,7 @@ def check_push_rules(tools_by_name):
         text = read(rel)
         if text is None:
             continue  # a missing file is already reported by the roster checks
-        front = "\n".join(row for _, row in frontmatter(text)[1]) + "\n"
-        if "PreToolUse:" not in front or not GUARD_ENTRY.search(front):
+        if not GUARD_ENTRY.search(pre_tool_use_block([row for _, row in frontmatter(text)[1]])):
             fail(rel, 1, "push-guard", f"{name}'s frontmatter has no PreToolUse hook on Bash that runs {PUSH_GUARD}")
     for name, tools in sorted(tools_by_name.items()):
         if name in ("orchestrator", "pr-shepherd") or name in READONLY or "Bash" not in tools:
