@@ -57,14 +57,16 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 | Step | Who | What it does | Output |
 |---|---|---|---|
 | Record | hooks → `bin/observe-event` | logs tool failures, blocked writes, auto-mode denials and finished specialists | `metrics/events.jsonl` |
-| Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, `stack.md` written after a specialist ran, a missing CI record, an unknown status, wrong branch, deleted or skipped tests, secret files | `jobs/<id>/checks.txt` |
+| Check | `bin/factory-check <job>` | mechanical checks: missing stages and outputs, `stack.md` written after a specialist ran, a missing CI record, an unknown status, wrong branch, deleted or skipped tests, secret files; an `INFO self-job` line when the job's project path is the factory itself | `jobs/<id>/checks.txt` |
 | Check skills | `bin/skill-check` | checks the installed skills: each skill an agent lists exists and at most two load, no agent can call arbitrary skills, and each vendored skill carries its source, commit and licence, is described as for factory agents and has no name clash with the plugin | printed `FAIL` lines |
 | Grade | evaluator | grades every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
-| Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them | `observations.md` |
+| Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them; marks a suggestion that needs a hook or check you build with a `developer-built: hook` or `developer-built: check` field | `observations.md` |
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
 | Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, reinstalls | merge commit |
 
 `bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. `bin/assess report --version <v>` shows, per agent, the jobs and average grade before and after factory version `<v>` (an agent with no jobs on one side shows `none`). Versions are ordered by the earliest date a grade was recorded for them, at day resolution, so the command fails if `<v>` shares that date with another version, leaves out grades whose version is `unknown`, and can be thrown off when re-grading an old job moves that version's date later. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
+
+`bin/assess open-suggestions` lists the observer suggestions marked `developer-built` that are not closed yet, one row per job and observation. When you have built or dropped one, `bin/assess close-suggestion <job-id> <observation-id> "<reason>"` closes it: the date and reason go to `metrics/suggestion-closures.csv`, and a closed item can't be closed again.
 
 What the improver can't change (`bin/improve check` rejects it): scripts, hooks, settings, any frontmatter (so no new tools, permissions or skills for an agent), every vendored skill, the evaluator, observer and improver definitions, and the guardrail, developer-question, assessment and hard-rule sections. It also rejects instructions that name a registered project.
 
@@ -103,7 +105,7 @@ projects.tsv              registered projects (local, not committed)
 worktrees/<project>/<id>/ per-job worktree of the project (not committed)
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
 jobs/_template/job.md
-metrics/                  events and grades (local, not committed)
+metrics/                  events, grades and suggestion closures (local, not committed)
 ```
 
 ## The agents

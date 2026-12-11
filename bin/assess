@@ -9,12 +9,34 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
                                 Versions are ordered by the earliest date a grade was recorded for them,
                                 at day resolution: it fails if <v> shares that date with another version,
                                 grades with version "unknown" are left out, and re-grading an old job
-                                stamps today's date and can move that version's date later."""
-import csv, datetime, os, re, sys
+                                stamps today's date and can move that version's date later.
+       assess open-suggestions  observer suggestions marked `developer-built: <kind>` that are not closed yet
+                                (job | observation | severity | kind | suggestion, by job id then observation number)
+       assess close-suggestion <job-id> <observation-id> "<reason>"
+                                close one of them on the developer's decision; the date and reason are kept
+                                in metrics/suggestion-closures.csv, and a closed item cannot be closed again"""
+import csv, datetime, os, re, sys, unicodedata
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 store = os.path.join(root, "metrics", "evaluations.csv")
 FIELDS = ["date", "job_id", "factory_version", "agent", "score", "verdict", "note"]
+jobs_dir = os.path.join(root, "jobs")
+closures_store = os.path.join(root, "metrics", "suggestion-closures.csv")
+CLOSURE_FIELDS = ["date", "job_id", "observation_id", "reason"]
+# Observation parsing, outside fenced blocks. OBS_HEADER and OBS_END are matched at column 0; MARKER and
+# SUGGESTION at column 0 or after the indent of a nested BULLET; FENCE after any indent.
+OBS_HEADER = re.compile(r"(?:#{1,6}\s+)?\**(O\d+)\s*\((blocking|should-fix|nit)\)", re.I)
+OBS_END = re.compile(r"#|RECOMMEND IMPROVEMENT")
+
+def field_pattern(name):
+    """A field line `name: value`, bulleted or not, bold or not; group 1 is the value."""
+    return re.compile(r"(?:[-*+]\s+)?\**" + name + r"\**\s*:\s*\**\s*(.*)$", re.I)
+
+MARKER = field_pattern(r"developer-built")
+SUGGESTION = field_pattern(r"suggestion(?:\s*\([^)]*\))?")
+BULLET = re.compile(r"[-*+]\s")
+FENCE = re.compile(r"```|~~~")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\U0000202a-\U0000202e\U00002066-\U00002069]")
 
 def load():
     if not os.path.isfile(store):
@@ -25,7 +47,7 @@ def load():
 def record(job_id):
     if not re.fullmatch(r"[\w-]+", job_id):
         sys.exit("assess: invalid job id")
-    job_dir = os.path.join(root, "jobs", job_id)
+    job_dir = os.path.join(jobs_dir, job_id)
     try:
         text = open(os.path.join(job_dir, "evaluation.md")).read()
         job = open(os.path.join(job_dir, "job.md")).read()
@@ -90,11 +112,114 @@ def compare(version):
     for agent, (before, after) in sorted(sides.items()):
         print(f"{agent} | {cell(before)} | {cell(after)}")
 
+def marked(job_id):
+    """The observations in jobs/<job_id>/observations.md whose own fields carry a developer-built marker, as dicts
+    with id, num, severity, kind and suggestion; the first marked occurrence of an id wins. A field counts only
+    when it starts a line of the observation's body outside a fence, at column 0 or as an indented (nested)
+    bullet, so a passing mention never does.
+    A missing or unreadable file gives []. job_id must already be valid."""
+    try:
+        with open(os.path.join(jobs_dir, job_id, "observations.md"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+    observations, current, fenced = [], None, None  # fenced: the fence that opened the current block
+    for line in lines:
+        fence = FENCE.match(line.lstrip())
+        if fenced:
+            if fence and fence.group() == fenced:
+                fenced = None
+            continue
+        if fence:
+            fenced = fence.group()
+            continue
+        structural = bool(line) and not line[0].isspace()
+        if structural and (header := OBS_HEADER.match(line)):
+            current = {"id": header.group(1), "severity": header.group(2), "body": []}
+            observations.append(current)
+        elif structural and OBS_END.match(line):
+            current = None
+        elif current is not None:
+            current["body"].append(line)
+    found, seen = [], set()
+    for obs in observations:
+        kind = suggestion = None
+        body = obs["body"]
+        for i, line in enumerate(body):
+            field_line = line.lstrip()
+            if field_line != line and not BULLET.match(field_line):
+                continue  # an indented line that is not a nested bullet continues the field above it
+            if kind is None and (marker := MARKER.match(field_line)):
+                kind = marker.group(1).replace("`", "").replace("*", "").strip()
+            elif suggestion is None and (field := SUGGESTION.match(field_line)):
+                suggestion = field.group(1).strip()
+                if not suggestion:  # the suggestion starts on the next line
+                    following = next((l for l in body[i + 1:] if l.strip()), "")
+                    suggestion = re.sub(r"^[-*]\s*", "", following.strip())
+        if kind is not None and obs["id"] not in seen:
+            seen.add(obs["id"])
+            found.append({"id": obs["id"], "num": int(obs["id"][1:]), "severity": obs["severity"],
+                          "kind": kind, "suggestion": suggestion or ""})
+    return found
+
+def closures():
+    """{(job_id, observation_id): record} from the closure store; the first record for a pair wins."""
+    if not os.path.isfile(closures_store):
+        return {}
+    found = {}
+    with open(closures_store, newline="") as f:
+        for r in csv.DictReader(f):
+            found.setdefault((r["job_id"], r["observation_id"]), r)
+    return found
+
+def open_suggestions():
+    try:
+        names = os.listdir(jobs_dir)
+    except OSError:  # no jobs folder
+        names = []
+    closed = closures()
+    rows = [(job_id, item) for job_id in names if re.fullmatch(r"[\w-]+", job_id)
+            for item in marked(job_id) if (job_id, item["id"]) not in closed]
+    if not rows:
+        print("No open suggestions.")
+        return
+    print("job | observation | severity | kind | suggestion")
+    for job_id, item in sorted(rows, key=lambda r: (r[0], r[1]["num"])):
+        cells = ["".join(ch for ch in CONTROL.sub("", c) if unicodedata.category(ch) != "Cf")  # Cf: format characters
+                 for c in (job_id, item["id"], item["severity"], item["kind"], item["suggestion"])]
+        print(" | ".join(cells))
+
+def close_suggestion(job_id, obs_id, reason):
+    if not re.fullmatch(r"[\w-]+", job_id):
+        sys.exit("assess: invalid job id")
+    if not re.fullmatch(r"O\d+", obs_id):
+        sys.exit("assess: invalid observation id (want O<number>)")
+    if not reason.strip():
+        sys.exit("assess: the reason is empty")
+    if obs_id not in {item["id"] for item in marked(job_id)}:
+        sys.exit(f"assess: {job_id} {obs_id} is not a marked observation")
+    earlier = closures().get((job_id, obs_id))
+    if earlier:
+        sys.exit(f"assess: {job_id} {obs_id} was already closed on {earlier['date']}")
+    os.makedirs(os.path.dirname(closures_store), exist_ok=True)
+    needs_header = not os.path.isfile(closures_store) or os.path.getsize(closures_store) == 0
+    with open(closures_store, "a", newline="") as f:  # append only: an earlier closure is never rewritten
+        writer = csv.DictWriter(f, CLOSURE_FIELDS)
+        if needs_header:
+            writer.writeheader()
+        writer.writerow({"date": datetime.date.today().isoformat(), "job_id": job_id,
+                         "observation_id": obs_id, "reason": reason.strip()})
+    print(f"Closed {job_id} {obs_id}")
+
 if len(sys.argv) == 3 and sys.argv[1] == "record":
     record(sys.argv[2])
 elif sys.argv[1:] == ["report"]:
     report()
 elif len(sys.argv) == 4 and sys.argv[1:3] == ["report", "--version"]:
     compare(sys.argv[3])
+elif sys.argv[1:] == ["open-suggestions"]:
+    open_suggestions()
+elif len(sys.argv) == 5 and sys.argv[1] == "close-suggestion":
+    close_suggestion(*sys.argv[2:])
 else:
     sys.exit(__doc__)

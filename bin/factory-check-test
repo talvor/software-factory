@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Test the timestamp check in `bin/factory-check` against a throwaway factory root.
+"""Test `bin/factory-check` against a throwaway factory root.
 usage: factory-check-test        exit 1 if any case fails
 
-Each case writes a job.md into a temporary jobs/ folder next to a copy of bin/factory-check and checks
-whether `WARN timestamps` appears. Entries in the Log and in the Decisions section must be read from the
-clock: not in the future, not earlier than the entry before, and (Log only) not earlier than the time the
-job opened.
-The second part tests stack order, the CI record, statuses and cleaned-up worktrees (see below).
-Writes only to a temporary directory."""
+The first part tests the timestamp check. Each case writes a job.md into a temporary jobs/ folder next to a
+copy of bin/factory-check and checks whether `WARN timestamps` appears. Entries in the Log and in the
+Decisions section must be read from the clock: not in the future, not earlier than the entry before, and
+(Log only) not earlier than the time the job opened.
+The second part tests stack order, the CI record, statuses, cleaned-up worktrees and the `INFO self-job`
+line (see below). Writes only to a temporary directory."""
 import datetime, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -106,7 +106,7 @@ JOB2 = """# Job: {id}
 
 - **Type:** {kind}
 - **Project:** p
-- **Worktree:** {worktree}
+{project_path}- **Worktree:** {worktree}
 - **Branch:** {branch}
 - **Base:** main @ {base}
 {version}- **Status:** {status}
@@ -190,9 +190,13 @@ LINE_CI_MISSING = "WARN ci-record: ci.md is missing"
 LINE_NO_SHEPHERD = "WARN ci-record: the Log has no 'pr-shepherd:' line"
 LINE_CLEANUP = "INFO worktree: removed after merge (Log has a cleanup row)"
 LEGACY_AGENT = "human"  # Agent value found in older job Logs
+SELF = "INFO self-job"
 
 # Defaults: feature job, status awaiting-human-merge, Factory version NEW, Log FINISHED_LOG, worktree missing,
-# no ci.md, no expected outputs.
+# no ci.md, no expected outputs, no Project path field. The worktree key takes "missing" (a path that does not
+# exist), "real" (a git worktree of a test project), "real+commit" (the same, with one commit on top), or any other
+# string, which is written as the Worktree field as it is, after placeholders such as {ROOT} are filled ("" leaves
+# the field empty).
 CASES2 = [
     # 2a. Stack order
     case("criterion 1: stack.md in row 1 before the implementer", [count("FAIL stack-order", 0)], log=[STACK, IMPL]),
@@ -318,6 +322,41 @@ CASES2 = [
     case("edge: a bullet-style Log has no cleanup row", [count("FAIL worktree", 1), count("INFO worktree", 0)],
          status="merged",
          log=["- {t} orchestrator: stack.md", "- {t} pr-shepherd: no PR: no remote", "- {t} cleanup: removed"]),
+
+    # 2d. The self-job line. "AC N" is acceptance criterion N of the spec of job
+    # 20261210-factory-check-self-job-and-open-items, and "edge" is one of that spec's edge cases. project_path is the
+    # job.md's Project path field (no line when absent). {ROOT} is the factory root, {PLAIN} a factory root that is not
+    # a git repository, {TEMP} the folder holding both (with a sibling folder 'other'), {LINK} a symbolic link to
+    # {ROOT}, and {JOB} the case's job id. AC 4 and AC 5 also compare two runs of one job: see with_and_without below.
+    case("AC 1: project path is the factory root gives one INFO self-job: line before RESULT:",
+         [count("INFO self-job:", 1), count("RESULT:", 1), ("last-prefix", "RESULT: ")], project_path="{ROOT}"),
+    *[case(f"AC 2 / edge: project path is {label}", [count(SELF, 0)], project_path=path)
+      for label, path in [("a sibling folder", "{TEMP}/other"),
+                          ("a folder whose name starts with the root's name", "{ROOT}-other"),
+                          ("a subfolder of the root", "{ROOT}/bin"), ("the root's parent", "{TEMP}"),
+                          ("another factory root", "{PLAIN}"), ("a path that does not exist", "/nonexistent/elsewhere")]],
+    case("edge: project path equal to the job's worktree path is not the factory root", [count(SELF, 0)],
+         project_path="/nonexistent/{JOB}"),
+    case("edge: only the Project path is compared (worktree field names the factory root)", [count(SELF, 0)],
+         project_path="{TEMP}/other", worktree="{ROOT}"),
+    *[case(f"AC 3: project path spelled with {label}", [count(SELF, 1)], project_path=path)
+      for label, path in [("a trailing slash", "{ROOT}/"), ("a symbolic link to the root", "{LINK}"),
+                          ("a symbolic link with a trailing slash", "{LINK}/"), ("a '..' part", "{ROOT}/bin/.."),
+                          ("a '.' part", "{ROOT}/."), ("'.' and '..' parts through a sibling", "{TEMP}/other/.././root")]],
+    case("AC 4: no Project path field", [count(SELF, 0)]),
+    case("AC 4: no Project path field gives no WARN or FAIL about it", [matching(r"^(WARN|FAIL).*(?i:project path)", 0)]),
+    case("AC 4: an empty Project path", [count(SELF, 0)], project_path=""),
+    case("AC 4: the template placeholder", [count(SELF, 0)], project_path="<repo-path>"),
+    *[case(f"AC 6: a {kind} self-job", [count(SELF, 1)], kind=kind, project_path="{ROOT}")
+      for kind in ["feature", "bug", "release", "incident"]],
+    *[case(f"AC 6: a self-job at status '{status}'", [count(SELF, 1)], status=status, project_path="{ROOT}")
+      for status in STATUSES + ["", "shipped"]],
+    case("edge: a factory root that is not a git repository still gets the line", [count(SELF, 1)],
+         root="plain", version=None, project_path="{PLAIN}"),
+    case("edge: a factory root that is not a git repository, other project path", [count(SELF, 0)],
+         root="plain", version=None, project_path="{TEMP}/other"),
+    *[case(f"edge: job type '{kind}' gets no self-job line", [count(SELF, 0)], kind=kind, project_path="{ROOT}")
+      for kind in ["improve", "improvement"]],
 ]
 
 
@@ -363,11 +402,96 @@ def problem(check, out, code):
     return None if got == n else f"{got} line(s) ({kind} '{want}'), expected {n}"
 
 
+def run_job(job_id, job):
+    """Write job_id's job.md (and any ci.md, outputs and worktree) as `job` says, then run the check on it."""
+    kind = job.get("kind", "feature")
+    factory = plain_root if job.get("root") == "plain" else git_root
+    folder = os.path.join(factory, "jobs", job_id)
+    branch = f"factory/{job_id}"
+    worktree = job.get("worktree", "missing")
+    if worktree == "missing":
+        worktree = f"/nonexistent/{job_id}"
+    elif worktree.startswith("real"):
+        path = os.path.join(temp, "wt", job_id)
+        if not os.path.isdir(path):  # a job run twice (with_and_without) keeps its first worktree
+            gitrun(project, "worktree", "add", "-q", "-b", branch, path, base_commit)
+            if worktree == "real+commit":  # a commit on top of the base: a secret-pattern file and a skip marker
+                put(os.path.join(path, "id_rsa"), "placeholder\n")
+                put(os.path.join(path, "tests", "test_example.py"),
+                    "import pytest\n\n@pytest.mark.skip\ndef test_example():\n    assert True\n")
+                gitrun(path, "add", ".")
+                gitrun(path, "commit", "-q", "-m", "work")
+        worktree = path
+    else:  # any other value is the Worktree field itself, as written, with placeholders filled (see Defaults)
+        worktree = fill(worktree, ids)
+    version = job.get("version", "{NEW}")
+    version = "" if version is None else f"- **Factory version:** {fill(version, ids)}\n"
+    project_path = job.get("project_path")
+    project_path = ("" if project_path is None
+                    else f"- **Project path:** {fill(project_path, ids).replace('{JOB}', job_id)}\n")
+    put(os.path.join(folder, "job.md"), JOB2.format(
+        id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
+        status=job.get("status", "awaiting-human-merge"), opened=past, log=log_text(job.get("log", FINISHED_LOG)),
+        project_path=project_path))
+    if "ci" in job:
+        put(os.path.join(folder, "ci.md"), job["ci"])
+    if job.get("outputs"):
+        for output in ["stack.md", *OUTPUTS[kind]]:
+            if output not in job.get("omit", []):
+                put(os.path.join(folder, output), "content\n")
+    env = dict(GIT_ENV, PATH=no_git_path) if job.get("nogit") else GIT_ENV
+    return subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
+                          capture_output=True, text=True, cwd=factory, env=env)
+
+
+def verdict(name, problems, output):
+    global failed
+    failed += bool(problems)
+    print(f"{'FAIL' if problems else 'ok  '} {name}" + (": " + "; ".join(problems) if problems else ""))
+    if problems:
+        print(output)
+
+
+pair_ids = iter(range(10000))
+
+
+def with_and_without(name, path, assertion, **job):
+    """Run one job without a Project path field, then with Project path `path`. assertion(before, after) takes the
+    two output line lists and exit codes and returns the problems found."""
+    job_id = f"20260103-pair{next(pair_ids)}"
+    before = run_job(job_id, job)
+    after = run_job(job_id, dict(job, project_path=path))
+    verdict(name, assertion(before.stdout.splitlines(), before.returncode, after.stdout.splitlines(), after.returncode),
+            "with:\n" + after.stdout + after.stderr + "\nwithout:\n" + before.stdout + before.stderr)
+
+
+def adds_no_warn_or_fail(before, before_code, after, after_code):
+    new = [l for l in after if l.startswith(("WARN", "FAIL")) and l not in before]
+    return [] if not new and after_code == before_code else [f"new lines {new}, exit {after_code} vs {before_code}"]
+
+
+def only_the_self_line_added(before, before_code, after, after_code):
+    rest = [l for l in after if not l.startswith(SELF)]
+    return ([] if rest == before and after_code == before_code and len(after) == len(before) + 1
+            else [f"exit {after_code} vs {before_code}"])
+
+
+def passes_with_self_line(before, before_code, after, after_code):
+    return ([] if before and before[-1] == "RESULT: OK" and before_code == 0 and after and after[-1] == "RESULT: OK"
+            and after_code == 0 and sum(1 for l in after if l.startswith(SELF)) == 1
+            and [l for l in after if not l.startswith(SELF)] == before
+            else [f"exit {after_code} vs {before_code}"])
+
+
 temp = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-test-"))
 try:
     git_root, plain_root = os.path.join(temp, "root"), os.path.join(temp, "plain")
     ids = make_root(git_root, True)
     make_root(plain_root, False)
+    os.makedirs(os.path.join(temp, "other"))  # a sibling of the factory root
+    os.makedirs(git_root + "-other")  # shares the factory root's name as a string prefix
+    os.symlink(git_root, os.path.join(temp, "link-to-root"))
+    ids.update({"{ROOT}": git_root, "{PLAIN}": plain_root, "{TEMP}": temp, "{LINK}": os.path.join(temp, "link-to-root")})
     project = os.path.join(temp, "project")
     put(os.path.join(project, "tests", "test_example.py"), "def test_example():\n    assert True\n")
     gitrun(project, "init", "-q", "-b", "main")
@@ -377,44 +501,22 @@ try:
     no_git_path = os.path.join(temp, "empty-path")
     os.makedirs(no_git_path)
     for number, (name, job, checks) in enumerate(CASES2):
-        job_id = f"20260102-case{number}"
-        kind = job.get("kind", "feature")
-        factory = plain_root if job.get("root") == "plain" else git_root
-        folder = os.path.join(factory, "jobs", job_id)
-        branch = f"factory/{job_id}"
-        worktree = job.get("worktree", "missing")
-        if worktree == "missing":
-            worktree = f"/nonexistent/{job_id}"
-        elif worktree.startswith("real"):
-            path = os.path.join(temp, "wt", job_id)
-            gitrun(project, "worktree", "add", "-q", "-b", branch, path, base_commit)
-            if worktree == "real+commit":  # a commit on top of the base: a secret-pattern file and a skip marker
-                put(os.path.join(path, "id_rsa"), "placeholder\n")
-                put(os.path.join(path, "tests", "test_example.py"),
-                    "import pytest\n\n@pytest.mark.skip\ndef test_example():\n    assert True\n")
-                gitrun(path, "add", ".")
-                gitrun(path, "commit", "-q", "-m", "work")
-            worktree = path
-        version = job.get("version", "{NEW}")
-        version = "" if version is None else f"- **Factory version:** {fill(version, ids)}\n"
-        put(os.path.join(folder, "job.md"), JOB2.format(
-            id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
-            status=job.get("status", "awaiting-human-merge"), opened=past, log=log_text(job.get("log", FINISHED_LOG))))
-        if "ci" in job:
-            put(os.path.join(folder, "ci.md"), job["ci"])
-        if job.get("outputs"):
-            for output in ["stack.md", *OUTPUTS[kind]]:
-                if output not in job.get("omit", []):
-                    put(os.path.join(folder, output), "content\n")
-        env = dict(GIT_ENV, PATH=no_git_path) if job.get("nogit") else GIT_ENV
-        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
-                              capture_output=True, text=True, cwd=factory, env=env)
+        done = run_job(f"20260102-case{number}", job)
         problems = [p for p in (problem((c[0], fill(c[1], ids) if isinstance(c[1], str) else c[1], *c[2:]),
                                         done.stdout, done.returncode) for c in checks) if p]
-        failed += bool(problems)
-        print(f"{'FAIL' if problems else 'ok  '} {name}" + (": " + "; ".join(problems) if problems else ""))
-        if problems:
-            print(done.stdout, done.stderr)
+        verdict(name, problems, done.stdout + done.stderr)
+
+    # AC 4: an empty or placeholder Project path adds no WARN or FAIL and keeps the exit code
+    for label, path in [("an empty Project path", ""), ("the template placeholder", "<repo-path>")]:
+        with_and_without(f"AC 4: {label} adds no WARN or FAIL", path, adds_no_warn_or_fail)
+    # AC 5: removing the self-job line leaves the output and exit code of the same job without the field
+    for kind, status in [("feature", "awaiting-human-merge"), ("feature", "build"), ("bug", "done"),
+                         ("release", "awaiting-human-approval"), ("incident", "done"), ("feature", "shipped")]:
+        with_and_without(f"AC 5: {kind} at {status}: output minus the self-job line and exit code are unchanged",
+                         "{ROOT}", only_the_self_line_added, kind=kind, status=status)
+    # AC 5: a job whose check passes still passes, with RESULT: OK and exit 0
+    with_and_without("AC 5: a passing self-job keeps RESULT: OK and exit 0", "{ROOT}", passes_with_self_line,
+                     worktree="real", outputs=True)
 finally:
     shutil.rmtree(temp, ignore_errors=True)
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")

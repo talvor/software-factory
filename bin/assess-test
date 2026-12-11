@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Test `bin/assess report` against a throwaway copy of the factory.
+"""Test `bin/assess` against throwaway copies of the factory.
 usage: assess-test        exit 1 if any case fails
 
-Each case writes a grades file into a temporary copy and runs `assess report`. Covers the plain
-report (existing grade files load unchanged) and `report --version <v>` (average grade and job
-count per agent before and after a factory version). Writes only to a temporary directory."""
-import os, shutil, subprocess, sys, tempfile
+The first part writes a grades file into a temporary copy and runs `assess report`. It covers the plain
+report (existing grade files load unchanged) and `report --version <v>` (average grade and job count per
+agent before and after a factory version).
+The second part writes observations files into a temporary jobs folder and runs `assess open-suggestions`
+and `assess close-suggestion` (see below). Writes only to temporary directories, removed on exit."""
+import atexit, datetime, os, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 HEADER = "date,job_id,factory_version,agent,score,verdict,note\n"
@@ -17,20 +19,33 @@ ROWS = [
     "2026-01-05,j3,v2,tester,3,pass,n",
 ]
 
-def run(rows, *args):
+copies = []
+atexit.register(lambda: [shutil.rmtree(repo, ignore_errors=True) for repo in copies])
+
+def new_copy():
+    """A throwaway factory root holding a copy of bin/assess and an empty metrics folder. It is registered in
+    `copies` as soon as it exists, so it is removed on exit even if a later setup step fails."""
     repo = tempfile.mkdtemp(prefix="assess-test-")
-    try:
-        os.makedirs(os.path.join(repo, "bin"))
-        os.makedirs(os.path.join(repo, "metrics"))
-        shutil.copy(os.path.join(root, "bin", "assess"), os.path.join(repo, "bin", "assess"))
-        if rows is not None:
-            with open(os.path.join(repo, "metrics", "evaluations.csv"), "w", encoding="utf-8") as f:
-                f.write(HEADER + "".join(r + "\n" for r in rows))
-        done = subprocess.run(["python3", "-I", "-B", "bin/assess", *args], cwd=repo, capture_output=True,
-                              text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-        return done.returncode, done.stdout + done.stderr
-    finally:
-        shutil.rmtree(repo, ignore_errors=True)
+    copies.append(repo)
+    os.makedirs(os.path.join(repo, "bin"))
+    os.makedirs(os.path.join(repo, "metrics"))
+    shutil.copy(os.path.join(root, "bin", "assess"), os.path.join(repo, "bin", "assess"))
+    return repo
+
+def call(repo, *args):
+    """Run bin/assess in repo. Returns (exit code, stdout, stderr)."""
+    done = subprocess.run(["python3", "-I", "-B", "bin/assess", *args], cwd=repo, capture_output=True,
+                          text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    return done.returncode, done.stdout, done.stderr
+
+def run(rows, *args):
+    """Run bin/assess in a fresh copy whose grades file holds rows (no file if None). Returns (exit code, output)."""
+    repo = new_copy()
+    if rows is not None:
+        with open(os.path.join(repo, "metrics", "evaluations.csv"), "w", encoding="utf-8") as f:
+            f.write(HEADER + "".join(r + "\n" for r in rows))
+    code, out, err = call(repo, *args)
+    return code, out + err
 
 def lines(out):
     return [l.strip() for l in out.splitlines()]
@@ -74,6 +89,423 @@ case("unknown cannot be chosen", code != 0, out)
 
 code, out = run(ROWS, "report", "--version")
 case("missing version argument", code != 0, out)
+
+# ---------------------------------------------------------------------------------------------------------
+# Open suggestions: `assess open-suggestions` and `assess close-suggestion`. "AC N" is acceptance criterion N
+# of the spec of job 20261210-factory-check-self-job-and-open-items, and "edge" is one of that spec's edge
+# cases. Fixtures are observations files in a throwaway jobs folder, written in the three header shapes real
+# observations use. Closure state is reached only through `close-suggestion`.
+LIST_HEADER = ["job", "observation", "severity", "kind", "suggestion"]
+NONE_LEFT = "No open suggestions."
+TODAY = datetime.date.today().isoformat()
+
+PLAIN = """OBSERVATIONS (job {job})
+
+O1 (should-fix) category: automated checks
+What happened: a push was refused by the hook.
+Recurrence: none yet.
+Cause: the hook splits on redirections.
+Suggestion: strip redirections before matching in the hook.
+developer-built: hook
+
+O2 (nit) category: standards
+What happened: a word was off.
+Cause: prose.
+Suggestion: reword one line.
+
+RECOMMEND IMPROVEMENT: no
+"""
+
+BOLD = """OBSERVATIONS
+
+**O1 (blocking): a test path is refused.**
+- **Category:** standards
+- **What happened:** the guard refused a test file name.
+- **Cause:** the guard's pattern.
+- **Suggestion:** add a check that test names match the guard.
+- **Developer-built:** check
+
+**O2 (should-fix): a brief was vague.**
+- **Category:** information access
+- **What happened:** the brief left out a file.
+- **Suggestion:** one sentence in the brief template.
+"""
+
+NOCAT = """OBSERVATIONS
+
+Job `{job}`, assessment.
+
+**O3 (nit): a denied command is not in the log.**
+- What happened: a command was denied.
+- Cause: event detail is limited.
+- Suggestion: have the event hook keep the whole command.
+- DEVELOPER-BUILT: hook
+"""
+
+def obs(header, *body):
+    return header + "\n" + "".join(l + "\n" for l in body) + "\n"
+
+def write(repo, rel, text):
+    path = os.path.join(repo, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = "wb" if isinstance(text, bytes) else "w"
+    with open(path, mode, **({} if isinstance(text, bytes) else {"encoding": "utf-8"})) as f:
+        f.write(text)
+
+def observe(repo, job, text):
+    write(repo, os.path.join("jobs", job, "observations.md"), text.replace("{job}", job))
+
+def listing(repo):
+    """Runs open-suggestions. Returns (exit code, header fields or None, rows as field lists, raw output)."""
+    code, out, err = call(repo, "open-suggestions")
+    got = [l for l in out.splitlines() if l.strip()]
+    header = [f.strip() for f in got[0].split("|")] if got and "|" in got[0] else None
+    rows = [[f.strip() for f in l.split("|", 4)] for l in got[1:]] if header else []
+    return code, header, rows, out + err
+
+def keys(rows):
+    return [(r[0], r[1]) for r in rows]
+
+def snapshot(top, skip=()):
+    files = {}
+    for folder, _, names in os.walk(top):
+        for name in names:
+            rel = os.path.relpath(os.path.join(folder, name), top)
+            if rel.split(os.sep)[0] in skip or "__pycache__" in rel:
+                continue
+            try:
+                with open(os.path.join(folder, name), "rb") as f:
+                    files[rel] = f.read()
+            except OSError:
+                files[rel] = None
+    return files
+
+# AC 8, AC 10: each header shape, with the marker bold or not, bulleted or not, in any letter case
+repo = new_copy()
+observe(repo, "20260101-plain", PLAIN)
+observe(repo, "20260102-bold", BOLD)
+observe(repo, "20260103-nocat", NOCAT)
+observe(repo, "20260104-boldmarker", obs("O5 (should-fix) category: automated checks",
+                                        "What happened: x.", "Suggestion: add a guard script.",
+                                        "**developer-built:** check"))
+observe(repo, "20260105-bulletplain", obs("O6 (nit) category: standards", "What happened: x.",
+                                         "Suggestion: warn in the check.", "- Developer-Built: check"))
+code, header, rows, out = listing(repo)
+case("AC 8: open-suggestions exits 0 and prints the header first", code == 0 and header == LIST_HEADER, out)
+case("AC 8 / AC 10: plain-line shape row",
+     ["20260101-plain", "O1", "should-fix", "hook", "strip redirections before matching in the hook."] in rows, out)
+case("AC 10: bold-title shape row (bulleted bold marker)",
+     any(r[:4] == ["20260102-bold", "O1", "blocking", "check"]
+         and "add a check that test names match the guard." in r[4] for r in rows), out)
+case("AC 10: no-category shape row (upper-case marker)",
+     any(r[:4] == ["20260103-nocat", "O3", "nit", "hook"]
+         and "have the event hook keep the whole command." in r[4] for r in rows), out)
+case("AC 10: bold marker that is not bulleted", any(r[:4] == ["20260104-boldmarker", "O5", "should-fix", "check"]
+                                                   for r in rows), out)
+case("AC 10: bulleted marker that is not bold, mixed case",
+     any(r[:4] == ["20260105-bulletplain", "O6", "nit", "check"] for r in rows), out)
+case("AC 8: unmarked observations are not listed",
+     ("20260101-plain", "O2") not in keys(rows) and ("20260102-bold", "O2") not in keys(rows), out)
+case("AC 8: exactly the five marked observations are listed", len(rows) == 5, out)
+case("AC 8: no 'No open suggestions.' when rows exist", NONE_LEFT not in out, out)
+
+# AC 9: no jobs folder; only unmarked observations and folders without observations
+repo = new_copy()
+code, out, err = call(repo, "open-suggestions")
+case("AC 9: no jobs folder", code == 0 and out.strip() == NONE_LEFT, out + err)
+observe(repo, "20260101-plain", PLAIN.replace("developer-built: hook\n", ""))
+write(repo, os.path.join("jobs", "_template", "job.md"), "# Job: <job-id>\n")
+os.makedirs(os.path.join(repo, "jobs", "_intake"))
+write(repo, os.path.join("jobs", "FOLLOW-UPS.md"), "1. developer-built: hook\n")
+code, out, err = call(repo, "open-suggestions")
+case("AC 9 / edge: no marked observation, template and intake folders skipped",
+     code == 0 and out.strip() == NONE_LEFT, out + err)
+
+# AC 11: text that mentions a hook, a check, the developer or the marker in passing
+repo = new_copy()
+observe(repo, "20260101-passing", obs(
+    "O1 (should-fix) category: automated checks",
+    "What happened: the agent wrote developer-built: hook in a note, and the developer builds hooks.",
+    "Cause: no check exists.",
+    "Suggestion: The developer builds this check; the improver can't (developer-built: check)."))
+observe(repo, "20260102-boldpassing", obs(
+    "**O2 (nit): a quoted marker.**",
+    "- **What happened:** the note said \"developer-built: hook\" in a quote.",
+    "- **Suggestion:** Developer, deterministic: a hook."))
+code, out, err = call(repo, "open-suggestions")
+case("AC 11: marker text or mentions in passing are not a marker", code == 0 and out.strip() == NONE_LEFT, out + err)
+
+# AC 12, AC 13: same observation id in two jobs; ordering by job id then observation number
+repo = new_copy()
+observe(repo, "20260102-b", obs("O10 (nit) category: standards", "Suggestion: ten.", "developer-built: hook")
+        + obs("O2 (nit) category: standards", "Suggestion: two.", "developer-built: check"))
+observe(repo, "20260101-a", obs("O1 (nit) category: standards", "Suggestion: one.", "developer-built: hook"))
+observe(repo, "20260103-c", obs("O1 (nit) category: standards", "Suggestion: one again.", "developer-built: hook"))
+code, header, rows, out = listing(repo)
+case("AC 12: the same observation id in two jobs is listed for both",
+     ("20260101-a", "O1") in keys(rows) and ("20260103-c", "O1") in keys(rows), out)
+case("AC 13: rows ordered by job id, then observation number (O2 before O10)",
+     keys(rows) == [("20260101-a", "O1"), ("20260102-b", "O2"), ("20260102-b", "O10"), ("20260103-c", "O1")], out)
+
+# Edge cases of the list
+repo = new_copy()
+observe(repo, "20260101-a", obs("O1 (nit) category: standards", "What happened: x.", "developer-built: hook")
+        + obs("O2 (should-fix) category: standards", "Suggestion: a script.", "developer-built: script")
+        + obs("O3 (nit) category: standards", "Suggestion: twice.", "developer-built: hook",
+              "- **developer-built:** hook")
+        + obs("O4 (nit) category: standards", "Suggestion: the first line only.",
+              "and a second line that stays in the file.", "developer-built: check"))
+write(repo, os.path.join("jobs", "20260102-bad", "observations.md"),
+      b"\xff\xfe\xfa O1 (nit) category: standards\nSuggestion: x\ndeveloper-built: hook\n")
+write(repo, os.path.join("jobs", "20260103-locked", "observations.md"),
+      "O1 (nit) category: standards\nSuggestion: y\ndeveloper-built: hook\n")
+os.chmod(os.path.join(repo, "jobs", "20260103-locked", "observations.md"), 0)
+os.makedirs(os.path.join(repo, "jobs", "20260104-dir", "observations.md"))
+observe(repo, "20260105-good", obs("O1 (nit) category: standards", "Suggestion: still listed.",
+                                   "developer-built: check"))
+code, header, rows, out = listing(repo)
+os.chmod(os.path.join(repo, "jobs", "20260103-locked", "observations.md"), 0o600)
+case("edge: unreadable or non-UTF-8 observations files do not crash the list",
+     code == 0 and header == LIST_HEADER and "Traceback" not in out, out)
+case("edge: readable files are still listed beside unreadable ones",
+     ["20260105-good", "O1", "nit", "check", "still listed."] in rows, out)
+case("edge: marker but no suggestion text is listed with an empty suggestion",
+     ["20260101-a", "O1", "nit", "hook", ""] in rows, out)
+case("edge: a marker value other than hook or check is shown as written",
+     any(r[:4] == ["20260101-a", "O2", "should-fix", "script"] for r in rows), out)
+case("edge: two markers in one observation list it once", keys(rows).count(("20260101-a", "O3")) == 1, out)
+case("edge: a long suggestion is shown as its first line only",
+     any(r[:2] == ["20260101-a", "O4"] and "the first line only." in r[4] and "second line" not in r[4]
+         for r in rows), out)
+
+# Security review (CONTROL in bin/assess): terminal controls taken from a suggestion must not reach the output. C1
+# controls (U+0080-U+009F; U+009B is a one-character CSI, U+009D is OSC) and bidi overrides or isolates
+# (U+202A-U+202E, U+2066-U+2069). The fixture holds every C1 code point except U+0085, which also ends a line
+# (fix round 2, A5).
+C1 = {chr(c) for c in range(0x80, 0xA0)}
+BIDI = {chr(c) for c in [*range(0x202A, 0x202F), *range(0x2066, 0x206A)]}
+ALL_C1_BUT_NEL = "".join(chr(c) for c in range(0x80, 0xA0) if c != 0x85)
+repo = new_copy()
+observe(repo, "20260101-controls", obs(
+    "O1 (should-fix) category: automated checks",
+    "Suggestion: add \x9b31mred\x9b0m and \x9d0;title\x9c then \x80\x9f and \U0000202eesrever\U0000202c with"
+    " \U0000202a\U0000202b\U0000202d\U00002066\U00002067\U00002068\U00002069 marks, then every C1 code point "
+    + ALL_C1_BUT_NEL + " in a row.",
+    "developer-built: check"))
+code, header, rows, out = listing(repo)
+case("security: open-suggestions output has no C1 control characters taken from a suggestion",
+     code == 0 and not C1 & set(out), ascii(out))
+case("security: open-suggestions output has no bidi override or isolate taken from a suggestion",
+     code == 0 and not BIDI & set(out), ascii(out))
+case("security: a suggestion with control characters is still listed",
+     any(r[:4] == ["20260101-controls", "O1", "should-fix", "check"] for r in rows), ascii(out))
+
+# Fix round 2, A4 (security review round 1): zero-width and other format characters (Unicode category Cf) taken
+# from a suggestion must not reach the output: U+200B, U+200C, U+200D zero-width space and joiners, U+200E and
+# U+200F direction marks, U+061C the Arabic letter mark, U+2060 the word joiner and U+FEFF the zero-width no-break
+# space.
+FORMAT = ["\U0000200b", "\U0000200c", "\U0000200d", "\U0000200e", "\U0000200f", "\U0000061c", "\U00002060",
+          "\U0000feff"]
+repo = new_copy()
+observe(repo, "20260101-format", obs(
+    "O1 (should-fix) category: automated checks",
+    "Suggestion: zero" + FORMAT[0] + "width and " + "".join(FORMAT[1:]) + " marks.",
+    "developer-built: hook"))
+code, header, rows, out = listing(repo)
+case("A4 / security: open-suggestions output has no zero-width or format character taken from a suggestion",
+     code == 0 and not set(FORMAT) & set(out), ascii(out))
+case("A4 / security: a suggestion with format characters is still listed",
+     any(r[:4] == ["20260101-format", "O1", "should-fix", "hook"] for r in rows), ascii(out))
+
+# Fix round 2, A1 (edge: a marker value other than hook or check is shown as written): a value of more than one
+# word is shown whole in the kind column.
+repo = new_copy()
+observe(repo, "20260101-words", obs("O1 (nit) category: standards", "Suggestion: a hook or a script.",
+                                    "developer-built: hook or script")
+        + obs("**O2 (nit): bold.**", "- **Suggestion:** a check, later.", "- **developer-built:** check, later"))
+code, header, rows, out = listing(repo)
+case("A1 / edge: a marker value of more than one word is shown whole",
+     ["20260101-words", "O1", "nit", "hook or script", "a hook or a script."] in rows, out)
+case("A1 / edge: a bold marker value of more than one word is shown whole",
+     any(r[:4] == ["20260101-words", "O2", "nit", "check, later"] for r in rows), out)
+
+# Fix round 2, A2 (AC 10 "bulleted or not"): a marker and a suggestion in an indented, nested bullet in the
+# observation's own body are the observation's fields.
+repo = new_copy()
+observe(repo, "20260101-nested", obs(
+    "**O1 (should-fix): nested fields.**",
+    "- **Category:** automated checks",
+    "- **What happened:** x.",
+    "  - **Suggestion:** strip redirections in the hook.",
+    "  - **developer-built:** hook"))
+observe(repo, "20260102-nested", obs(
+    "O2 (nit) category: standards",
+    "- What happened: x.",
+    "    - Suggestion: add a check for test names.",
+    "    - developer-built: check"))
+code, header, rows, out = listing(repo)
+case("A2 / AC 10: a marker and suggestion in a two-space nested bullet are listed",
+     ["20260101-nested", "O1", "should-fix", "hook", "strip redirections in the hook."] in rows, out)
+case("A2 / AC 10: a marker and suggestion in a four-space nested bullet are listed",
+     ["20260102-nested", "O2", "nit", "check", "add a check for test names."] in rows, out)
+
+# Fix round 2, A2 with AC 11: a mention in passing is still not a marker, indented or not. Each job holds one
+# observation whose suggestion is a real field; the marker text appears only inside another field's text, in a
+# fence, or on a backtick line. One properly marked observation shows that the listing itself works.
+repo = new_copy()
+passing = {
+    "20260101-quote": ["- **What happened:** the agent wrote this note:", "  > developer-built: hook"],
+    "20260102-quoted-text": ["- **What happened:** the log said", "  \"developer-built: check\" in a reply."],
+    "20260103-fence": ["- **What happened:** the output was:", "  ```", "  developer-built: hook", "  ```"],
+    "20260104-fence-col0": ["- **What happened:** the output was:", "```", "developer-built: check", "```"],
+    "20260105-fence-tilde": ["- **What happened:** the output was:", "  ~~~", "  - developer-built: hook", "  ~~~"],
+    "20260106-backtick": ["- **What happened:** the note held", "  `developer-built: hook`"],
+    "20260107-backtick-col0": ["- **What happened:** the note held", "`developer-built: check`"],
+}
+for job, body in passing.items():
+    observe(repo, job, obs("**O1 (nit): a passing mention.**", "- **Category:** standards", *body,
+                           "- **Suggestion:** nothing to build."))
+observe(repo, "20260108-control", obs("**O1 (nit): marked.**", "- **Suggestion:** build it.",
+                                      "  - **developer-built:** hook"))
+code, header, rows, out = listing(repo)
+for job in passing:
+    case(f"A2 / AC 11: a passing mention ({job[9:]}) is not listed", code == 0 and job not in [r[0] for r in rows], out)
+case("A2 / AC 11: only the marked observation is listed beside the passing mentions",
+     keys(rows) == [("20260108-control", "O1")], out)
+
+# Fix round 2, A3: the observer's existing `Suggestion (developer):` form fills the suggestion column.
+repo = new_copy()
+observe(repo, "20260101-dev", obs("O1 (should-fix) category: automated checks", "What happened: x.",
+                                  "Suggestion (developer): strip redirections in the hook.",
+                                  "developer-built: hook")
+        + obs("**O2 (nit): bold.**", "- **Category:** standards",
+              "- **Suggestion (developer):** add a check for test names.", "- **developer-built:** check"))
+code, header, rows, out = listing(repo)
+case("A3: a plain 'Suggestion (developer):' line fills the suggestion column",
+     ["20260101-dev", "O1", "should-fix", "hook", "strip redirections in the hook."] in rows, out)
+case("A3: a bold bulleted 'Suggestion (developer):' line fills the suggestion column",
+     ["20260101-dev", "O2", "nit", "check", "add a check for test names."] in rows, out)
+
+# AC 14 - AC 18 and the closure edge cases, in one copy, in order
+repo = new_copy()
+observe(repo, "20260101-a", obs("O1 (should-fix) category: automated checks", "Suggestion: build the hook.",
+                                "developer-built: hook")
+        + obs("O2 (nit) category: standards", "Suggestion: reword."))
+observe(repo, "20260102-b", obs("O1 (should-fix) category: automated checks", "Suggestion: build the hook.",
+                                "developer-built: hook")
+        + obs("O2 (nit) category: automated checks", "Suggestion: a check.", "developer-built: check"))
+jobs_before = snapshot(os.path.join(repo, "jobs"))
+all_before = snapshot(repo)
+listing(repo)
+case("edge (permissions): open-suggestions writes nothing", snapshot(repo) == all_before)
+
+# AC 15: a pair that does not name a marked observation
+for job, ob, label in [("20260101-a", "O2", "an unmarked observation"), ("20260101-a", "O9", "a missing observation"),
+                       ("20260109-none", "O1", "a missing job")]:
+    code, out, err = call(repo, "close-suggestion", job, ob, "dropped")
+    case(f"AC 15: close-suggestion refuses {label}, naming the pair",
+         code != 0 and job in out + err and ob in out + err, out + err)
+# AC 17: empty or whitespace reason, invalid ids, missing reason
+for args, label in [(["20260101-a", "O1", ""], "an empty reason"), (["20260101-a", "O1", "   "], "a whitespace reason"),
+                    (["20260101-a", "O1"], "no reason"),
+                    (["../20260101-a", "O1", "dropped"], "a job id with '..'"),
+                    (["20260101-a/../20260101-a", "O1", "dropped"], "a job id with a slash"),
+                    (["not a job", "O1", "dropped"], "a job id with spaces"),
+                    (["", "O1", "dropped"], "an empty job id"),
+                    (["20260101-a", "1", "dropped"], "an observation id without O"),
+                    (["20260101-a", "O", "dropped"], "an observation id without a number"),
+                    (["20260101-a", "O1x", "dropped"], "an observation id with extra text"),
+                    (["20260101-a", "../O1", "dropped"], "an observation id with a path")]:
+    code, out, err = call(repo, "close-suggestion", *args)
+    case(f"AC 17: close-suggestion refuses {label}", code != 0, out + err)
+code, header, rows, out = listing(repo)
+case("AC 15 / AC 17: refused closures record nothing",
+     keys(rows) == [("20260101-a", "O1"), ("20260102-b", "O1"), ("20260102-b", "O2")], out)
+observe(repo, "20260109-none", obs("O1 (nit) category: standards", "Suggestion: later.", "developer-built: hook"))
+observe(repo, "20260101-a", obs("O1 (should-fix) category: automated checks", "Suggestion: build the hook.",
+                                "developer-built: hook")
+        + obs("O2 (nit) category: standards", "Suggestion: reword.", "developer-built: check")
+        + obs("O9 (nit) category: standards", "Suggestion: nine.", "developer-built: check"))
+code, header, rows, out = listing(repo)
+case("AC 15: pairs refused earlier are open once they are marked observations",
+     {("20260101-a", "O2"), ("20260101-a", "O9"), ("20260109-none", "O1")} <= set(keys(rows)), out)
+observe(repo, "20260101-a", obs("O1 (should-fix) category: automated checks", "Suggestion: build the hook.",
+                                "developer-built: hook")
+        + obs("O2 (nit) category: standards", "Suggestion: reword."))
+os.remove(os.path.join(repo, "jobs", "20260109-none", "observations.md"))
+jobs_before = snapshot(os.path.join(repo, "jobs"))
+outside_before = snapshot(repo, skip=("metrics",))
+
+# AC 14: close an open item
+code, out, err = call(repo, "close-suggestion", "20260101-a", "O1", "built in abc1234")
+case("AC 14: close-suggestion confirms, naming the job and observation",
+     code == 0 and "20260101-a" in out and "O1" in out, out + err)
+case("edge (permissions): close-suggestion writes nothing to job folders or observations files",
+     snapshot(os.path.join(repo, "jobs")) == jobs_before, "")
+case("edge (permissions): close-suggestion writes only to the closure store kept with the grades",
+     snapshot(repo, skip=("metrics",)) == outside_before, "")
+code, header, rows, out = listing(repo)
+case("AC 14: the closed item leaves the list and the others stay",
+     keys(rows) == [("20260102-b", "O1"), ("20260102-b", "O2")], out)
+case("edge: closing one job's O1 does not close the same suggestion raised in a later job",
+     ("20260102-b", "O1") in keys(rows), out)
+
+# AC 16: already closed
+code, out, err = call(repo, "close-suggestion", "20260101-a", "O1", "a second reason")
+case("AC 16: closing again is refused with the earlier closure's date", code != 0 and TODAY in out + err, out + err)
+code, header, rows, out = listing(repo)
+case("AC 16: the item stays closed after a refused second closure", ("20260101-a", "O1") not in keys(rows), out)
+
+# AC 18: several closures one after another
+for ob in ["O1", "O2"]:
+    code, out, err = call(repo, "close-suggestion", "20260102-b", ob, "dropped")
+    case(f"AC 18: close 20260102-b {ob}", code == 0, out + err)
+code, out, err = call(repo, "open-suggestions")
+case("AC 18 / AC 9: every item closed gives 'No open suggestions.'", code == 0 and out.strip() == NONE_LEFT, out + err)
+observe(repo, "20260103-c", obs("O1 (nit) category: standards", "Suggestion: new.", "developer-built: check"))
+code, header, rows, out = listing(repo)
+case("AC 18: no earlier closure is lost", keys(rows) == [("20260103-c", "O1")], out)
+
+# edge: a closed item whose observations file is deleted, then restored
+saved = open(os.path.join(repo, "jobs", "20260101-a", "observations.md"), encoding="utf-8").read()
+os.remove(os.path.join(repo, "jobs", "20260101-a", "observations.md"))
+code, header, rows, out = listing(repo)
+case("edge: a closed item whose observations file is deleted is not listed",
+     code == 0 and keys(rows) == [("20260103-c", "O1")], out)
+write(repo, os.path.join("jobs", "20260101-a", "observations.md"), saved)
+code, header, rows, out = listing(repo)
+case("edge: the closure record is kept after its observations file was deleted",
+     ("20260101-a", "O1") not in keys(rows), out)
+# edge: a closure record for an observation later removed from its file
+observe(repo, "20260102-b", obs("O3 (nit) category: standards", "Suggestion: three.", "developer-built: hook"))
+code, header, rows, out = listing(repo)
+case("edge: closures for removed observations are ignored by the list",
+     code == 0 and keys(rows) == [("20260102-b", "O3"), ("20260103-c", "O1")], out)
+
+# AC 19: report output and exit code do not depend on observations or closures
+repo = new_copy()
+write(repo, os.path.join("metrics", "evaluations.csv"), HEADER + "".join(r + "\n" for r in ROWS))
+reports = [["report"], ["report", "--version", "v2"], ["report", "--version", "nope"], ["report", "--version"]]
+plain = [call(repo, *args) for args in reports]
+observe(repo, "20260101-a", obs("O1 (nit) category: standards", "Suggestion: x.", "developer-built: hook")
+        + obs("O2 (nit) category: standards", "Suggestion: y.", "developer-built: check"))
+call(repo, "close-suggestion", "20260101-a", "O1", "dropped")
+after = [call(repo, *args) for args in reports]
+for args, one, two in zip(reports, plain, after):
+    case(f"AC 19: '{' '.join(args)}' unchanged by observations and closures", one == two, f"{one} vs {two}")
+repo = new_copy()
+observe(repo, "20260101-a", obs("O1 (nit) category: standards", "Suggestion: x.", "developer-built: hook"))
+call(repo, "close-suggestion", "20260101-a", "O1", "dropped")
+code, out, err = call(repo, "report")
+case("AC 19: an empty grade store still says so beside closures", code == 0 and out.strip() == "No grades recorded yet.",
+     out + err)
+
+# AC 20: usage lists the new subcommands
+repo = new_copy()
+for args, label in [([], "no arguments"), (["bogus"], "an unknown subcommand")]:
+    code, out, err = call(repo, *args)
+    case(f"AC 20: usage for {label} lists open-suggestions and close-suggestion",
+         "open-suggestions" in out + err and "close-suggestion" in out + err and "report" in out + err, out + err)
 
 if failures:
     print("assess-test: FAILED")

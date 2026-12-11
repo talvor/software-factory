@@ -11,6 +11,7 @@ worktrees/
 metrics/events.jsonl
 metrics/evaluations.csv
 metrics/agent-scorecard.csv
+metrics/suggestion-closures.csv
 
 # Generated from claude-config/ by bin/install.
 .claude/
