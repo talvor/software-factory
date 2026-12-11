@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Test bin/jobs, the index of open jobs, and its --summary line.
+usage: jobs-test        exit 1 if any case fails
+
+Builds a throwaway factory root holding job folders in every state the index tells apart, and runs a copy of
+bin/jobs with stubs first on PATH: `tmux` lists made-up windows of the session `factory` from a file, and
+`claude agents --json` prints made-up sessions from a file. No real tmux or Claude session is read. Writes only
+to a temporary directory."""
+import datetime, json, os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+NOW = datetime.datetime.now()
+GROUPS = ["WAITING ON YOU", "AWAITING YOUR MERGE", "NEEDS ATTENTION", "RUNNING"]
+TMUX = r"""#!/usr/bin/env python3
+import json, os, sys
+state = json.load(open(os.environ["JOBS_TEST_TMUX"]))
+args = sys.argv[1:]
+if args[0] == "list-windows":
+    target = args[args.index("-t") + 1].lstrip("=")
+    if target not in state:
+        sys.exit("can't find session: " + target)
+    fmt = args[args.index("-F") + 1]
+    for name, dead in state[target]:
+        print(fmt.replace("#{window_name}", name).replace("#{pane_dead}", str(dead)))
+else:
+    sys.exit("stub tmux: unexpected " + " ".join(args))
+"""
+CLAUDE = r"""#!/usr/bin/env bash
+[ "$1 $2" = "agents --json" ] || { echo "stub claude: unexpected $*" >&2; exit 1; }
+[ -f "$JOBS_TEST_AGENTS" ] || exit 1
+cat "$JOBS_TEST_AGENTS"
+"""
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def stamp(minutes_ago):
+    return (NOW - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M")
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+class Factory:
+    def __init__(self, base):
+        self.base, self.root = base, os.path.join(base, "factory")
+        shutil.copy(os.path.join(root, "bin", "jobs"), os.path.join(self.make("bin"), "jobs"))
+        self.make("jobs")
+        stubs = os.path.join(base, "stubs")
+        write(os.path.join(stubs, "tmux"), TMUX, 0o755)
+        write(os.path.join(stubs, "claude"), CLAUDE, 0o755)
+        self.windows, self.sessions = {"factory": []}, []
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
+        tools = self.make_tools()
+        self.env.update(PATH=stubs + os.pathsep + tools, PYTHONDONTWRITEBYTECODE="1",
+                        JOBS_TEST_TMUX=os.path.join(base, "tmux.json"), JOBS_TEST_AGENTS=os.path.join(base, "agents.json"))
+
+    def make(self, *parts):
+        path = os.path.join(self.root, *parts)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def make_tools(self):
+        tools = os.path.join(self.base, "tools")
+        os.makedirs(tools)
+        for tool in ("bash", "env", "python3", "cat"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(tools, tool))
+        return tools
+
+    def job(self, job_id, kind="feature", project="shop", status="build", opened=600, log=(), branch=None,
+            session=None, state=None, window=None, agent=None):
+        """A job folder. session: True for a foreman.session; state: foreman.state keys; window: 0 live, 1 dead,
+        None for no window; agent: (status, waitingFor) of its Claude session in `claude agents --json`."""
+        sid = "%08d-0000-4000-8000-000000000000" % (len(self.sessions) + 1)
+        lines = [f"# Job: {job_id}", "", f"- **Type:** {kind}"]
+        if project is not None:
+            lines.append(f"- **Project:** {project}")
+        lines += [f"- **Branch:** {branch or ('factory/' + job_id)}", f"- **Status:** {status}",
+                  f"- **Opened:** {stamp(opened)}", "", "## Request", "", "x", "", "## Log", "",
+                  "| Time | Stage | Agent | Outcome | Output |", "|------|-------|-------|---------|--------|"]
+        lines += [f"| {stamp(ago)} | {stage} | foreman | {outcome} | - |" for ago, stage, outcome in log]
+        write(os.path.join(self.root, "jobs", job_id, "job.md"), "\n".join(lines) + "\n")
+        if session:
+            write(os.path.join(self.root, "jobs", job_id, "foreman.session"),
+                  f"window=factory:{job_id}\nsession_id={sid}\nname={job_id}\nstarted={stamp(opened)}\nmode=start\n")
+        if state is not None:
+            full = {"stage": "", "waiting": "", "waiting_since": "", "finished": "", **state}
+            write(os.path.join(self.root, "jobs", job_id, "foreman.state"),
+                  "".join(f"{k}={v}\n" for k, v in full.items()))
+        if window is not None:
+            self.windows["factory"].append([job_id, window])
+        if agent is not None:
+            entry = {"kind": "interactive", "sessionId": sid, "name": job_id, "status": agent[0], "pid": 1,
+                     "cwd": self.root}
+            if agent[1]:
+                entry["waitingFor"] = agent[1]
+            self.sessions.append(entry)
+        else:
+            self.sessions.append(None)
+
+    def run(self, *args, tmux=True, agents=True):
+        if tmux:
+            write(self.env["JOBS_TEST_TMUX"], json.dumps(self.windows))
+        else:
+            write(self.env["JOBS_TEST_TMUX"], "{}")
+        if agents:
+            write(self.env["JOBS_TEST_AGENTS"], json.dumps([s for s in self.sessions if s]))
+        elif os.path.exists(self.env["JOBS_TEST_AGENTS"]):
+            os.remove(self.env["JOBS_TEST_AGENTS"])
+        return subprocess.run([os.path.join(self.root, "bin", "jobs"), *args], cwd=self.base, env=self.env,
+                              capture_output=True, text=True)
+
+
+def groups(output):
+    """{group title: [lines]} from the index, and the titles in the order printed."""
+    found, order, current = {}, [], None
+    for line in output.splitlines():
+        head = re.match(r"^([A-Z][A-Z ]+[A-Z]) \((\d+)\)$", line)
+        if head:
+            current = head.group(1)
+            order.append(current)
+            found[current] = []
+        elif line.strip() and current:
+            found[current].append(line)
+    return found, order
+
+
+def line_of(found, job_id):
+    for title, lines in found.items():
+        for line in lines:
+            if job_id in line.split():
+                return title, line
+    return None, None
+
+
+def test_index(base):
+    f = Factory(base)
+    live = dict(session=True, window=0)
+    f.job("20261211-building", log=[(30, "build", "built")], state={"stage": "build"}, agent=("busy", None), **live)
+    f.job("20261211-gate", status="awaiting-human-merge", log=[(200, "gate", "page")],
+          state={"stage": "gate", "waiting": "review/03-gate.html", "waiting_since": stamp(130)},
+          agent=("idle", None), **live)
+    f.job("20261211-question", status="spec", log=[(20, "spec", "x")],
+          state={"stage": "spec", "waiting": "review/01-questions.html", "waiting_since": stamp(20)},
+          agent=("idle", None), **live)
+    f.job("20261211-permission", status="build", log=[(5, "build", "x")], state={"stage": "build"},
+          agent=("waiting", "permission prompt"), **live)
+    f.job("20261211-merge", status="awaiting-human-merge", project="shop",
+          log=[(3000, "pr", "pr-shepherd: https://github.com/o/shop/pull/7, CI: GREEN, ci.md"), (2900, "gate", "approved")],
+          state={"stage": "gate", "finished": "gate-answered"}, session=True)
+    f.job("20261206-old-merge", status="awaiting-human-merge", log=[(9000, "gate", "x")], branch="factory/20261206-old-merge")
+    f.job("20261211-gone", log=[(400, "build", "x")], state={"stage": "build"}, session=True)
+    f.job("20261211-crashed", log=[(300, "review", "x")], state={"stage": "review"}, session=True, window=1)
+    f.job("20261211-stalled", log=[(90, "plan", "x")], state={"stage": "plan"}, agent=("idle", None), **live)
+    f.job("20261211-escalated", status="escalated", log=[(700, "review", "x")],
+          state={"stage": "review", "finished": "escalated-stopped"}, session=True)
+    f.job("20261211-rules", kind="improve", project=None, status="build", log=[(10, "improve", "x")],
+          state={"stage": "improve"}, agent=("busy", None), **live)
+    for closed in ("merged", "applied", "done", "discarded", "abandoned"):
+        f.job(f"20261210-{closed}", status=closed, log=[(5000, "gate", "x")])
+    f.job("20261211-no-state", log=[(15, "survey", "x")], agent=("busy", None), **live)
+    for special in ("_intake", "_dispatcher", "_template"):
+        f.make("jobs", special)
+    write(os.path.join(f.root, "jobs", "_template", "job.md"), "- **Status:** new\n")
+
+    done = f.run()
+    report(done.returncode == 0, "bin/jobs runs", done.stderr)
+    found, order = groups(done.stdout)
+    report(order == GROUPS, "the four groups are printed in order: waiting, merge, attention, running", str(order))
+
+    def where(job_id, title, *words, name=None):
+        got, line = line_of(found, job_id)
+        report(got == title and line is not None and all(w in line for w in words),
+               name or f"{job_id} is under {title.lower()} with {', '.join(words) or 'its line'}", f"{got}: {line}")
+
+    where("20261211-gate", "WAITING ON YOU", "jobs/20261211-gate/review/03-gate.html", "2h",
+          name="a waiting page is under waiting on you, with its path and how long it has waited")
+    where("20261211-permission", "WAITING ON YOU", "approval in window",
+          name="a permission prompt is under waiting on you as 'approval in window'")
+    where("20261211-merge", "AWAITING YOUR MERGE", "https://github.com/o/shop/pull/7",
+          name="a finished job at awaiting-human-merge shows its PR")
+    where("20261206-old-merge", "AWAITING YOUR MERGE", "factory/20261206-old-merge",
+          name="a job with no foreman at awaiting-human-merge shows its branch")
+    where("20261211-gone", "NEEDS ATTENTION", "dead", "window gone", name="a foreman whose window is gone is dead")
+    where("20261211-crashed", "NEEDS ATTENTION", "dead", "exited", name="a foreman whose Claude process exited is dead")
+    where("20261211-stalled", "NEEDS ATTENTION", "stalled", name="an idle foreman with no waiting page is stalled")
+    where("20261211-escalated", "NEEDS ATTENTION", "escalated", name="an escalated job needs attention")
+    where("20261211-building", "RUNNING", "feature", "build", "shop",
+          name="a busy foreman is running, with its type, project and stage")
+    where("20261211-rules", "RUNNING", "(factory)", name="an improvement shows (factory) as its project")
+    where("20261211-no-state", "RUNNING", "feature", name="a live foreman with no foreman.state yet is running")
+    got, _ = line_of(found, "20261211-question")
+    report(got == "WAITING ON YOU", "an idle foreman waiting on a page is not stalled", str(got))
+    for closed in ("merged", "applied", "done", "discarded", "abandoned"):
+        got, line = line_of(found, f"20261210-{closed}")
+        report(got is None, f"a {closed} job is closed and not shown", str(line))
+    report(not any(s in done.stdout for s in ("_intake", "_dispatcher", "_template")),
+           "jobs/_intake, _dispatcher and _template are not jobs", done.stdout)
+
+    waiting = found.get("WAITING ON YOU", [])
+    ids = [next(w for w in line.split() if w.startswith("2026")) for line in waiting]
+    report(ids.index("20261211-gate") < ids.index("20261211-question") < ids.index("20261211-permission"),
+           "each group is sorted oldest first", str(ids))
+    every = [line for lines in found.values() for line in lines]
+    report(all(re.match(r"^\s*\d+[mhd]\s", line) for line in every), "every line starts with its age",
+           "\n".join(every))
+    attention = [next(w for w in line.split() if w.startswith("2026")) for line in found.get("NEEDS ATTENTION", [])]
+    report(attention == ["20261211-escalated", "20261211-gone", "20261211-crashed", "20261211-stalled"],
+           "needs attention is sorted oldest first too", str(attention))
+
+    done = f.run("--summary")
+    report(done.returncode == 0 and done.stdout.strip() == "3 waiting · 2 merge · 4 attention · 3 running",
+           "--summary prints the counts on one line", repr(done.stdout))
+
+
+def test_no_tmux_no_agents(base):
+    f = Factory(base)
+    f.job("20261211-building", log=[(30, "build", "built")], state={"stage": "build"}, session=True, window=0,
+          agent=("busy", None))
+    f.job("20261211-gate", status="awaiting-human-merge", log=[(200, "gate", "page")],
+          state={"stage": "gate", "waiting": "review/03-gate.html", "waiting_since": stamp(130)}, session=True,
+          window=0, agent=("idle", None))
+    done = f.run(tmux=False)
+    found, _ = groups(done.stdout)
+    report(done.returncode == 0 and line_of(found, "20261211-building")[0] == "NEEDS ATTENTION"
+           and "window gone" in (line_of(found, "20261211-building")[1] or ""),
+           "with no tmux session 'factory', every unfinished foreman is dead: window gone", done.stdout + done.stderr)
+    done = f.run(agents=False)
+    found, _ = groups(done.stdout)
+    report(done.returncode == 0 and line_of(found, "20261211-building")[0] == "RUNNING"
+           and line_of(found, "20261211-gate")[0] == "WAITING ON YOU",
+           "when `claude agents --json` fails, live foremen are running or waiting, never stalled",
+           done.stdout + done.stderr)
+
+
+def test_empty(base):
+    f = Factory(base)
+    done = f.run()
+    found, order = groups(done.stdout)
+    report(done.returncode == 0 and order == GROUPS and not any(found.values()),
+           "with no open jobs it prints the four empty groups", done.stdout + done.stderr)
+    done = f.run("--summary")
+    report(done.stdout.strip() == "0 waiting · 0 merge · 0 attention · 0 running", "--summary with no open jobs",
+           repr(done.stdout))
+    done = f.run("--bogus")
+    report(done.returncode != 0, "an unknown option is refused", done.stderr)
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="jobs-test-"))
+try:
+    for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents), ("empty", test_empty)]:
+        os.makedirs(os.path.join(base, name))
+        test(os.path.join(base, name))
+except (OSError, ValueError, KeyError, StopIteration) as error:
+    report(False, "run bin/jobs", repr(error))
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+print(f"jobs-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
