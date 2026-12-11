@@ -9,11 +9,11 @@ import datetime, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LOCKED_AGENTS = {"evaluator", "observer", "improver"}  # the factory may not rewrite its own judges
-EDITABLE = re.compile(r"CLAUDE\.md|claude-config/agents/([\w-]+)\.md|claude-config/skills/(feature|fix-bug|release|incident)/SKILL\.md")
-WORKFLOW_SKILLS = {"feature", "fix-bug", "improve", "incident", "release", "decision-page"}  # same set as bin/skill-check; any other skill is vendored
+EDITABLE = re.compile(r"claude-config/agents/([\w-]+)\.md|claude-config/skills/(feature|fix-bug|release|incident|factory-rules)/SKILL\.md")
+WORKFLOW_SKILLS = {"feature", "fix-bug", "improve", "incident", "release", "decision-page", "factory-rules"}  # same set as bin/skill-check; any other skill is vendored
 SKILL_PATH = re.compile(r"claude-config/skills/([\w-]+)/.*")
 LOCKED_SECTIONS = {
-    "CLAUDE.md": ["Guardrails (always apply)", "Questions and approvals for the developer", "Assessment"],
+    "claude-config/skills/factory-rules/SKILL.md": ["Guardrails (always apply)", "Questions and approvals for the developer", "Assessment"],
     "claude-config/agents/orchestrator.md": ["Talking to the developer", "Assessment", "Hard rules"],
 }
 
