@@ -283,6 +283,8 @@ def test_start(base):
            "the factory-rules skill is appended to the system prompt", str(args))
     report(flag(args, "--add-dir") == f.project, "--add-dir is the job's project", str(args))
     report(args[-1] == f"Run job {JOB}", "the first prompt is 'Run job <job-id>'", str(args))
+    # --add-dir takes several values, so the prompt must come after `--` or claude reads it as a directory.
+    report(args[-2] == "--", "the prompt follows `--`, not the variadic --add-dir", str(args))
     report(not any(a.startswith(("--permission-mode", "--dangerously", "--allowedTools", "--allowed-tools"))
                    for a in args), "no permission flags: the same mode and lists as today", str(args))
     report(run["env"].get("FACTORY_JOB") == JOB, "FACTORY_JOB is the job id", str(run["env"]))

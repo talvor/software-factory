@@ -85,7 +85,8 @@ case "$mode" in
 esac
 
 cmd=("${env_args[@]}" claude --agent foreman "${id_args[@]}" --settings .claude/factory-settings.json
-     --append-system-prompt-file .claude/skills/factory-rules/SKILL.md "${dir_args[@]}" "$prompt")
+     --append-system-prompt-file .claude/skills/factory-rules/SKILL.md "${dir_args[@]}" -- "$prompt")
+# `--` ends the options: --add-dir takes several values and would otherwise swallow the prompt.
 
 # The window opens on a placeholder that waits on its terminal, gets remain-on-exit (so a crash stays readable and
 # shows as a dead pane, even one at start-up), and only then is respawned with the foreman's command.
