@@ -116,6 +116,9 @@ elif verb == "set-option":
         for w in find(opts["-t"]):
             w["options"][command[0]] = command[1]
     else:
+        # Like tmux 3.8: set-option's target is a pane, so `=name` alone is no session; `=name:` is.
+        if opts["-t"].startswith("=") and ":" not in opts["-t"]:
+            sys.exit("no such session: " + opts["-t"])
         state["sessions"][split(opts["-t"])[0]][command[0]] = command[1]
     save()
 elif verb in ("attach-session", "switch-client", "select-window"):
