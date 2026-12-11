@@ -6,8 +6,8 @@ The first part tests the timestamp check. Each case writes a job.md into a tempo
 copy of bin/factory-check and checks whether `WARN timestamps` appears. Entries in the Log and in the
 Decisions section must be read from the clock: not in the future, not earlier than the entry before, and
 (Log only) not earlier than the time the job opened.
-The second part tests stack order, the CI record, statuses, cleaned-up worktrees and the `INFO self-job`
-line (see below). Writes only to a temporary directory."""
+The second part tests stack order, the CI record, statuses, cleaned-up worktrees, the `INFO self-job`
+line and the foreman checks (see below). Writes only to a temporary directory."""
 import datetime, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -131,6 +131,12 @@ DEV = ("gate", "developer", "approved", "-")
 SHEPHERD = ("pr", "pr-shepherd", "pr-shepherd: no PR: no remote, NO PR, ci.md", "`ci.md`")
 SHEPHERD_NO_TEXT = ("pr", "pr-shepherd", "no remote, NO PR", "`ci.md`")  # Agent cell only, no 'pr-shepherd:' text
 CLEANUP = ("cleanup", "orchestrator", "worktree removed", "-")
+FSTACK = ("survey", "foreman", "stack surveyed", "`stack.md`")
+DISPATCH = ("intake", "dispatcher", "job opened, foreman started", "`job.md`")
+DISPATCH_CLEANUP = ("cleanup", "dispatcher", "merged, window closed", "-")
+ASSESS = ("assessment", "evaluator", "graded", "`evaluation.md`")
+SESSION = "window=factory:x\nsession_id=3deaf1a8-3d91-4d1e-816a-90c06f2b4db6\nstarted=2026-12-11 10:00\nmode=start\n"
+LINE_FOREMAN_SKIP = "INFO foreman: skipped, no foreman.session (a job opened before foremen)"
 FINISHED_LOG = [STACK, IMPL, SHEPHERD]
 STATUSES = ["new", "spec", "design", "plan", "build", "review", "docs", "awaiting-human-merge",
             "awaiting-human-approval", "escalated", "done", "merged", "abandoned"]
@@ -357,6 +363,57 @@ CASES2 = [
          root="plain", version=None, project_path="{TEMP}/other"),
     *[case(f"edge: job type '{kind}' gets no self-job line", [count(SELF, 0)], kind=kind, project_path="{ROOT}")
       for kind in ["improve", "improvement"]],
+
+    # 2e. Foremen (slice 2 of spec #57). session, state and instructions are the text of foreman.session,
+    # foreman.state and instructions.md (no file when absent).
+    case("foreman and dispatcher are Log agents, not specialists, for stack order", [count("FAIL stack-order", 0)],
+         log=[DISPATCH, FSTACK, IMPL]),
+    case("a dispatcher row before stack.md is not a specialist", [count("FAIL stack-order", 0)],
+         log=[DISPATCH, ("survey", "Foreman", "stack surveyed", "`stack.md`")]),
+    case("no foreman.session: the four foreman checks are skipped with one INFO line",
+         [line(LINE_FOREMAN_SKIP), matching(r"^(FAIL|WARN) foreman", 0)], log=[DISPATCH, FSTACK, IMPL]),
+    case("a foreman.session naming a session id passes", [matching(r"^\w+ foreman-session", 0), count(LINE_FOREMAN_SKIP, 0)],
+         session=SESSION, state="stage=build\n", log=[DISPATCH, FSTACK, IMPL]),
+    case("a foreman.session with no session_id fails", [count("FAIL foreman-session", 1)],
+         session="window=factory:x\nstarted=2026-12-11 10:00\n", state="stage=build\n", log=[FSTACK, IMPL]),
+    case("a foreman.session whose session_id is not a uuid fails", [count("FAIL foreman-session", 1)],
+         session="session_id=abc\n", state="stage=build\n", log=[FSTACK, IMPL]),
+    case("an empty foreman.session fails, not skipped", [count("FAIL foreman-session", 1), count(LINE_FOREMAN_SKIP, 0)],
+         session="", state="stage=build\n", log=[FSTACK, IMPL]),
+    case("a dispatcher row while the foreman owns job.md fails",
+         [count("FAIL foreman-owner", 1), contains("row 3", 1)],
+         session=SESSION, state="stage=assessment\n", log=[FSTACK, IMPL, DISPATCH, ASSESS]),
+    case("dispatcher rows before the foreman's first row and after Assessment pass", [count("FAIL foreman-owner", 0)],
+         session=SESSION, state="stage=cleanup\n", log=[DISPATCH, FSTACK, IMPL, ASSESS, DISPATCH_CLEANUP]),
+    case("with no Assessment row yet, a dispatcher row after the foreman's first row fails",
+         [count("FAIL foreman-owner", 1)], session=SESSION, state="stage=build\n", log=[FSTACK, DISPATCH, IMPL]),
+    case("an evaluator row ends the foreman's ownership", [count("FAIL foreman-owner", 0)], session=SESSION,
+         state="stage=cleanup\n",
+         log=[FSTACK, ("assessment", "evaluator, observer", "graded", "`evaluation.md`"), DISPATCH_CLEANUP]),
+    case("an instruction answered by a later foreman row that names its time passes",
+         [count("FAIL foreman-instructions", 0), count("WARN foreman-instructions", 0)], session=SESSION,
+         state="stage=instruction\n", instructions="{E} abandon: run Assessment and finish\n\n",
+         log=[FSTACK, IMPL, ("instruction", "foreman", "instruction {E}: abandoning, Assessment next", "-")]),
+    case("an instruction with no answering Log row fails",
+         [line("FAIL foreman-instructions: instruction {E} has no later foreman Log row that names it")],
+         session=SESSION, state="stage=build\n", instructions="{E} continue\n", log=[FSTACK, IMPL]),
+    case("an instruction answered only by a specialist's row fails", [count("FAIL foreman-instructions", 1)],
+         session=SESSION, state="stage=build\n", instructions="- {E} continue\n",
+         log=[FSTACK, ("build", "implementer", "instruction {E}: built", "-")]),
+    case("an answer logged before the instruction does not count", [count("FAIL foreman-instructions", 1)],
+         session=SESSION, state="stage=instruction\n", instructions="{N} continue\n",
+         log=[FSTACK, ("instruction", "foreman", "instruction {N}: continued", "-")]),
+    case("each instruction needs its own answer", [count("FAIL foreman-instructions", 1)], session=SESSION,
+         state="stage=instruction\n", instructions="{P} continue\n{E} abandon\n",
+         log=[FSTACK, ("instruction", "foreman", "instruction {P}: continued", "-")]),
+    case("an instruction line with no time warns", [count("WARN foreman-instructions", 1)], session=SESSION,
+         state="stage=build\n", instructions="continue please\n", log=[FSTACK, IMPL]),
+    case("foreman.state's stage matching the last Log row passes", [count("WARN foreman-state", 0)], session=SESSION,
+         state="stage=Build\nwaiting=\n", log=[FSTACK, IMPL]),
+    case("foreman.state's stage not matching the last Log row warns",
+         [line("WARN foreman-state: foreman.state says stage 'review' but the last Log row's stage is 'build'")],
+         session=SESSION, state="stage=review\n", log=[FSTACK, IMPL]),
+    case("a missing foreman.state warns", [count("WARN foreman-state", 1)], session=SESSION, log=[FSTACK, IMPL]),
 ]
 
 
@@ -431,10 +488,13 @@ def run_job(job_id, job):
                     else f"- **Project path:** {fill(project_path, ids).replace('{JOB}', job_id)}\n")
     put(os.path.join(folder, "job.md"), JOB2.format(
         id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
-        status=job.get("status", "awaiting-human-merge"), opened=past, log=log_text(job.get("log", FINISHED_LOG)),
-        project_path=project_path))
+        status=job.get("status", "awaiting-human-merge"), opened=past,
+        log=fill(log_text(job.get("log", FINISHED_LOG)), ids), project_path=project_path))
     if "ci" in job:
         put(os.path.join(folder, "ci.md"), job["ci"])
+    for key, name in (("session", "foreman.session"), ("state", "foreman.state"), ("instructions", "instructions.md")):
+        if key in job:
+            put(os.path.join(folder, name), fill(job[key], ids))
     if job.get("outputs"):
         for output in ["stack.md", *OUTPUTS[kind]]:
             if output not in job.get("omit", []):
@@ -492,6 +552,8 @@ try:
     os.makedirs(git_root + "-other")  # shares the factory root's name as a string prefix
     os.symlink(git_root, os.path.join(temp, "link-to-root"))
     ids.update({"{ROOT}": git_root, "{PLAIN}": plain_root, "{TEMP}": temp, "{LINK}": os.path.join(temp, "link-to-root")})
+    # Times for instructions.md lines: P and E before the Log rows' time (`later`), N after it.
+    ids.update({"{P}": past, "{E}": earlier, "{N}": now.strftime(fmt)})
     project = os.path.join(temp, "project")
     put(os.path.join(project, "tests", "test_example.py"), "def test_example():\n    assert True\n")
     gitrun(project, "init", "-q", "-b", "main")

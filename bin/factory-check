@@ -101,9 +101,11 @@ if status in ("", "new"):
 elif status not in STATUSES:
     report("WARN", "status", f"'{status}' is not a known status")
 # stack.md is written before any specialist runs: the first Log row naming it in its Output cell must come
-# before the first row whose Agent is not the orchestrator or the developer (rows with no Agent are skipped).
+# before the first row whose Agent is not the orchestrator, the dispatcher, the foreman or the developer
+# (rows with no Agent are skipped).
+NOT_SPECIALISTS = ("orchestrator", "dispatcher", "foreman", "developer")
 if kind in ("feature", "bug"):
-    first_agent = next((i for i, row in enumerate(rows) if row[2] and row[2].lower() not in ("orchestrator", "developer")), None)
+    first_agent = next((i for i, row in enumerate(rows) if row[2] and row[2].lower() not in NOT_SPECIALISTS), None)
     first_stack = next((i for i, row in enumerate(rows) if "stack.md" in row[4]), None)
     if first_agent is not None and first_stack is None:
         report("FAIL", "stack-order", f"no Log row names stack.md, but {rows[first_agent][2]} ran at row {first_agent + 1}")
@@ -176,6 +178,59 @@ if kind in ("feature", "bug") and finished:
                 report("WARN", "ci-record", f"ci.md first line '{first}' is not a verdict")
         if "pr-shepherd:" not in log:
             report("WARN", "ci-record", "the Log has no 'pr-shepherd:' line")
+
+# A job run by a foreman has foreman.session (written by bin/start-foreman). A job opened before foremen has none,
+# so these four checks are skipped for it.
+def read_job_file(name):
+    try:
+        return open(os.path.join(job_dir, name), encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+
+def key_values(text):
+    return dict(line.split("=", 1) for line in (text or "").splitlines() if "=" in line)
+
+def agents_of(row):
+    return [name.strip().lower() for name in row[2].split(",")]
+
+session_text = read_job_file("foreman.session")
+if session_text is None:
+    report("INFO", "foreman", "skipped, no foreman.session (a job opened before foremen)")
+else:
+    # 1. foreman.session names the session id the foreman was started with.
+    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+                        key_values(session_text).get("session_id", "").strip()):
+        report("FAIL", "foreman-session", "foreman.session names no session id (session_id=<uuid>)")
+    # 2. One writer: no dispatcher row from the foreman's first row until Assessment (an assessment stage row, or
+    # an evaluator or observer row), or the end of the Log when there is none yet.
+    first = next((i for i, row in enumerate(rows) if "foreman" in agents_of(row)), None)
+    if first is not None:
+        assessed = [i for i, row in enumerate(rows) if i > first and (row[1].strip().lower() == "assessment"
+                    or {"evaluator", "observer"} & set(agents_of(row)))]
+        end = assessed[-1] if assessed else len(rows)
+        for i in range(first + 1, end):
+            if "dispatcher" in agents_of(rows[i]):
+                report("FAIL", "foreman-owner", f"the dispatcher wrote Log row {i + 1} while the foreman owned job.md")
+    # 3. Every instruction (a timestamped line of instructions.md) has a later foreman Log row naming its time.
+    for raw in (read_job_file("instructions.md") or "").splitlines():
+        if not raw.strip():
+            continue
+        found = re.match(r"^(?:-\s+)?(\d{4}-\d{2}-\d{2} \d{2}:\d{2})(?!\d)", raw.strip())
+        if not found:
+            report("WARN", "foreman-instructions", f"instructions.md line has no time: {raw.strip()[:80]}")
+            continue
+        stamp = found.group(1)
+        if not any("foreman" in agents_of(row) and row[0][:16] >= stamp and stamp in row[3] for row in rows):
+            report("FAIL", "foreman-instructions", f"instruction {stamp} has no later foreman Log row that names it")
+    # 4. foreman.state's stage is the last Log row's stage.
+    state_text = read_job_file("foreman.state")
+    if state_text is None:
+        report("WARN", "foreman-state", "foreman.state is missing")
+    else:
+        stage = key_values(state_text).get("stage", "").strip()
+        last = rows[-1][1].strip() if rows else ""
+        if stage.lower() != last.lower():
+            report("WARN", "foreman-state", f"foreman.state says stage '{stage}' but the last Log row's stage is '{last}'")
 
 counts = {}
 try:

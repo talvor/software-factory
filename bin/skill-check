@@ -12,6 +12,7 @@ config = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(roo
 plugins = os.environ.get("SKILL_CHECK_PLUGINS", os.path.expanduser("~/.claude/plugins/cache"))
 WORKFLOW = {"feature", "fix-bug", "improve", "incident", "release", "decision-page", "factory-rules"}
 MAX_SKILLS = 2  # vendored skills per agent; the factory's own skills (such as factory-rules) don't count
+SKILL_CALLERS = {"orchestrator", "dispatcher", "foreman"}  # agents that talk to the developer (decision-page skill)
 TRACKER = re.compile(r"\b(issue[- ]?trackers?|trackers?|labels?|set[- ]?up)\b", re.I)
 failed = False
 
@@ -90,8 +91,8 @@ for file in sorted(os.listdir(agents_dir)) if os.path.isdir(agents_dir) else []:
     if len(vendored) > MAX_SKILLS:
         report("FAIL", "too-many-skills", f"{agent} loads {len(vendored)} vendored skills ({', '.join(vendored)}), the limit is {MAX_SKILLS}")
     tools = [t.strip() for t in re.split(r",(?![^()]*\))", scalar(front, "tools") or "")]
-    if agent != "orchestrator" and "Skill" in tools:
-        report("FAIL", "skill-tool", f"{agent} can call arbitrary skills; only the orchestrator may")
+    if agent not in SKILL_CALLERS and "Skill" in tools:
+        report("FAIL", "skill-tool", f"{agent} can call arbitrary skills; only {', '.join(sorted(SKILL_CALLERS))} may")
 
 # Vendored skills: credit, licence, naming, description and content rules.
 for name, (front, body) in skills.items():

@@ -41,7 +41,7 @@ The fixed sequence of stages that a job type follows.
 _Avoid_: workflow, process
 
 **Stage**:
-One step of a pipeline, owned by one or more specialists.
+One step of a pipeline, owned by one or more specialists. A job's Log also records stages that are not pipeline steps, such as `cleanup`, `instruction` and `recovery`, the first stage logged by a foreman that replaces or resumes one that stopped.
 _Avoid_: phase, step
 
 **Gate**:
@@ -67,15 +67,19 @@ Any agent defined by the factory.
 _Avoid_: bot, subagent
 
 **Orchestrator**:
-The one agent that runs jobs and the only one that talks to the developer.
+The agent that opens and runs jobs and talks to the developer, except that a job whose foreman was started is run by that foreman, which then talks to the developer about it.
 _Avoid_: manager, main agent
 
 **pr-shepherd**:
 The specialist that pushes a feature or bug job's branch, opens its PR and keeps its CI checks green before the gate. The only agent that pushes.
 _Avoid_: pusher, CI bot
 
+**Foreman**:
+The agent that runs one job's pipeline in its own Claude session and directs that job's specialists. It is tied to one job, and so to at most one project.
+_Avoid_: job runner, worker
+
 **Specialist**:
-Any agent other than the orchestrator, each owning one stage of the work.
+Any agent other than the orchestrator, the dispatcher or a foreman, each owning one stage of the work.
 _Avoid_: subagent, worker
 
 ### Assessment

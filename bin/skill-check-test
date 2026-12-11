@@ -3,7 +3,8 @@
 usage: skill-check-test        exit 1 if any case fails
 
 The limit (MAX_SKILLS in bin/skill-check) counts vendored skills only. The factory's own workflow skills,
-such as factory-rules, which every agent lists, don't count. Each case writes one agent and a few skills
+such as factory-rules, which every agent lists, don't count. It also tests that only the orchestrator, the
+dispatcher and the foreman may hold the Skill tool. Each case writes one agent and a few skills
 into a temporary config folder and runs skill-check on it, with no plugin skills. Writes only to a
 temporary directory."""
 import os, shutil, subprocess, sys, tempfile
@@ -12,7 +13,7 @@ root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 VENDORED = ("---\nname: {name}\ndescription: For factory agents. Words.\n---\n\n"
             "Source skill: x\nCommit: abcdef1\nLicence: MIT, Copyright (c) someone\n")
 RULES = "---\nname: factory-rules\ndescription: For factory agents. House rules.\n---\n\nBe plain.\n"
-AGENT = "---\nname: helper\ndescription: Helps.\ntools: Read\nmodel: inherit\nskills:\n{skills}---\n\nYou help.\n"
+AGENT = "---\nname: {name}\ndescription: Helps.\ntools: {tools}\nmodel: inherit\nskills:\n{skills}---\n\nYou help.\n"
 failed = 0
 
 
@@ -22,7 +23,7 @@ def write(path, text):
         handle.write(text)
 
 
-def check(skills):
+def check(skills, agent="helper", tools="Read"):
     """Run skill-check on an agent that lists `skills`. Returns (exit code, output)."""
     base = tempfile.mkdtemp(prefix="skill-check-test-")
     try:
@@ -31,7 +32,8 @@ def check(skills):
         write(os.path.join(config, "skills", "factory-rules", "SKILL.md"), RULES)
         for name in ("vocab-a", "vocab-b", "vocab-c"):
             write(os.path.join(config, "skills", name, "SKILL.md"), VENDORED.format(name=name))
-        write(os.path.join(config, "agents", "helper.md"), AGENT.format(skills="".join(f"  - {s}\n" for s in skills)))
+        write(os.path.join(config, "agents", f"{agent}.md"),
+              AGENT.format(name=agent, tools=tools, skills="".join(f"  - {s}\n" for s in skills)))
         env = {**os.environ, "SKILL_CHECK_PLUGINS": plugins, "PYTHONDONTWRITEBYTECODE": "1"}
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(root, "bin", "skill-check"), config],
                               capture_output=True, text=True, env=env)
@@ -51,5 +53,13 @@ for name, skills, code, expect in cases:
     ok = got == code and expect in output
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": exit {got}, wanted {code} with '{expect}'\n{output}"))
+# The Skill tool (any skill, such as decision-page) is for the agents that talk to the developer only.
+for agent, code, expect in [("orchestrator", 0, "RESULT: OK"), ("foreman", 0, "RESULT: OK"),
+                            ("dispatcher", 0, "RESULT: OK"), ("helper", 1, "skill-tool")]:
+    got, output = check(["factory-rules"], agent=agent, tools="Read, Bash, Skill")
+    ok = got == code and expect in output
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} the Skill tool for {agent} " + ("passes" if code == 0 else "fails")
+          + ("" if ok else f": exit {got}, wanted {code} with '{expect}'\n{output}"))
 print("skill-check-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)

@@ -19,6 +19,9 @@ RULES_SKILL = "factory-rules"
 RULES = os.path.join(SKILLS, RULES_SKILL, "SKILL.md")
 FACTORY_CHECK = os.path.join("bin", "factory-check")
 ORCHESTRATOR = os.path.join(AGENTS, "orchestrator.md")
+# Agents that run jobs and direct specialists: each holds an Agent(...) roster of every specialist, and never pushes.
+MANAGERS = ["orchestrator", "foreman"]
+NOT_SPECIALISTS = {"orchestrator", "foreman", "dispatcher"}  # every other agent file must be on each roster
 
 # Agents that must not write files: they report, and the orchestrator saves their output.
 READONLY = ["spec-writer", "task-planner", "code-reviewer", "security-reviewer", "performance-reviewer",
@@ -205,20 +208,22 @@ def check_readonly(tools_by_name):
 
 
 def check_roster():
-    text = read(ORCHESTRATOR)
-    fields, roster = {}, None
-    if text is not None:
-        fields = frontmatter(text)[0]
-        roster = agent_roster(split_tools(fields.get("tools", (0, ""))[1]))
-    if roster is None:
-        fail(ORCHESTRATOR, 1, "roster-absent", "orchestrator.md is missing or its tools have no Agent(...) list")
-        return
-    line = fields["tools"][0]
-    files = set(agent_names()) - {"orchestrator"}
-    for name in sorted(set(roster) - files):
-        fail(ORCHESTRATOR, line, "roster-no-file", f"Agent(...) lists '{name}' but there is no such agent file")
-    for name in sorted(files - set(roster)):
-        fail(ORCHESTRATOR, line, "roster-unlisted", f"agent file '{name}' is not in the Agent(...) list")
+    files = set(agent_names()) - NOT_SPECIALISTS
+    for manager in MANAGERS:
+        rel = os.path.join(AGENTS, manager + ".md")
+        text = read(rel)
+        fields, roster = {}, None
+        if text is not None:
+            fields = frontmatter(text)[0]
+            roster = agent_roster(split_tools(fields.get("tools", (0, ""))[1]))
+        if roster is None:
+            fail(rel, 1, "roster-absent", f"{manager}.md is missing or its tools have no Agent(...) list")
+            continue
+        line = fields["tools"][0]
+        for name in sorted(set(roster) - files):
+            fail(rel, line, "roster-no-file", f"Agent(...) lists '{name}' but there is no such agent file")
+        for name in sorted(files - set(roster)):
+            fail(rel, line, "roster-unlisted", f"agent file '{name}' is not in the Agent(...) list")
 
 
 def check_skills():
@@ -349,7 +354,7 @@ REQUIRED_DENY = ["Bash(git push --force *)", "Bash(git push -f *)", "Bash(git pu
 ALLOWED_PUSH_RULE = "Bash(git push -u origin factory/*)"  # the only push that may ever be on the allow list
 NEVER_PUSH = re.compile(r"\b(never|don't|do not)\b[^.\n]*\bpush\b", re.I)
 PUSH_GUARD = "push-guard.sh"
-PUSH_GUARDED = ["orchestrator", "pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
+PUSH_GUARDED = MANAGERS + ["pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
 GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?(?:Bash|\*)[\"']?\s*\n\s*hooks:\s*\n(?:\s*- type: command\s*\n\s*command:.*\n)*?"
                          r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(PUSH_GUARD), re.M)
 
@@ -394,7 +399,7 @@ def check_push_rules(tools_by_name):
         if not GUARD_ENTRY.search(pre_tool_use_block([row for _, row in frontmatter(text)[1]])):
             fail(rel, 1, "push-guard", f"{name}'s frontmatter has no PreToolUse hook on Bash that runs {PUSH_GUARD}")
     for name, tools in sorted(tools_by_name.items()):
-        if name in ("orchestrator", "pr-shepherd") or name in READONLY or "Bash" not in tools:
+        if name in MANAGERS or name == "pr-shepherd" or name in READONLY or "Bash" not in tools:
             continue
         rel = os.path.join(AGENTS, name + ".md")
         if not NEVER_PUSH.search(read(rel) or ""):
@@ -410,13 +415,18 @@ def check_push_rules(tools_by_name):
             fail(shepherd_rel, 1, "push-rule", "pr-shepherd no longer says 'never push main or master'")
         if 'path-guard.sh" no-tests' not in shepherd:
             fail(shepherd_rel, 1, "push-rule", "pr-shepherd's hook line no longer runs path-guard.sh in no-tests mode")
-    orchestrator = (read(ORCHESTRATOR) or "").lower()
-    for phrase in ("you never push", "pr-shepherd"):
-        if phrase not in orchestrator:
-            fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator no longer says '{phrase}'")
-    for phrase in ("git push", "gh pr create"):
-        if phrase in orchestrator:
-            fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator must not carry '{phrase}': only pr-shepherd pushes")
+    for manager in MANAGERS:
+        rel = os.path.join(AGENTS, manager + ".md")
+        text = read(rel)
+        if text is None:
+            continue  # a missing file is already reported by the roster checks
+        text = text.lower()
+        for phrase in ("you never push", "pr-shepherd"):
+            if phrase not in text:
+                fail(rel, 1, "push-rule", f"the {manager} no longer says '{phrase}'")
+        for phrase in ("git push", "gh pr create"):
+            if phrase in text:
+                fail(rel, 1, "push-rule", f"the {manager} must not carry '{phrase}': only pr-shepherd pushes")
     guardrails = read(RULES)
     if guardrails is None:
         fail(RULES, 1, "push-rule", f"{RULES} is missing, so the push guardrail cannot be checked")
