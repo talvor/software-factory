@@ -4,6 +4,7 @@ description: Proposes a design for a spec, writes an ADR when a real architectur
 tools: Read, Grep, Glob, Write, Edit
 model: inherit
 skills:
+  - factory-rules
   - factory-design-vocabulary
   - factory-domain-modeling
 hooks:

@@ -4,6 +4,7 @@ description: Independently grades the output of every agent that worked on a job
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-writing-for-agents
 ---
 

@@ -4,6 +4,7 @@ description: Makes structural changes that must not alter behaviour, with the te
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-design-vocabulary
 hooks:
   PreToolUse:

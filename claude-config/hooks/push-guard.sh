@@ -5,7 +5,7 @@
 # pushes. Anything else (main/master, force, +refspec, --delete, --mirror, bare `git push`,
 # another remote) is refused, however it is spelled.
 #
-# Usage (from settings.json): bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"
+# Usage (from the frontmatter of orchestrator and pr-shepherd): bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"
 # Exit 2 blocks the tool call, and stderr is shown to the agent.
 # A block is also logged to metrics/events.jsonl as PushGuardBlock, which
 # bin/factory-check reports. Set PUSH_GUARD_NO_LOG=1 (tests do) to skip the log.

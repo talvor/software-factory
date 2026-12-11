@@ -3,10 +3,12 @@
 usage: config-check-test.py        exit 1 if any case fails
 
 Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
-to push, and that breaking any part of that rule makes config-check fail. Each case copies bin/, claude-config/
+to push, and that breaking any part of that rule makes config-check fail. It also shows that every agent
+loads the factory-rules skill and that settings.json stays plain (no default agent, no hooks), so a plain
+session in the factory folder is an ordinary one. Each case copies bin/, claude-config/
 and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
 exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the rules name
-(the guardrail in CLAUDE.md, the verdict lines, the glossary term). Writes only to a temporary directory."""
+(the guardrail in the factory-rules skill, the verdict lines, the glossary term). Writes only to a temporary directory."""
 import ast, json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -14,6 +16,8 @@ AGENT = os.path.join("claude-config", "agents", "pr-shepherd.md")
 ORCH = os.path.join("claude-config", "agents", "orchestrator.md")
 IMPL = os.path.join("claude-config", "agents", "implementer.md")
 SETTINGS = os.path.join("claude-config", "settings.json")
+FACTORY_SETTINGS = os.path.join("claude-config", "factory-settings.json")
+RULES = os.path.join("claude-config", "skills", "factory-rules", "SKILL.md")
 failed = 0
 
 
@@ -35,7 +39,7 @@ def make_copy(tmp):
         if os.path.isfile(source):
             shutil.copy(source, os.path.join(tmp, "bin", script))
     shutil.copytree(os.path.join(root, "claude-config"), os.path.join(tmp, "claude-config"))
-    shutil.copy(os.path.join(root, "CLAUDE.md"), os.path.join(tmp, "CLAUDE.md"))  # the push guardrail text is checked there
+    shutil.copy(os.path.join(root, "CLAUDE.md"), os.path.join(tmp, "CLAUDE.md"))
 
 
 def edit(tmp, rel, func):
@@ -78,15 +82,40 @@ def scenario(name, mutate, kinds=None, where=None, mention=None):
 
 
 def strip_word(word_re):
-    return lambda text: re.sub(word_re, "sync", text, flags=re.I)
+    """Replace a word in the instruction text, leaving the frontmatter (and its push-guard hook) alone."""
+    def go(text):
+        front = re.match(r"---\n.*?\n---\n", text, re.S)
+        cut = front.end() if front else 0
+        return text[:cut] + re.sub(word_re, "sync", text[cut:], flags=re.I)
+    return go
 
 
-def edit_json(tmp, change):
+def edit_json(tmp, change, rel=SETTINGS):
     def go(text):
         data = json.loads(text)
         change(data)
         return json.dumps(data, indent=2)
-    edit(tmp, SETTINGS, go)
+    edit(tmp, rel, go)
+
+
+def drop_push_guard(rel):
+    """Remove the push-guard PreToolUse entry (matcher line through its command line) from an agent's frontmatter."""
+    def go(text):
+        new = re.sub(r"\n[ \t]*- matcher: \"?Bash\"?\n[ \t]*hooks:\n[ \t]*- type: command\n[ \t]*command: [^\n]*push-guard\.sh[^\n]*",
+                     "", text, count=1)
+        if new == text:
+            raise OSError(f"no push-guard hook found in {rel}")
+        return new
+    return lambda tmp: edit(tmp, rel, go)
+
+
+def drop_factory_rules(rel):
+    def go(text):
+        new = re.sub(r"\n[ \t]*- factory-rules[ \t]*(?=\n)", "", text, count=1)
+        if new == text:
+            raise OSError(f"factory-rules not listed in {rel}")
+        return new
+    return lambda tmp: edit(tmp, rel, go)
 
 
 def frontmatter_fields(text):
@@ -171,21 +200,71 @@ scenario("10 push-deny: a deny rule removed",
 scenario("10 push-allow: a broader push allow rule added",
          lambda tmp: edit_json(tmp, lambda d: d["permissions"].setdefault("allow", []).append("Bash(git push *)")),
          kinds={"push-allow"})
-scenario("10 push-guard: the push-guard hook removed",
-         lambda tmp: edit_json(tmp, lambda d: d["hooks"]["PreToolUse"].__setitem__(
-             slice(None), [e for e in d["hooks"]["PreToolUse"] if "push-guard.sh" not in json.dumps(e)])),
-         kinds={"push-guard"})
+scenario("10/slice1-5 push-guard: the push-guard hook removed from pr-shepherd's frontmatter",
+         drop_push_guard(AGENT), kinds={"push-guard"}, where="pr-shepherd")
+scenario("10/slice1-5 push-guard: the push-guard hook removed from the orchestrator's frontmatter",
+         drop_push_guard(ORCH), kinds={"push-guard"}, where="orchestrator")
 
-scenario("push-rule: a root without CLAUDE.md must not pass the push guardrail check",
-         lambda tmp: os.remove(os.path.join(tmp, "CLAUDE.md")), kinds={"push-rule"})
+scenario("push-rule: a root without the factory-rules skill file must not pass the push guardrail check",
+         lambda tmp: os.remove(os.path.join(tmp, RULES)), kinds={"push-rule", "skill-no-file"})
 
-# --- criterion 30: the guardrail in CLAUDE.md
-guard = next((l for l in read_repo("CLAUDE.md").splitlines() if "no one else pushes" in l.lower()), "")
-report("pr-shepherd" in guard, "30 CLAUDE.md push guardrail names pr-shepherd", guard[:120])
-report("orchestrator pushing" not in guard, "30 CLAUDE.md no longer says the orchestrator pushes", guard[:120])
+# --- slice 1 criteria 1, 3, 4: factory-rules on every agent, plain settings.json, factory-settings.json
+scenario("slice1-1 factory-rules: an agent that doesn't list factory-rules fails",
+         drop_factory_rules(IMPL), kinds={"factory-rules"}, where="implementer")
+scenario("slice1-1 factory-rules: the orchestrator without factory-rules fails",
+         drop_factory_rules(ORCH), kinds={"factory-rules"}, where="orchestrator")
+scenario("slice1-3 settings-plain: a default agent in settings.json fails",
+         lambda tmp: edit_json(tmp, lambda d: d.__setitem__("agent", "orchestrator")), kinds={"settings-plain"})
+scenario("slice1-3 settings-plain: hooks in settings.json fail",
+         lambda tmp: edit_json(tmp, lambda d: d.__setitem__("hooks", {"Stop": []})), kinds={"settings-plain"})
+scenario("slice1-4 factory-settings: factory-settings.json missing fails",
+         lambda tmp: os.remove(os.path.join(tmp, FACTORY_SETTINGS)), kinds={"settings"}, where="factory-settings")
+scenario("slice1-4 hook-script: a factory-settings.json hook that runs a missing script fails",
+         lambda tmp: os.remove(os.path.join(tmp, "bin", "observe-event")), kinds={"hook-script"}, where="factory-settings")
+
+settings = json.loads(read_repo(SETTINGS))
+report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "deny"},
+       "slice1-3 settings.json holds only the permission ask and deny lists", str(sorted(settings)))
+try:
+    factory_settings = json.loads(read_repo(FACTORY_SETTINGS))
+except (OSError, ValueError) as error:
+    factory_settings = {}
+    report(False, "slice1-4 factory-settings.json is readable JSON", str(error))
+hooks = factory_settings.get("hooks") or {}
+for event in ("PostToolUseFailure", "PermissionDenied", "SubagentStop"):
+    report(f"observe-event\\\" {event}" in json.dumps(hooks.get(event)),
+           f"slice1-4 factory-settings.json runs observe-event on {event}", json.dumps(hooks.get(event))[:200])
+report(set(hooks) == {"PostToolUseFailure", "PermissionDenied", "SubagentStop"},
+       "slice1-4 factory-settings.json has no other hooks (push-guard lives in frontmatter)", str(sorted(hooks)))
+report(factory_settings.get("crossSessionInbound") == "accept", "slice1-4 factory-settings.json accepts cross-session messages")
+
+# --- slice 1 criteria 1 and 2: the house rules moved verbatim from CLAUDE.md to the factory-rules skill
+SECTIONS = ["Jobs", "Questions and approvals for the developer", "Assessment", "Before touching a project",
+            "Guardrails (always apply)", "Output style"]
+
+
+def section(text, title):
+    found = re.search(rf"^## {re.escape(title)}\n.*?(?=^## |\Z)", text, re.M | re.S)
+    return found.group(0).rstrip() if found else None
+
+
+rules = read_repo(RULES)
+claude = read_repo("CLAUDE.md")
+for title in SECTIONS:
+    report(section(rules, title) is not None, f"slice1-1 '{title}' is in the factory-rules skill")
+    report(section(claude, title) is None, f"slice1-2 '{title}' is no longer in CLAUDE.md")
+report(section(claude, "Agent skills") is not None, "slice1-2 CLAUDE.md keeps the Agent skills section")
+report(re.findall(r"^## (.+)$", claude, re.M) == ["Agent skills"], "slice1-2 CLAUDE.md has no other section",
+       str(re.findall(r"^## (.+)$", claude, re.M)))
+report("factory-rules" in claude, "slice1-2 CLAUDE.md says where the factory rules live")
+
+# --- criterion 30: the push guardrail, now in the factory-rules skill
+guard = next((l for l in rules.splitlines() if "no one else pushes" in l.lower()), "")
+report("pr-shepherd" in guard, "30 factory-rules push guardrail names pr-shepherd", guard[:120])
+report("orchestrator pushing" not in guard, "30 factory-rules no longer says the orchestrator pushes", guard[:120])
 for text in ("factory/<job-id>", "No one else pushes", "force-push"):
-    report(text in guard, f"30 CLAUDE.md push guardrail keeps '{text}'", guard[:120])
-report(re.search(r"main/master|main or master", guard) is not None, "30 CLAUDE.md push guardrail keeps no main or master", guard[:120])
+    report(text in guard, f"30 factory-rules push guardrail keeps '{text}'", guard[:120])
+report(re.search(r"main/master|main or master", guard) is not None, "30 factory-rules push guardrail keeps no main or master", guard[:120])
 
 # --- criteria 5, 28, 33, 35: literals the spec names
 orch = read_repo(ORCH)

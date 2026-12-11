@@ -4,6 +4,7 @@ description: Writes unit, integration and end-to-end tests from the spec's accep
 tools: Read, Grep, Glob, Write, Edit, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-test-quality
 hooks:
   PreToolUse:

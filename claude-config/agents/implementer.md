@@ -4,6 +4,7 @@ description: Writes feature code against the spec and plan, following the projec
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-design-vocabulary
 hooks:
   PreToolUse:

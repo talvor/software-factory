@@ -1,5 +1,4 @@
 {
-  "agent": "orchestrator",
   "permissions": {
     "ask": [
       "Bash(git push *)",
@@ -41,52 +40,6 @@
       "Bash(git -C * push * master)",
       "Bash(git -C * push *:main)",
       "Bash(git -C * push *:master)"
-    ]
-  },
-  "hooks": {
-    "PostToolUseFailure": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" PostToolUseFailure"
-          }
-        ]
-      }
-    ],
-    "PermissionDenied": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" PermissionDenied"
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 -I \"$CLAUDE_PROJECT_DIR/bin/observe-event\" SubagentStop"
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh\""
-          }
-        ]
-      }
     ]
   }
 }

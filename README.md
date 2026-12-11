@@ -20,7 +20,7 @@ Then, inside the session:
 /incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
 ```
 
-`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the project yourself.
+`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill). Running plain `claude` in this folder starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
 
 ## Projects and worktrees
 
@@ -81,12 +81,13 @@ The factory assumes nothing about a project's language, framework, database or h
 ## Layout
 
 ```
-CLAUDE.md                 house rules every agent inherits
+CLAUDE.md                 agent-skill pointers for any session here; points to the factory-rules skill
 claude-config/            source for .claude/ (edit here, then re-run bin/install)
 .claude/
-  settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
-  agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review, factory-test-quality, factory-merge-summary, factory-task-slicing, factory-spec-questions, factory-retro-lens)
+  settings.json           every session here: asks before push/merge/deploy; blocks .env reads and force pushes
+  factory-settings.json   bin/factory only: observe-event hooks, accepts cross-session messages
+  agents/                 orchestrator and specialists (the orchestrator and pr-shepherd run push-guard)
+  skills/                 factory-rules (house rules every factory agent loads)  /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review, factory-test-quality, factory-merge-summary, factory-task-slicing, factory-spec-questions, factory-retro-lens)
   hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
@@ -94,7 +95,7 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones

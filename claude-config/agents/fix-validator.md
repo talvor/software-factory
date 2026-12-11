@@ -4,6 +4,7 @@ description: Independently checks a bug fix. Runs the full suite, looks for miss
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-bug-fixing
 ---
 

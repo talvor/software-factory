@@ -4,6 +4,7 @@ description: Reads logs, error reports and recent changes to build an incident t
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-bug-reproduction
 ---
 

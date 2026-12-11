@@ -2,17 +2,21 @@
 """Check that the factory's own instruction files agree with each other.
 usage: config-check
 
-Reads claude-config/ (agents, skills, settings.json, hooks) and bin/factory-check, and looks for
-disagreements: broken frontmatter, read-only agents that can write, a roster that does not match the
-agent files, references to agents or skills that do not exist, hook scripts that are missing, and
-expected job output files that no instruction produces. Read-only: it writes nothing and runs nothing.
+Reads claude-config/ (agents, skills, settings.json, factory-settings.json, hooks) and bin/factory-check,
+and looks for disagreements: broken frontmatter, read-only agents that can write, a roster that does not
+match the agent files, agents that don't load the factory-rules skill, references to agents or skills that
+do not exist, hook scripts that are missing, a settings.json that is not plain (a default agent or hooks),
+and expected job output files that no instruction produces. Read-only: it writes nothing and runs nothing.
 Prints a FAIL line per problem and exits non-zero if any, otherwise one OK line."""
 import ast, json, os, re, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENTS = os.path.join("claude-config", "agents")
 SKILLS = os.path.join("claude-config", "skills")
-SETTINGS = os.path.join("claude-config", "settings.json")
+SETTINGS = os.path.join("claude-config", "settings.json")  # loaded by every session in the folder: permissions only
+FACTORY_SETTINGS = os.path.join("claude-config", "factory-settings.json")  # passed with --settings by bin/factory
+RULES_SKILL = "factory-rules"
+RULES = os.path.join(SKILLS, RULES_SKILL, "SKILL.md")
 FACTORY_CHECK = os.path.join("bin", "factory-check")
 ORCHESTRATOR = os.path.join(AGENTS, "orchestrator.md")
 
@@ -70,6 +74,22 @@ def frontmatter(text):
             value = ""
         fields[found.group(1)] = (number, value)
     return fields, lines, None
+
+
+def listed_skills(lines, fields):
+    """The values of the `skills:` field, written inline ([a, b] or a, b) or as '- a' lines under it."""
+    if "skills" not in fields:
+        return []
+    number, value = fields["skills"]
+    if value:
+        return [v.strip().strip("'\"") for v in value.strip("[]").split(",") if v.strip()]
+    values = []
+    for _, row in [l for l in lines if l[0] > number]:
+        bullet = re.match(r"^\s+-\s*(.+)$", row)
+        if not bullet:
+            break
+        values.append(bullet.group(1).strip().strip("'\""))
+    return values
 
 
 def split_tools(value):
@@ -162,6 +182,8 @@ def check_agents(modes):
             fail(rel, fields["name"][0], "name-mismatch", f"name '{fields['name'][1]}' but the file is {name}.md")
         if fields.get("tools", (0, ""))[1]:
             tools_by_name[name] = set(base(i) for i in split_tools(fields["tools"][1]))
+        if RULES_SKILL not in listed_skills(lines, fields):
+            fail(rel, fields.get("skills", (1,))[0], "factory-rules", f"{name} does not list '{RULES_SKILL}' under skills:")
         for number, row in lines:
             if re.match(r"^\s*command:", row):
                 check_hook_command(row, rel, number, modes)
@@ -262,20 +284,32 @@ def walk_commands(node, trail=""):
             yield from walk_commands(value, f"{trail}[{index}]")
 
 
-def check_settings(modes):
-    text = read(SETTINGS)
+def load_settings(rel):
+    text = read(rel)
     try:
         data = json.loads(text) if text and text.strip() else None
         if not isinstance(data, dict):
             raise ValueError("not a JSON object" if data is not None else "missing or empty")
     except ValueError as error:
-        fail(SETTINGS, 1, "settings", f"cannot use settings.json: {error}")
-        return
-    agent = data.get("agent")
-    if agent is not None and agent not in agent_names():
-        fail(SETTINGS, "agent", "settings-agent", f"agent '{agent}' has no file in {AGENTS}")
-    for trail, command in walk_commands(data.get("hooks", {})):
-        check_hook_command(command, SETTINGS, f"hooks.{trail}", modes)
+        fail(rel, 1, "settings", f"cannot use {os.path.basename(rel)}: {error}")
+        return None
+    return data
+
+
+def check_settings(modes):
+    """settings.json is loaded by every session in the folder, so it holds only permissions; the factory's
+    hooks live in factory-settings.json, which bin/factory passes with --settings."""
+    data = load_settings(SETTINGS)
+    if data is not None:
+        for key in ("agent", "hooks"):
+            if key in data:
+                fail(SETTINGS, key, "settings-plain",
+                     f"'{key}' would apply to every session in the folder; launchers pass --agent, "
+                     f"and hooks belong in {os.path.basename(FACTORY_SETTINGS)} or agent frontmatter")
+    data = load_settings(FACTORY_SETTINGS)
+    if data is not None:
+        for trail, command in walk_commands(data.get("hooks", {})):
+            check_hook_command(command, FACTORY_SETTINGS, f"hooks.{trail}", modes)
 
 
 def expected_from_source():
@@ -315,10 +349,14 @@ REQUIRED_DENY = ["Bash(git push --force *)", "Bash(git push -f *)", "Bash(git pu
 ALLOWED_PUSH_RULE = "Bash(git push -u origin factory/*)"  # the only push that may ever be on the allow list
 NEVER_PUSH = re.compile(r"\b(never|don't|do not)\b[^.\n]*\bpush\b", re.I)
 PUSH_GUARD = "push-guard.sh"
+PUSH_GUARDED = ["orchestrator", "pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
+GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?(?:Bash|\*)[\"']?\s*\n\s*hooks:\s*\n(?:\s*- type: command\s*\n\s*command:.*\n)*?"
+                         r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(PUSH_GUARD), re.M)
 
 
 def check_push_rules(tools_by_name):
-    """Only pr-shepherd pushes, and only factory/<job-id>: settings, agent files and CLAUDE.md must keep it so."""
+    """Only pr-shepherd pushes, and only factory/<job-id>: settings, agent files and the factory-rules skill
+    must keep it so."""
     try:
         data = json.loads(read(SETTINGS) or "")
     except ValueError:
@@ -334,14 +372,14 @@ def check_push_rules(tools_by_name):
     for rule in perms.get("allow") or []:
         if re.search(r"git\s+push", rule) and rule != ALLOWED_PUSH_RULE:
             fail(SETTINGS, "permissions.allow", "push-allow", f"{rule} allows a push beyond origin factory/*")
-    entries = (data.get("hooks") or {}).get("PreToolUse") or []
-    guarded = any(
-        isinstance(e, dict) and e.get("matcher") in ("Bash", "*")
-        and any(PUSH_GUARD in (h.get("command") or "") for h in e.get("hooks") or [])
-        for e in entries
-    )
-    if not guarded:
-        fail(SETTINGS, "hooks.PreToolUse", "push-guard", f"no PreToolUse hook on Bash runs {PUSH_GUARD}")
+    for name in PUSH_GUARDED:
+        rel = os.path.join(AGENTS, name + ".md")
+        text = read(rel)
+        if text is None:
+            continue  # a missing file is already reported by the roster checks
+        front = "\n".join(row for _, row in frontmatter(text)[1]) + "\n"
+        if "PreToolUse:" not in front or not GUARD_ENTRY.search(front):
+            fail(rel, 1, "push-guard", f"{name}'s frontmatter has no PreToolUse hook on Bash that runs {PUSH_GUARD}")
     for name, tools in sorted(tools_by_name.items()):
         if name in ("orchestrator", "pr-shepherd") or name in READONLY or "Bash" not in tools:
             continue
@@ -366,14 +404,14 @@ def check_push_rules(tools_by_name):
     for phrase in ("git push", "gh pr create"):
         if phrase in orchestrator:
             fail(ORCHESTRATOR, 1, "push-rule", f"the orchestrator must not carry '{phrase}': only pr-shepherd pushes")
-    guardrails = read("CLAUDE.md")
+    guardrails = read(RULES)
     if guardrails is None:
-        fail("CLAUDE.md", 1, "push-rule", "CLAUDE.md is missing, so the push guardrail cannot be checked")
+        fail(RULES, 1, "push-rule", f"{RULES} is missing, so the push guardrail cannot be checked")
         return
     guardrails = guardrails.lower()
     for phrase in ("pr-shepherd", "no one else pushes"):
         if phrase not in guardrails:
-            fail("CLAUDE.md", 1, "push-rule", f"the push guardrail no longer says '{phrase}'")
+            fail(RULES, 1, "push-rule", f"the push guardrail no longer says '{phrase}'")
 
 
 def main():
