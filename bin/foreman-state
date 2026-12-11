@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Record a foreman's state in jobs/<job-id>/foreman.state, the only way that file is written.
+usage: foreman-state <job-id> key=value [key=value ...]
+
+Keys: stage (the current Log stage), waiting (the decision page it waits on, relative to the job folder, or empty),
+waiting_since (YYYY-MM-DD HH:MM; set from the clock when a new page is given without it, cleared with waiting),
+finished (the outcome, e.g. gate-answered or escalated-stopped; set it last). Keys not given keep their value.
+The whole file is rewritten in one step (a rename), so a reader never sees half of it.
+When a new waiting page is recorded it sends the desktop notification `<job-id>: waiting on <page>`."""
+import datetime, os, re, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+KEYS = ("stage", "waiting", "waiting_since", "finished")
+
+
+def die(message):
+    sys.exit(f"foreman-state: {message}")
+
+
+def main(argv):
+    if len(argv) < 2:
+        die("usage: foreman-state <job-id> key=value [key=value ...]")
+    job_id, pairs = argv[0], argv[1:]
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", job_id) or ".." in job_id:
+        die(f"'{job_id}' is not a job id")
+    job_dir = os.path.join(root, "jobs", job_id)
+    if not os.path.isfile(os.path.join(job_dir, "job.md")):
+        die(f"no job folder with a job.md for {job_id}")
+    given = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            die(f"'{pair}' is not key=value")
+        if key not in KEYS:
+            die(f"unknown key '{key}'; use {', '.join(KEYS)}")
+        if "\n" in value or "\r" in value:
+            die(f"the value of {key} has a line break")
+        given[key] = value.strip()
+
+    path = os.path.join(job_dir, "foreman.state")
+    state = dict.fromkeys(KEYS, "")
+    try:
+        for line in open(path, encoding="utf-8"):
+            key, sep, value = line.rstrip("\n").partition("=")
+            if sep and key in KEYS:
+                state[key] = value
+    except OSError:
+        pass
+    previous = state["waiting"]
+    state.update(given)
+    new_page = "waiting" in given and state["waiting"] and state["waiting"] != previous
+    if "waiting" in given and "waiting_since" not in given:
+        now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        if not state["waiting"]:
+            state["waiting_since"] = ""
+        elif new_page or not state["waiting_since"]:
+            state["waiting_since"] = now
+
+    handle, temp = tempfile.mkstemp(prefix=".foreman.state.", dir=job_dir)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write("".join(f"{key}={state[key]}\n" for key in KEYS))
+        os.replace(temp, path)
+    except OSError as error:
+        os.unlink(temp)
+        die(f"cannot write {path}: {error}")
+
+    if new_page:
+        try:
+            subprocess.run(["notify-send", f"{job_id}: waiting on {state['waiting']}"], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            print(f"foreman-state: could not send the notification for {state['waiting']}", file=sys.stderr)
+
+
+main(sys.argv[1:])

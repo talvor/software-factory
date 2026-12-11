@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Start, or recover, the foreman of an open job in a window named by the job id in the tmux session `factory`
+# (created detached if missing). The job must already be open (bin/new-job or bin/improve start).
+#   bin/start-foreman <job-id>            a new foreman: fresh session id, first prompt "Run job <job-id>"
+#   bin/start-foreman <job-id> --resume   resume the session in foreman.session after its foreman stopped
+#   bin/start-foreman <job-id> --restart  a fresh session that continues after the last stage in the Log
+# --resume and --restart refuse while the job's window still has a live process, and close a dead window first.
+# The foreman runs `claude --agent foreman` from the factory root with the factory settings and the factory-rules
+# skill (a main --agent session doesn't preload its skills:), FACTORY_JOB=<job-id>, and, unless the job is an
+# improvement (no project), FACTORY_PROJECT and --add-dir set to the job's project. No permission flags are
+# passed, so it runs in the same permission mode and with the same ask and deny lists as any factory session.
+# Writes jobs/<job-id>/foreman.session: window, session_id, started (YYYY-MM-DD HH:MM) and mode.
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+session=factory
+
+die() { echo "start-foreman: $*" >&2; exit 1; }
+usage() { echo "usage: start-foreman <job-id> [--resume | --restart]" >&2; exit 1; }
+
+[ $# -ge 1 ] && [ $# -le 2 ] || usage
+job="$1"; mode=start
+if [ $# -eq 2 ]; then
+  case "$2" in --resume) mode=resume ;; --restart) mode=restart ;; *) usage ;; esac
+fi
+[[ "$job" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$job" != *..* ]] || die "'$job' is not a job id"
+job_dir="$here/jobs/$job"
+[ -f "$job_dir/job.md" ] || die "no job.md for $job; open the job first (bin/new-job or bin/improve start)"
+record="$job_dir/foreman.session"
+window="$session:$job"
+
+field() { sed -n "s/^- \*\*$1:\*\* *//p" "$job_dir/job.md" | head -n1; }
+
+# The environment is given in full: a tmux server keeps the environment it started with, which may hold another
+# job's or project's values.
+env_args=(env -u FACTORY_PROJECT -u FACTORY_TARGET_REPO "FACTORY_JOB=$job")
+dir_args=()
+if [ "$(field Type)" != improve ]; then
+  repo="$(field 'Project path')"
+  [ -n "$repo" ] && [ -d "$repo" ] || die "the Project path in $job's job.md ('$repo') is not a folder"
+  env_args+=("FACTORY_PROJECT=$repo")
+  dir_args=(--add-dir "$repo")
+fi
+
+case "$mode" in
+  start) [ ! -e "$record" ] || die "$job already has a foreman (see foreman.session); use --resume or --restart" ;;
+  *) [ -f "$record" ] || die "$job has no foreman.session, so there is nothing to recover; start it without --$mode" ;;
+esac
+
+# Never two foremen on one job: refuse while a window of this job has a live process, and close dead ones.
+if tmux has-session -t "=$session" 2>/dev/null; then
+  dead=()
+  while IFS=$'\t' read -r id name pane_dead; do
+    [ "$name" = "$job" ] || continue
+    [ "$pane_dead" = 1 ] || die "a foreman is still running in $window; type into it there, or stop it before recovering"
+    dead+=("$id")
+  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{window_name}	#{pane_dead}')
+  for id in "${dead[@]}"; do
+    tmux kill-window -t "$id"
+  done
+fi
+
+case "$mode" in
+  start)
+    id="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
+    id_args=(--session-id "$id")
+    prompt="Run job $job" ;;
+  resume)
+    id="$(sed -n 's/^session_id=//p' "$record" | head -n1)"
+    [ -n "$id" ] || die "foreman.session names no session_id to resume; use --restart"
+    id_args=(--resume "$id")
+    prompt="Recovery of job $job: this session was resumed after its foreman stopped. Reread jobs/$job/job.md, jobs/$job/foreman.state and jobs/$job/instructions.md. Restart \`bin/lavish poll\` on any page foreman.state says you are waiting on (a resumed session does not restore background commands). Write a job.md Log row with Stage recovery saying what happened and what was chosen, then carry on with the job." ;;
+  restart)
+    id="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
+    id_args=(--session-id "$id")
+    prompt="Recovery of job $job: you are a fresh foreman replacing one that stopped. Read jobs/$job/job.md, jobs/$job/foreman.state and jobs/$job/instructions.md. Write a job.md Log row with Stage recovery saying what happened and what was chosen. Then continue after the last stage in the Log, checking the worktree's commits for half-done work first." ;;
+esac
+
+cmd=("${env_args[@]}" claude --agent foreman "${id_args[@]}" --settings .claude/factory-settings.json
+     --append-system-prompt-file .claude/skills/factory-rules/SKILL.md "${dir_args[@]}" "$prompt")
+
+if tmux has-session -t "=$session" 2>/dev/null; then
+  wid="$(tmux new-window -d -t "=$session:" -n "$job" -c "$here" -P -F '#{window_id}' -- "${cmd[@]}")"
+else
+  wid="$(tmux new-session -d -s "$session" -n "$job" -c "$here" -P -F '#{window_id}' -- "${cmd[@]}")"
+fi
+# Keep the window when Claude exits, so a crash stays readable and shows as a dead pane.
+tmux set-option -w -t "$wid" remain-on-exit on >/dev/null 2>&1 || true
+
+printf 'window=%s\nsession_id=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$(date '+%Y-%m-%d %H:%M')" "$mode" \
+  > "$record.tmp"
+mv "$record.tmp" "$record"
+echo "start-foreman: $job: foreman ($mode) in tmux window $window, session $id. Watch it with: tmux attach -t $session"

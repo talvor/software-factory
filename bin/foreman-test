@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""Test bin/foreman-state, bin/start-foreman and the factory settings' Notification hook.
+usage: foreman-test        exit 1 if any case fails
+
+Runs copies of the scripts in a throwaway factory root, with stubs first on PATH: `notify-send` records each
+notification, `claude` records its working folder, arguments and FACTORY_* environment, and `tmux` keeps a
+made-up server's windows in a JSON file (and runs a new window's command at once, so the stub claude records
+it). No real tmux session, notification or Claude session is touched. Writes only to a temporary directory."""
+import json, os, re, shutil, subprocess, sys, tempfile, traceback
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+JOB, IMPROVE = "20261211-thing", "20261211-improve-rules"
+STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+
+NOTIFY = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FOREMAN_TEST/notifications\"\n"
+CLAUDE = """#!/usr/bin/env python3
+import json, os, sys
+out = os.environ["FOREMAN_TEST"]
+n = len([f for f in os.listdir(out) if f.startswith("claude-")])
+env = {k: v for k, v in os.environ.items() if k.startswith("FACTORY_")}
+json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env}, open(os.path.join(out, f"claude-{n}.json"), "w"))
+"""
+# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}.
+TMUX = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+out = os.environ["FOREMAN_TEST"]
+path = os.path.join(out, "tmux-state.json")
+state = json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
+with open(os.path.join(out, "tmux-calls"), "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+args = sys.argv[1:]
+verb, rest = args[0], args[1:]
+VALUED = {"-s", "-n", "-t", "-c", "-F", "-e"}
+opts, i = {}, 0
+while i < len(rest) and rest[i].startswith("-") and rest[i] != "--":
+    if rest[i] in VALUED:
+        opts[rest[i]] = rest[i + 1]; i += 2
+    else:
+        opts[rest[i]] = True; i += 1
+if i < len(rest) and rest[i] == "--":
+    i += 1
+command = rest[i:]
+def session_of(target):
+    return target.split(":")[0].lstrip("=")
+def save():
+    json.dump(state, open(path, "w"))
+def open_window(session, name, cwd):
+    wid = "@%d" % (len(state["windows"]) + 1)
+    state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {}})
+    save()
+    if command:
+        subprocess.run(command, cwd=cwd)
+    if "-P" in opts:
+        print(wid)
+if verb == "has-session":
+    sys.exit(0 if session_of(opts["-t"]) in state["sessions"] else 1)
+if verb == "new-session":
+    if opts["-s"] in state["sessions"]:
+        sys.exit("duplicate session")
+    state["sessions"].append(opts["-s"])
+    open_window(opts["-s"], opts.get("-n", "x"), opts.get("-c", "."))
+elif verb == "new-window":
+    session = session_of(opts["-t"])
+    if session not in state["sessions"]:
+        sys.exit("no such session")
+    open_window(session, opts.get("-n", "x"), opts.get("-c", "."))
+elif verb == "list-windows":
+    session = session_of(opts["-t"])
+    if session not in state["sessions"]:
+        sys.exit("no such session")
+    for w in state["windows"]:
+        if w["session"] == session:
+            print(opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
+                  .replace("#{pane_dead}", str(w["dead"])))
+elif verb == "kill-window":
+    target = opts["-t"]
+    state["windows"] = [w for w in state["windows"] if w["id"] != target]
+    save()
+elif verb == "set-option":
+    target = opts["-t"]
+    for w in state["windows"]:
+        if w["id"] == target:
+            w["options"][command[0]] = command[1]
+    save()
+else:
+    sys.exit("stub tmux: unknown command " + verb)
+"""
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+def job_md(kind, project_path):
+    line = f"- **Project path:** {project_path}\n" if project_path is not None else ""
+    return f"# Job: x\n\n- **Type:** {kind}\n{line}- **Worktree:** /w\n- **Status:** new\n\n## Log\n"
+
+
+class Factory:
+    """A throwaway factory root with the scripts under test, stubs on PATH and an empty made-up tmux."""
+
+    def __init__(self, base, stubs=("claude", "tmux", "notify-send")):
+        self.base = base
+        self.root = os.path.join(base, "factory")
+        self.out = os.path.join(base, "out")
+        os.makedirs(self.out)
+        os.makedirs(os.path.join(self.root, "bin"))
+        for script in ("foreman-state", "start-foreman"):
+            if os.path.exists(os.path.join(root, "bin", script)):
+                shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
+        self.project = os.path.join(base, "project")
+        os.makedirs(self.project)
+        write(os.path.join(self.root, "jobs", JOB, "job.md"), job_md("feature", self.project))
+        write(os.path.join(self.root, "jobs", IMPROVE, "job.md"), job_md("improve", None))
+        bins = os.path.join(base, "stubs")
+        sources = {"claude": CLAUDE, "tmux": TMUX, "notify-send": NOTIFY}
+        for name in stubs:
+            write(os.path.join(bins, name), sources[name], 0o755)
+        os.makedirs(bins, exist_ok=True)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
+        # A PATH of the stubs plus only what the scripts need, so a real tmux or notify-send is never found.
+        tools = os.path.join(base, "tools")
+        os.makedirs(tools)
+        for tool in ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
+                     "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(tools, tool))
+        self.env.update(PATH=bins + os.pathsep + tools, FOREMAN_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
+                        FACTORY_PROJECT="/stale/project", FACTORY_JOB="stale-job")
+
+    def run(self, script, *args):
+        return subprocess.run([os.path.join(self.root, "bin", script), *args], cwd=self.base, env=self.env,
+                              capture_output=True, text=True)
+
+    def file(self, *parts):
+        try:
+            return open(os.path.join(self.root, "jobs", *parts), encoding="utf-8").read()
+        except OSError:
+            return None
+
+    def notifications(self):
+        try:
+            return open(os.path.join(self.out, "notifications")).read().splitlines()
+        except OSError:
+            return []
+
+    def claude_runs(self):
+        names = sorted((f for f in os.listdir(self.out) if f.startswith("claude-")), key=lambda f: int(f[7:-5]))
+        return [json.load(open(os.path.join(self.out, f))) for f in names]
+
+    def tmux(self):
+        path = os.path.join(self.out, "tmux-state.json")
+        return json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
+
+    def set_tmux(self, state):
+        json.dump(state, open(os.path.join(self.out, "tmux-state.json"), "w"))
+
+
+def state_of(factory, job=JOB):
+    text = factory.file(job, "foreman.state")
+    if text is None:
+        return None
+    return dict(line.split("=", 1) for line in text.splitlines() if line)
+
+
+def session_of(factory, job=JOB):
+    text = factory.file(job, "foreman.session") or ""
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+def flag(args, name):
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+
+def test_foreman_state(base):
+    f = Factory(base)
+    done = f.run("foreman-state", JOB, "stage=build")
+    report(done.returncode == 0 and state_of(f) == {"stage": "build", "waiting": "", "waiting_since": "", "finished": ""},
+           "foreman-state writes key=value lines for stage, waiting, waiting_since and finished", f"{done.stderr} {state_of(f)}")
+    report(f.notifications() == [], "a stage change sends no notification", str(f.notifications()))
+
+    done = f.run("foreman-state", JOB, "stage=gate", "waiting=review/03-gate.html")
+    state = state_of(f) or {}
+    report(state.get("stage") == "gate" and state.get("waiting") == "review/03-gate.html",
+           "foreman-state records the stage and the waiting page in one call", str(state))
+    report(re.fullmatch(STAMP, state.get("waiting_since", "")) is not None,
+           "a new waiting page gets waiting_since from the clock", str(state))
+    report(f.notifications() == [f"{JOB}: waiting on review/03-gate.html"],
+           "a new waiting page sends '<job-id>: waiting on <page>'", str(f.notifications()))
+
+    f.run("foreman-state", JOB, "waiting=review/03-gate.html")
+    report(len(f.notifications()) == 1, "the same waiting page again sends nothing", str(f.notifications()))
+
+    f.run("foreman-state", JOB, "waiting=")
+    state = state_of(f) or {}
+    report(state.get("waiting") == "" and state.get("waiting_since") == "" and state.get("stage") == "gate",
+           "an empty waiting clears waiting_since and keeps the other keys", str(state))
+    report(len(f.notifications()) == 1, "clearing the waiting page sends nothing", str(f.notifications()))
+
+    f.run("foreman-state", JOB, "waiting=review/04-question.html", "waiting_since=2026-12-11 09:30")
+    state = state_of(f) or {}
+    report(state.get("waiting_since") == "2026-12-11 09:30" and len(f.notifications()) == 2,
+           "a given waiting_since is kept, and a different page notifies again", f"{state} {f.notifications()}")
+
+    f.run("foreman-state", JOB, "waiting=", "finished=gate-answered")
+    state = state_of(f) or {}
+    report(state.get("finished") == "gate-answered" and state.get("stage") == "gate",
+           "finished records its outcome", str(state))
+
+    before = f.file(JOB, "foreman.state")
+    for args, name in [(["colour=red"], "an unknown key"), (["stage"], "an argument with no '='"),
+                       ([], "no key=value argument"), (["stage=a\nb"], "a value with a line break")]:
+        done = f.run("foreman-state", JOB, *args)
+        report(done.returncode != 0 and f.file(JOB, "foreman.state") == before,
+               f"{name} is refused and leaves the file unchanged", f"exit {done.returncode}")
+    done = f.run("foreman-state", "20261211-nope", "stage=build")
+    report(done.returncode != 0 and f.file("20261211-nope", "foreman.state") is None,
+           "a job with no folder is refused", f"exit {done.returncode}")
+    done = f.run("foreman-state", "../x", "stage=build")
+    report(done.returncode != 0, "a job id with a path in it is refused", f"exit {done.returncode}")
+    leftovers = [n for n in os.listdir(os.path.join(f.root, "jobs", JOB)) if n not in ("job.md", "foreman.state")]
+    report(leftovers == [], "the rewrite leaves no temporary file in the job folder", str(leftovers))
+
+
+def test_foreman_state_without_notify(base):
+    f = Factory(base, stubs=("claude", "tmux"))
+    done = f.run("foreman-state", JOB, "waiting=review/03-gate.html")
+    report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == "review/03-gate.html",
+           "with no notify-send the state is still written", f"exit {done.returncode}: {done.stderr}")
+
+
+def test_start(base):
+    f = Factory(base)
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0, "start-foreman starts a job's foreman", done.stderr)
+    tmux = f.tmux()
+    report(tmux["sessions"] == ["factory"], "it creates the tmux session 'factory' when it is missing", str(tmux))
+    calls = [json.loads(l) for l in open(os.path.join(f.out, "tmux-calls"))]
+    created = [c for c in calls if c[0] == "new-session"]
+    report(bool(created) and "-d" in created[0], "the session is created detached", str(created))
+    windows = [w for w in tmux["windows"] if w["session"] == "factory"]
+    report([w["name"] for w in windows] == [JOB], "it opens one window named by the job id", str(windows))
+    runs = f.claude_runs()
+    report(len(runs) == 1, "it runs claude once", str(runs))
+    if not runs:
+        return
+    run = runs[0]
+    args = run["args"]
+    report(run["cwd"] == f.root, "claude runs from the factory root", run["cwd"])
+    report(flag(args, "--agent") == "foreman", "claude --agent foreman", str(args))
+    report(re.fullmatch(UUID, flag(args, "--session-id") or "") is not None, "a new --session-id uuid", str(args))
+    report(flag(args, "--settings") == ".claude/factory-settings.json", "--settings .claude/factory-settings.json", str(args))
+    report(flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
+           "the factory-rules skill is appended to the system prompt", str(args))
+    report(flag(args, "--add-dir") == f.project, "--add-dir is the job's project", str(args))
+    report(args[-1] == f"Run job {JOB}", "the first prompt is 'Run job <job-id>'", str(args))
+    report(not any(a.startswith(("--permission-mode", "--dangerously", "--allowedTools", "--allowed-tools"))
+                   for a in args), "no permission flags: the same mode and lists as today", str(args))
+    report(run["env"].get("FACTORY_JOB") == JOB, "FACTORY_JOB is the job id", str(run["env"]))
+    report(run["env"].get("FACTORY_PROJECT") == f.project, "FACTORY_PROJECT is the job's project", str(run["env"]))
+    record = session_of(f)
+    report(record.get("window") == f"factory:{JOB}" and record.get("session_id") == flag(args, "--session-id")
+           and re.fullmatch(STAMP, record.get("started", "")) is not None,
+           "foreman.session records the window, the session id and the start time", str(record))
+
+    done = f.run("start-foreman", JOB)
+    report(done.returncode != 0 and len(f.claude_runs()) == 1, "a second plain start is refused", done.stderr)
+
+    second = "20261211-second"
+    write(os.path.join(f.root, "jobs", second, "job.md"), job_md("bug", f.project))
+    done = f.run("start-foreman", second)
+    tmux = f.tmux()
+    report(done.returncode == 0 and tmux["sessions"] == ["factory"]
+           and [w["name"] for w in tmux["windows"]] == [JOB, second],
+           "a second job gets a new window in the existing session", f"{done.stderr} {tmux}")
+
+
+def test_start_improvement(base):
+    f = Factory(base)
+    done = f.run("start-foreman", IMPROVE)
+    runs = f.claude_runs()
+    report(done.returncode == 0 and len(runs) == 1, "an improvement's foreman starts", done.stderr)
+    if runs:
+        report("--add-dir" not in runs[0]["args"], "an improvement gets no --add-dir", str(runs[0]["args"]))
+        report("FACTORY_PROJECT" not in runs[0]["env"] and runs[0]["env"].get("FACTORY_JOB") == IMPROVE,
+               "an improvement gets FACTORY_JOB and no FACTORY_PROJECT", str(runs[0]["env"]))
+
+
+def test_refusals(base):
+    f = Factory(base)
+    for job, name in [("20261211-nope", "a job with no folder"), ("../etc", "a job id with a path in it")]:
+        done = f.run("start-foreman", job)
+        report(done.returncode != 0 and not f.claude_runs(), f"{name} is refused", done.stderr)
+    done = f.run("start-foreman", JOB, "--sideways")
+    report(done.returncode != 0 and not f.claude_runs(), "an unknown option is refused", done.stderr)
+    write(os.path.join(f.root, "jobs", "20261211-gone", "job.md"), job_md("feature", os.path.join(base, "missing")))
+    done = f.run("start-foreman", "20261211-gone")
+    report(done.returncode != 0 and not f.claude_runs(), "a project path that does not exist is refused", done.stderr)
+    for option in ("--resume", "--restart"):
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode != 0 and not f.claude_runs(), f"{option} with no foreman.session is refused", done.stderr)
+
+
+def started(base):
+    """A factory whose job has had its foreman started, and the foreman.session that start wrote."""
+    f = Factory(base)
+    f.run("start-foreman", JOB)
+    return f, session_of(f)
+
+
+def test_recovery(base, option):
+    f, first = started(os.path.join(base, "live"))
+    done = f.run("start-foreman", JOB, option)
+    report(done.returncode != 0 and len(f.claude_runs()) == 1,
+           f"{option} is refused while the job's window has a live process", done.stderr)
+
+    for how in ("dead", "gone"):
+        f, first = started(os.path.join(base, how))
+        state = f.tmux()
+        if how == "dead":
+            state["windows"][0]["dead"] = 1
+        else:
+            state["windows"] = []
+        f.set_tmux(state)
+        done = f.run("start-foreman", JOB, option)
+        runs = f.claude_runs()
+        report(done.returncode == 0 and len(runs) == 2, f"{option} after the window is {how} starts a new foreman",
+               done.stderr)
+        if len(runs) < 2:
+            continue
+        windows = [w for w in f.tmux()["windows"] if w["name"] == JOB]
+        report(len(windows) == 1 and windows[0]["dead"] == 0,
+               f"{option} ({how}): the dead window is closed and one live window remains", str(windows))
+        args, env = runs[1]["args"], runs[1]["env"]
+        report(flag(args, "--agent") == "foreman" and flag(args, "--settings") == ".claude/factory-settings.json"
+               and flag(args, "--add-dir") == f.project
+               and flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md"
+               and env.get("FACTORY_JOB") == JOB and env.get("FACTORY_PROJECT") == f.project,
+               f"{option} ({how}): the same flags and environment", f"{args} {env}")
+        prompt = args[-1]
+        if option == "--resume":
+            report(flag(args, "--resume") == first.get("session_id") and "--session-id" not in args,
+                   "--resume resumes the recorded session id", str(args))
+            report(all(word in prompt for word in ("job.md", "foreman.state", "instructions.md", "bin/lavish poll",
+                                                   "recovery")),
+                   "--resume prompts to reread job.md, foreman.state and instructions.md, restart bin/lavish poll "
+                   "and log Stage recovery", prompt)
+            report(session_of(f).get("session_id") == first.get("session_id"),
+                   "--resume keeps the session id in foreman.session", str(session_of(f)))
+        else:
+            new = flag(args, "--session-id") or ""
+            report(re.fullmatch(UUID, new) is not None and new != first.get("session_id") and "--resume" not in args,
+                   "--restart uses a fresh session id", str(args))
+            report(all(word in prompt for word in ("Log", "commits", "recovery", "instructions.md")),
+                   "--restart prompts to continue after the last Log stage, check the commits and log Stage recovery",
+                   prompt)
+            report(session_of(f).get("session_id") == new, "--restart records the new session id", str(session_of(f)))
+
+
+def test_notification_hook():
+    settings = json.load(open(os.path.join(root, "claude-config", "factory-settings.json")))
+    entries = settings.get("hooks", {}).get("Notification", [])
+    report(len(entries) == 1 and entries[0].get("matcher") == "permission_prompt",
+           "factory-settings.json has one Notification hook, matched to permission prompts only", str(entries))
+    if not entries:
+        return
+    command = entries[0]["hooks"][0]["command"]
+    base = tempfile.mkdtemp(prefix="foreman-test-hook-")
+    try:
+        write(os.path.join(base, "stubs", "notify-send"), NOTIFY, 0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FACTORY_")}
+        env.update(PATH=os.path.join(base, "stubs") + os.pathsep + env.get("PATH", ""), FOREMAN_TEST=base)
+        payload = json.dumps({"hook_event_name": "Notification", "notification_type": "permission_prompt"})
+        for job, want in [(JOB, f"{JOB}: approval needed in window"), (None, "dispatcher: approval needed in window")]:
+            run_env = dict(env, **({"FACTORY_JOB": job} if job else {}))
+            subprocess.run(["bash", "-c", command], input=payload, env=run_env, capture_output=True, text=True)
+            got = open(os.path.join(base, "notifications")).read().splitlines()[-1]
+            report(got == want, f"the Notification hook sends '{want}'", got)
+        os.remove(os.path.join(base, "stubs", "notify-send"))
+        done = subprocess.run([shutil.which("bash"), "-c", command], input=payload, env=dict(env, PATH="/nonexistent"),
+                              capture_output=True, text=True)
+        report(done.returncode == 0, "with no notify-send the hook still exits 0", f"exit {done.returncode}")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
+try:
+    for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
+                       ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals)]:
+        test(os.path.join(base, name))
+    for option in ("--resume", "--restart"):
+        test_recovery(os.path.join(base, option.strip("-")), option)
+    test_notification_hook()
+except (OSError, ValueError, KeyError) as error:
+    report(False, "run the foreman scripts", "".join(traceback.format_exception(error)))
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+print(f"foreman-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
