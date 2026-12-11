@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+# PROTOTYPE - throwaway. Answers: "What does the dispatcher's index of waiting work show?"
+# (wayfinder ticket "What does the dispatcher index of waiting work show?").
+# Reads real job folders. foreman.state does not exist yet, so it is simulated in memory:
+# real open jobs get a state derived from job.md, and two invented jobs (marked SIM) show
+# a running foreman and a finished one with a follow-up. Nothing is written.
+#   bin/prototype-jobs-index [a|b|c|all]
+import re, sys, glob, os, datetime as dt
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLOSED = ("merged", "applied", "discarded", "done", "abandoned")
+NOW = dt.datetime.now()
+
+def field(text, name):
+    m = re.search(r"\*\*%s:\*\* ?(.*)" % re.escape(name), text)
+    return m.group(1).strip() if m else ""
+
+def last_log(text):
+    rows = [r for r in text.splitlines() if re.match(r"\| 20\d\d-", r)]
+    if not rows: return "", ""
+    cells = [c.strip() for c in rows[-1].split("|")[1:-1]]
+    return cells[0], cells[1]
+
+def parse_time(s):
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try: return dt.datetime.strptime(s, fmt)
+        except ValueError: pass
+    return None
+
+def age(t):
+    if not t: return "?"
+    m = int((NOW - t).total_seconds() // 60)
+    return f"{m}m" if m < 60 else f"{m//60}h" if m < 48*60 else f"{m//1440}d"
+
+def load():
+    jobs = []
+    for f in sorted(glob.glob(f"{ROOT}/jobs/2*/job.md")):
+        d = os.path.dirname(f); t = open(f).read()
+        status = field(t, "Status")
+        if status.split()[0] in CLOSED: continue
+        when, stage = last_log(t)
+        pages = sorted(glob.glob(f"{d}/review/*.html"))
+        # simulated foreman.state, derived from job.md
+        waiting = os.path.relpath(pages[-1], d) if status.startswith("awaiting") and pages else ""
+        jobs.append(dict(id=os.path.basename(d), type=field(t, "Type"), project=field(t, "Project") or "(factory)",
+                         status=status, stage=stage, waiting=waiting, since=parse_time(when),
+                         finished="", followup="", window="alive", sim=False))
+    jobs += [
+        dict(id="20261211-csv-export", type="feature", project="archwright-fixture", status="in-progress",
+             stage="build", waiting="", since=NOW - dt.timedelta(minutes=7), finished="", followup="",
+             window="alive", sim=True),
+        dict(id="20261211-invite-link-404", type="bug", project="my-web-app", status="awaiting-human-merge",
+             stage="gate", waiting="", since=NOW - dt.timedelta(minutes=3), finished="gate answered",
+             followup="improve: pr-shepherd retries flaky CI once", window="alive", sim=True),
+    ]
+    return jobs
+
+def bucket(j):
+    if j["finished"]: return "finished"
+    if j["waiting"]: return "waiting"
+    return "running"
+
+def mark(j): return " SIM" if j["sim"] else ""
+
+def variant_a(jobs):
+    print("A - one flat table, every open job\n")
+    hdr = ("JOB", "TYPE", "PROJECT", "STATUS", "STAGE", "WAITING ON", "AGE")
+    rows = [(j["id"] + mark(j), j["type"], j["project"], j["status"], j["stage"],
+             j["waiting"] or ("finished: " + j["finished"] if j["finished"] else "-"), age(j["since"])) for j in jobs]
+    w = [max(len(str(r[i])) for r in rows + [hdr]) for i in range(len(hdr))]
+    for r in [hdr] + rows: print("  ".join(str(c).ljust(w[i]) for i, c in enumerate(r)))
+
+def variant_b(jobs):
+    print("B - an inbox: what needs you first, then what's running\n")
+    order = [("waiting", "WAITING ON YOU"), ("finished", "FINISHED - dispatcher acts"), ("running", "RUNNING")]
+    for key, title in order:
+        js = sorted([j for j in jobs if bucket(j) == key], key=lambda j: j["since"] or NOW)
+        print(f"{title} ({len(js)})")
+        for j in js:
+            stale = "  !! waiting over a day" if key == "waiting" and j["since"] and NOW - j["since"] > dt.timedelta(days=1) else ""
+            if key == "waiting":
+                print(f"  {age(j['since']):>4}  {j['id']}{mark(j)}  [{j['project']}]  -> jobs/{j['id']}/{j['waiting']}{stale}")
+            elif key == "finished":
+                print(f"  {age(j['since']):>4}  {j['id']}{mark(j)}  {j['finished']}; follow-up: {j['followup'] or 'none'}")
+            else:
+                print(f"  {age(j['since']):>4}  {j['id']}{mark(j)}  [{j['project']}]  {j['type']} at {j['stage']}")
+        print()
+
+def variant_c(jobs):
+    print("C - one-line digest, detail only for what needs you\n")
+    n = {k: sum(bucket(j) == k for j in jobs) for k in ("waiting", "running", "finished")}
+    print(f"{n['waiting']} waiting on you · {n['running']} running · {n['finished']} just finished\n")
+    for j in sorted(jobs, key=lambda j: j["since"] or NOW):
+        if bucket(j) == "waiting":
+            print(f"  {j['id']}{mark(j)}: {j['waiting']} ({age(j['since'])})")
+
+if __name__ == "__main__":
+    v = (sys.argv[1:] or ["all"])[0]
+    jobs = load()
+    for k, f in (("a", variant_a), ("b", variant_b), ("c", variant_c)):
+        if v in (k, "all"): f(jobs); print("\n" + "-" * 72 + "\n")
