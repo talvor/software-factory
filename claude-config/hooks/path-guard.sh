@@ -5,12 +5,13 @@
 #   tests     -> may write test files only, in a project job worktree (common test-path conventions across languages)  (test-writer, bug-reproducer)
 #   docs      -> may write docs only, in a project job worktree      (architect, api-designer, docs-maintainer)
 #   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test; pr-shepherd: must not edit tests to get CI passing)
-#   factory   -> restricts the orchestrator, the dispatcher, a foreman and a caller with no agent_type:
-#                  orchestrator: only jobs/ and metrics/ of the factory;
+#   factory   -> restricts the dispatcher, a foreman and a caller with no agent_type:
+#                  dispatcher: only jobs/_intake/, jobs/<id>/instructions.md, and jobs/<id>/job.md while no
+#                    foreman owns it (no foreman.session, or foreman.state has a non-empty finished=);
 #                  foreman: only jobs/$FACTORY_JOB/ and metrics/, and nothing at all without FACTORY_JOB;
 #                  no agent_type: as a foreman when FACTORY_JOB is set (a resumed foreman reports none),
-#                    otherwise as the orchestrator;
-#                  dispatcher: nothing yet (its write rules come with the dispatcher).
+#                    otherwise as the dispatcher;
+#                  orchestrator (retired): nothing.
 #                This hook also runs on specialists' writes (any other agent_type), which it leaves to the
 #                specialist's own hook.
 #   instructions -> may write instruction files in a factory improvement worktree only (improver)
@@ -55,6 +56,18 @@ in_jobs() {
 in_metrics() {
   case "$path" in "$factory"/metrics/*|metrics/*) return 0 ;; *) return 1 ;; esac
 }
+# True if the dispatcher may write the path: jobs/_intake/, any job's instructions.md, or a job's job.md while
+# no foreman owns it (no foreman.session yet, or foreman.state records finished).
+dispatcher_may() {
+  case "$path" in /*) case "$path" in "$factory"/*) ;; *) return 1 ;; esac ;; esac
+  local rel="${path#"$factory"/}" id file
+  case "$rel" in jobs/_intake/?*) return 0 ;; esac
+  [[ "$rel" =~ ^jobs/([A-Za-z0-9][A-Za-z0-9._-]*)/(instructions\.md|job\.md)$ ]] || return 1
+  id="${BASH_REMATCH[1]}"; file="${BASH_REMATCH[2]}"
+  [ "$file" = instructions.md ] && return 0
+  [ -e "$factory/jobs/$id/foreman.session" ] || return 0
+  grep -Eq '^finished=.+' "$factory/jobs/$id/foreman.state" 2>/dev/null
+}
 if [ "$mode" != factory ] && in_jobs; then exit 0; fi
 
 is_test() {
@@ -94,16 +107,17 @@ case "$mode" in
     # Parsed as JSON so that file content in the payload can't pose as the caller. Unparseable input stays blocked.
     caller="$(printf '%s' "$input" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("agent_type") or "")' 2>/dev/null)" || caller=""
     case "$caller" in
-      "") if [ -n "$job" ]; then caller=foreman; else caller=orchestrator; fi ;;
+      "") if [ -n "$job" ]; then caller=foreman; else caller=dispatcher; fi ;;
       orchestrator|foreman|dispatcher) ;;
       *) exit 0 ;;
     esac
     case "$caller" in
-      dispatcher) block "the dispatcher's write rules are not in place yet" ;;
+      dispatcher)
+        dispatcher_may || block "the dispatcher writes only jobs/_intake/, a job's instructions.md, and a job's job.md while no foreman owns it (none started, or foreman.state says finished)" ;;
       foreman)
         [ -n "$job" ] || block "no FACTORY_JOB is set, so a foreman may write nothing"
         in_jobs || in_metrics || block "a foreman writes only in jobs/$job/ (never instructions.md, foreman.session or foreman.state; use bin/foreman-state) and metrics/" ;;
-      *) in_jobs || in_metrics || block "the orchestrator delegates code changes to specialists" ;;
+      *) block "the orchestrator is retired; start the factory with bin/factory" ;;
     esac ;;
   *) exit 0 ;;
 esac
