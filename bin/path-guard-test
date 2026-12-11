@@ -81,6 +81,10 @@ CASES = [
     ("dispatcher writes job.md while the foreman runs", "factory", "dispatcher", None, f"{F}/jobs/{RUNNING}/job.md", 2),
     ("dispatcher writes job.md of a foreman with no state yet", "factory", "dispatcher", None, f"{F}/jobs/{STARTED}/job.md", 2),
     ("dispatcher writes job.md of a running job by a relative path", "factory", "dispatcher", None, f"jobs/{RUNNING}/job.md", 2),
+    # Job folders are made by bin/new-job and bin/improve start, never by the dispatcher's Write.
+    ("dispatcher creates job.md of a job with no folder", "factory", "dispatcher", None, f"{F}/jobs/20261211-nojob/job.md", 2),
+    ("dispatcher creates instructions.md of a job with no folder", "factory", "dispatcher", None,
+     f"{F}/jobs/20261211-nojob/instructions.md", 2),
     ("dispatcher writes a stage output", "factory", "dispatcher", None, f"{F}/jobs/{NEW}/spec.md", 2),
     ("dispatcher writes follow-up.md", "factory", "dispatcher", None, f"{F}/jobs/{FINISHED}/follow-up.md", 2),
     ("dispatcher writes foreman.state", "factory", "dispatcher", None, f"{F}/jobs/{FINISHED}/foreman.state", 2),

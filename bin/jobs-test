@@ -168,6 +168,13 @@ def test_index(base):
           state={"stage": "review", "finished": "escalated-stopped"}, session=True)
     f.job("20261211-rules", kind="improve", project=None, status="build", log=[(10, "improve", "x")],
           state={"stage": "improve"}, agent=("busy", None), **live)
+    f.job("20261211-release", kind="release", status="awaiting-human-approval", log=[(2000, "gate", "approved")],
+          state={"stage": "gate", "finished": "gate-answered"}, session=True)
+    f.job("20261211-tidy", kind="improve", project=None, status="awaiting-human-approval",
+          log=[(1500, "gate", "approved")], state={"stage": "gate", "finished": "gate-answered"}, session=True)
+    # One job id is a prefix of another: each is matched to its own window only.
+    f.job("20261211-invite", log=[(800, "build", "x")], state={"stage": "build"}, session=True)
+    f.job("20261211-invite-teammates", log=[(25, "build", "x")], state={"stage": "build"}, agent=("busy", None), **live)
     for closed in ("merged", "applied", "done", "discarded", "abandoned"):
         f.job(f"20261210-{closed}", status=closed, log=[(5000, "gate", "x")])
     f.job("20261211-no-state", log=[(15, "survey", "x")], agent=("busy", None), **live)
@@ -197,6 +204,13 @@ def test_index(base):
     where("20261211-crashed", "NEEDS ATTENTION", "dead", "exited", name="a foreman whose Claude process exited is dead")
     where("20261211-stalled", "NEEDS ATTENTION", "stalled", name="an idle foreman with no waiting page is stalled")
     where("20261211-escalated", "NEEDS ATTENTION", "escalated", name="an escalated job needs attention")
+    where("20261211-release", "AWAITING YOUR MERGE", "approve and deploy",
+          name="a finished release awaiting approval waits on the developer, not under needs attention")
+    where("20261211-tidy", "AWAITING YOUR MERGE", "bin/improve apply 20261211-tidy",
+          name="a finished improvement waits for bin/improve apply, not under needs attention")
+    where("20261211-invite", "NEEDS ATTENTION", "window gone",
+          name="a job whose id is a prefix of a live job's window is still dead: window gone")
+    where("20261211-invite-teammates", "RUNNING", "build", name="the longer job id keeps its own live window")
     where("20261211-building", "RUNNING", "feature", "build", "shop",
           name="a busy foreman is running, with its type, project and stage")
     where("20261211-rules", "RUNNING", "(factory)", name="an improvement shows (factory) as its project")
@@ -217,11 +231,12 @@ def test_index(base):
     report(all(re.match(r"^\s*\d+[mhd]\s", line) for line in every), "every line starts with its age",
            "\n".join(every))
     attention = [next(w for w in line.split() if w.startswith("2026")) for line in found.get("NEEDS ATTENTION", [])]
-    report(attention == ["20261211-escalated", "20261211-gone", "20261211-crashed", "20261211-stalled"],
+    report(attention == ["20261211-invite", "20261211-escalated", "20261211-gone", "20261211-crashed",
+                         "20261211-stalled"],
            "needs attention is sorted oldest first too", str(attention))
 
     done = f.run("--summary")
-    report(done.returncode == 0 and done.stdout.strip() == "3 waiting · 2 merge · 4 attention · 3 running",
+    report(done.returncode == 0 and done.stdout.strip() == "3 waiting · 4 merge · 5 attention · 4 running",
            "--summary prints the counts on one line", repr(done.stdout))
 
 

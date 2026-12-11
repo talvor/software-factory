@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Close a job's foreman window in the tmux session `factory`: every window named exactly <job-id>.
+#   bin/close-foreman <job-id>
+# Windows are listed and matched by their full name, then closed by window id, so a window whose name only
+# starts with the job id (another job, such as <job-id>-teammates) is never touched. tmux's own name targets
+# (`factory:<name>`) fall back to prefix matching, which is why they are not used. A job with no window, or no
+# session `factory`, is not an error. Used by the dispatcher at the handover, and before restarting or stopping
+# a stalled foreman (bin/start-foreman refuses while the job's window is live).
+set -euo pipefail
+
+session=factory
+[ $# -eq 1 ] || { echo "usage: close-foreman <job-id>" >&2; exit 1; }
+job="$1"
+[[ "$job" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$job" != *..* ]] || { echo "close-foreman: '$job' is not a job id" >&2; exit 1; }
+
+closed=0
+if tmux has-session -t "=$session" 2>/dev/null; then
+  ids=()
+  while IFS=$'\t' read -r id name; do
+    [ "$name" = "$job" ] && ids+=("$id")
+  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{window_name}')
+  for id in "${ids[@]}"; do
+    tmux kill-window -t "$id"
+    closed=$((closed + 1))
+  done
+fi
+echo "close-foreman: $job: closed $closed window(s)"

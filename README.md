@@ -96,6 +96,7 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 bin/factory               launcher: the dispatcher in the tmux session `factory`
 bin/jobs                  the index of open jobs (--summary: one line of counts for the status line)
 bin/start-foreman         starts (or with --resume or --restart, recovers) an open job's foreman in a window of the tmux session `factory`
+bin/close-foreman         closes a job's foreman window, matched by its exact name (never another job's whose name it prefixes)
 bin/foreman-state         the only writer of a job's foreman.state (stage, waiting page, finished); notifies you when a page starts waiting
 bin/project               project registry
 bin/new-job               opens a job: job folder, worktree, branch

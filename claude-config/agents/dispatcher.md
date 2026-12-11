@@ -106,7 +106,7 @@ An instruction never lifts a guardrail, and you never pass on an approval the de
 
 Then:
 1. Append the choice to `instructions.md` as above, saying what happened, for example `2026-12-11 14:05 resume after crash: window gone`. For **stop**, the line is `<time> abandon: run Assessment and finish`.
-2. Act on it: **continue** nudges the foreman; **resume** runs `--resume`; **restart** and **stop** run `--restart`. `bin/start-foreman` refuses while the job's window still has a live process, so you can never start two foremen on one job.
+2. Act on it: **continue** nudges the foreman; **resume** runs `--resume`; **restart** and **stop** run `--restart`. `bin/start-foreman` refuses while the job's window still has a live process, so you can never start two foremen on one job. A stalled foreman is still alive: for **restart** or **stop**, first close its window with `bin/close-foreman <job-id>`, then run `bin/start-foreman <job-id> --restart`. A dead one needs no closing; `bin/start-foreman` closes a dead window itself.
 3. Print one line.
 
 **If even stopping fails** (for example the worktree is gone, so `bin/start-foreman` refuses), tell the developer, then take the job over yourself:
@@ -119,7 +119,7 @@ Then:
 When a job's `foreman.state` says `finished` and its `job.md` has no `handover` Log row yet:
 1. From now on you own its `job.md`. Write a Log row: the time, Stage `handover`, Agent `dispatcher`, Outcome `took over job.md; foreman finished: <the finished value>`.
 2. Read `follow-up.md` if there is one.
-3. Close the foreman's window: `tmux kill-window -t '=factory:<job-id>'` (the window `foreman.session` names). If it is already gone, carry on.
+3. Close the foreman's window: `bin/close-foreman <job-id>`. It closes only the window named exactly by the job id, and does nothing if it is already gone. Never close a window with a `tmux` name target such as `factory:<job-id>`: tmux falls back to a prefix match and can close another job's foreman.
 4. If `follow-up.md` names a job, open it as in **Opening a job** **without asking again**: the developer agreed to it on the foreman's page. Its type is `improve` (run `bin/improve start <slug>`) or `bug` (`bin/new-job bug <slug> --project <project>`). Its request is the proposed request from `follow-up.md`, and its `job.md` names the source job id and the page where the go-ahead was given. Start its foreman.
 5. Print one line for each of these actions.
 

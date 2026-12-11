@@ -7,7 +7,8 @@
 #   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test; pr-shepherd: must not edit tests to get CI passing)
 #   factory   -> restricts the dispatcher, a foreman and a caller with no agent_type:
 #                  dispatcher: only jobs/_intake/, jobs/<id>/instructions.md, and jobs/<id>/job.md while no
-#                    foreman owns it (no foreman.session, or foreman.state has a non-empty finished=);
+#                    foreman owns it (no foreman.session, or foreman.state has a non-empty finished=), and only
+#                    in a job whose job.md already exists (it never creates a job);
 #                  foreman: only jobs/$FACTORY_JOB/ and metrics/, and nothing at all without FACTORY_JOB;
 #                  no agent_type: as a foreman when FACTORY_JOB is set (a resumed foreman reports none),
 #                    otherwise as the dispatcher;
@@ -64,6 +65,8 @@ dispatcher_may() {
   case "$rel" in jobs/_intake/?*) return 0 ;; esac
   [[ "$rel" =~ ^jobs/([A-Za-z0-9][A-Za-z0-9._-]*)/(instructions\.md|job\.md)$ ]] || return 1
   id="${BASH_REMATCH[1]}"; file="${BASH_REMATCH[2]}"
+  # Only a job that bin/new-job or bin/improve start opened: the dispatcher never creates a job folder or job.md.
+  [ -f "$factory/jobs/$id/job.md" ] || return 1
   [ "$file" = instructions.md ] && return 0
   [ -e "$factory/jobs/$id/foreman.session" ] || return 0
   grep -Eq '^finished=.+' "$factory/jobs/$id/foreman.state" 2>/dev/null

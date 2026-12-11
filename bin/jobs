@@ -5,10 +5,11 @@ usage: jobs              the index (the dispatcher shows it verbatim)
 
 Groups, in order:
   WAITING ON YOU       a foreman waits on a decision page (its path), or on a permission prompt ("approval in window")
-  AWAITING YOUR MERGE  the job is awaiting-human-merge and no foreman runs it any more (its PR, or its branch)
+  AWAITING YOUR MERGE  no foreman runs it any more and it waits on you: awaiting-human-merge (its PR, or its
+                       branch), awaiting-human-approval ("approve and deploy"), or an improvement to apply
   NEEDS ATTENTION      escalated; dead (its tmux window is gone, or the Claude process in it exited); stalled (its
                        session is idle per `claude agents --json` and foreman.state names no page); a job whose
-                       foreman finished but job.md is still open; a job with no foreman that is not awaiting a merge
+                       foreman finished at an unexpected status; a job with no foreman that waits on nothing above
   RUNNING              the rest: type, project and current stage
 Closed jobs (merged, applied, done, discarded, abandoned) are left out, and so are jobs/_* folders. Each line
 starts with its age: how long it has waited on its page, otherwise the time since the job's last Log row (or
@@ -118,10 +119,15 @@ def classify(job_id, job_dir, text, tmux, claude, now):
         return found.group(0) if found else (field(text, "Branch") or "no branch recorded")
 
     if record is None or finished:
-        if status == "awaiting-human-merge":
-            return "merge", last, f"{who}  {where_to_merge()}"
+        # A job whose gate was answered waits on the developer: merge it, deploy it, or apply the improvement.
         if status == "escalated":
             return "attention", last, f"{who}  escalated"
+        if kind == "improve" and (finished or status.startswith("awaiting-human")):
+            return "merge", last, f"{who}  bin/improve apply {job_id} (or bin/improve discard {job_id})"
+        if status == "awaiting-human-merge":
+            return "merge", last, f"{who}  {where_to_merge()}"
+        if status == "awaiting-human-approval":
+            return "merge", last, f"{who}  approve and deploy"
         if record is None:
             return "attention", last, f"{who}  no foreman, status {status or 'unknown'}"
         return "attention", last, f"{who}  foreman finished ({finished}), status {status or 'unknown'}"

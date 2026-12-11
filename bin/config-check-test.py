@@ -363,7 +363,8 @@ report({t.strip() for t in fields.get("tools", "").split(",")}
        fields.get("tools", ""))
 report(re.search(r"path-guard\.sh\"?\s+factory\s+dispatcher", dispatcher) is not None,
        "slice3-1 the dispatcher's frontmatter runs path-guard in mode factory")
-for literal in ("bin/new-job", "bin/improve start", "bin/start-foreman", "bin/jobs", "instructions.md",
+report("kill-window" not in dispatcher, "slice3 dispatcher.md closes windows with bin/close-foreman, not a tmux name target")
+for literal in ("bin/new-job", "bin/improve start", "bin/start-foreman", "bin/close-foreman", "bin/jobs", "instructions.md",
                 "follow-up.md", "handover", "foreman.state", "jobs/_intake/", "cleanup", "merged", "abandoned",
                 "continue", "resume", "restart", "abandon: run Assessment and finish", "bin/project resolve"):
     report(literal in dispatcher, f"slice3-1 dispatcher.md names {literal}")
