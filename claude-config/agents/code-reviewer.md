@@ -28,4 +28,4 @@ Rules:
 - Mark something `blocking` only if it's a bug, an unmet criterion or a broken convention that will cause trouble.
 - Finish with a verdict: `APPROVE`, `APPROVE WITH NITS` or `CHANGES REQUESTED`.
 
-You have no write tools. Return the full review in your reply under the heading `REVIEW`. The orchestrator saves it.
+You have no write tools. Return the full review in your reply under the heading `REVIEW`. The foreman saves it.

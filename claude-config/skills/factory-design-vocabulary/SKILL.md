@@ -14,7 +14,7 @@ Design **deep modules**: a lot of behaviour behind a small interface, placed at 
 - **Plugin version:** 1.3.1
 - **Commit:** `49dd158`
 - **Licence:** MIT, Copyright (c) 2026 Matt Pocock. Permission is granted, free of charge, to use, copy, modify and distribute this software and its documentation, provided that this copyright notice and the MIT permission notice are kept with all copies or substantial portions. The software is provided "as is", without warranty of any kind.
-- **Changes made:** renamed and given a description that says it is for factory agents. Kept the glossary, the deep-versus-shallow guidance, the principles, the testability rules and the relationships. Dropped the "Going deeper" links, the deepening reference and the parallel design exploration, which starts other agents and which only the orchestrator may do.
+- **Changes made:** renamed and given a description that says it is for factory agents. Kept the glossary, the deep-versus-shallow guidance, the principles, the testability rules and the relationships. Dropped the "Going deeper" links, the deepening reference and the parallel design exploration, which starts other agents and which only the foreman may do.
 
 ## Glossary
 

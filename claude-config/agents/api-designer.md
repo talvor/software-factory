@@ -20,7 +20,7 @@ Read the project's `CLAUDE.md` first. Then read the job's `stack.md` and the exi
 
 Use the design vocabulary: an interface is everything a caller must know, so for each one state the invariants, ordering constraints and error modes as well as the shapes. Prefer a small interface that hides more behind it.
 
-Use the names the spec lists as public interface as written. If a better name is needed, report it as blocking to the orchestrator and don't rename silently.
+Use the names the spec lists as public interface as written. If a better name is needed, report it as blocking to the foreman and don't rename silently.
 
 Write `api.md` (to the path in your brief) with:
 - **Endpoints and actions:** method/name, input schema, output shape, errors, who may call it

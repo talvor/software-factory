@@ -12,7 +12,7 @@ config = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(roo
 plugins = os.environ.get("SKILL_CHECK_PLUGINS", os.path.expanduser("~/.claude/plugins/cache"))
 WORKFLOW = {"feature", "fix-bug", "improve", "incident", "release", "decision-page", "factory-rules"}
 MAX_SKILLS = 2  # vendored skills per agent; the factory's own skills (such as factory-rules) don't count
-SKILL_CALLERS = {"orchestrator", "dispatcher", "foreman"}  # agents that talk to the developer (decision-page skill)
+SKILL_CALLERS = {"dispatcher", "foreman"}  # agents that talk to the developer (decision-page skill)
 TRACKER = re.compile(r"\b(issue[- ]?trackers?|trackers?|labels?|set[- ]?up)\b", re.I)
 failed = False
 

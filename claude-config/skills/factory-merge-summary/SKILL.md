@@ -1,6 +1,6 @@
 ---
 name: factory-merge-summary
-description: For factory agents. The template for the merge-gate summary of a feature or bug job: a diagram or tree of what changed, before and after evidence, and a merge-danger rating (one-way or two-way door, blast radius). Loaded when the orchestrator writes a job's summary file.
+description: For factory agents. The template for the merge-gate summary of a feature or bug job: a diagram or tree of what changed, before and after evidence, and a merge-danger rating (one-way or two-way door, blast radius). Loaded when the foreman writes a job's summary file.
 ---
 
 # The merge-gate summary

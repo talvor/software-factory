@@ -25,7 +25,7 @@ A **seam** is the public boundary you test at: the place where you observe behav
 **Test only at the seams the spec names** in its Testing Decisions section. You cannot test everything, so the spec's seams are how effort lands on the critical paths and the complex logic.
 
 - Before writing any test, list the seams the spec names. Every test you write maps to one of them.
-- If the spec names no seam, or the behaviour of a criterion cannot be seen at any seam it names, do not choose one yourself. Report it as a **blocking** question for the orchestrator and test what you can at the seams you do have.
+- If the spec names no seam, or the behaviour of a criterion cannot be seen at any seam it names, do not choose one yourself. Report it as a **blocking** question for the foreman and test what you can at the seams you do have.
 - Do not read the implementation to find a seam. A seam is a public boundary the spec describes.
 
 ## Anti-patterns

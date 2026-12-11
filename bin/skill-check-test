@@ -3,8 +3,8 @@
 usage: skill-check-test        exit 1 if any case fails
 
 The limit (MAX_SKILLS in bin/skill-check) counts vendored skills only. The factory's own workflow skills,
-such as factory-rules, which every agent lists, don't count. It also tests that only the orchestrator, the
-dispatcher and the foreman may hold the Skill tool. Each case writes one agent and a few skills
+such as factory-rules, which every agent lists, don't count. It also tests that only the dispatcher and the
+foreman may hold the Skill tool (not the retired orchestrator). Each case writes one agent and a few skills
 into a temporary config folder and runs skill-check on it, with no plugin skills. Writes only to a
 temporary directory."""
 import os, shutil, subprocess, sys, tempfile
@@ -54,8 +54,8 @@ for name, skills, code, expect in cases:
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": exit {got}, wanted {code} with '{expect}'\n{output}"))
 # The Skill tool (any skill, such as decision-page) is for the agents that talk to the developer only.
-for agent, code, expect in [("orchestrator", 0, "RESULT: OK"), ("foreman", 0, "RESULT: OK"),
-                            ("dispatcher", 0, "RESULT: OK"), ("helper", 1, "skill-tool")]:
+for agent, code, expect in [("foreman", 0, "RESULT: OK"), ("dispatcher", 0, "RESULT: OK"),
+                            ("orchestrator", 1, "skill-tool"), ("helper", 1, "skill-tool")]:
     got, output = check(["factory-rules"], agent=agent, tools="Read, Bash, Skill")
     ok = got == code and expect in output
     failed += not ok

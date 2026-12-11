@@ -41,7 +41,7 @@ The fixed sequence of stages that a job type follows.
 _Avoid_: workflow, process
 
 **Stage**:
-One step of a pipeline, owned by one or more specialists. A job's Log also records stages that are not pipeline steps, such as `cleanup`, `instruction` and `recovery`, the first stage logged by a foreman that replaces or resumes one that stopped.
+One step of a pipeline, owned by one or more specialists. A job's Log also records stages that are not pipeline steps: `intake`, the dispatcher opening the job; `instruction`; `recovery`, the first stage logged by a foreman that replaces or resumes one that stopped; `handover`, the dispatcher taking `job.md` over once the foreman has finished; and `cleanup`.
 _Avoid_: phase, step
 
 **Gate**:
@@ -66,9 +66,12 @@ _Avoid_: patch, change request
 Any agent defined by the factory.
 _Avoid_: bot, subagent
 
+**Dispatcher**:
+The agent the developer talks to, started by `bin/factory` in the tmux session `factory`. It opens jobs and starts their foremen, shows the index of open jobs, passes the developer's instructions on, and closes jobs out after their gate. It never runs a pipeline stage.
+_Avoid_: orchestrator, manager, main agent
+
 **Orchestrator**:
-The agent that opens and runs jobs and talks to the developer, except that a job whose foreman was started is run by that foreman, which then talks to the developer about it.
-_Avoid_: manager, main agent
+Retired. The single agent that once opened and ran every job; its work is now split between the dispatcher and the foremen. The word stays only in records of jobs run before it was retired, and is no alias for either.
 
 **pr-shepherd**:
 The specialist that pushes a feature or bug job's branch, opens its PR and keeps its CI checks green before the gate. The only agent that pushes.
@@ -79,7 +82,7 @@ The agent that runs one job's pipeline in its own Claude session and directs tha
 _Avoid_: job runner, worker
 
 **Specialist**:
-Any agent other than the orchestrator, the dispatcher or a foreman, each owning one stage of the work.
+Any agent other than the dispatcher or a foreman, each owning one stage of the work.
 _Avoid_: subagent, worker
 
 ### Assessment

@@ -27,4 +27,4 @@ Return, under the heading `RELEASE`:
 - Migration order and deploy sequence, with risks
 - A pre-deploy checklist for the developer
 
-You have no write tools. The orchestrator saves your output.
+You have no write tools. The foreman saves your output.

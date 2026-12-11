@@ -1,6 +1,6 @@
 # Software Factory
 
-A Claude Code setup in which one **orchestrator** agent manages each job and hands every stage to the specialist that owns it. It's built from the *Domain Agents for a Software Factory* doc. The terms used here are defined in [GLOSSARY.md](GLOSSARY.md).
+A Claude Code setup in which you talk to one **dispatcher** agent, which opens each job and starts a **foreman** for it. Each foreman runs its job's pipeline in its own session and hands every stage to the specialist that owns it. It's built from the *Domain Agents for a Software Factory* doc. The terms used here are defined in [GLOSSARY.md](GLOSSARY.md).
 
 ## Quick start
 
@@ -8,19 +8,20 @@ A Claude Code setup in which one **orchestrator** agent manages each job and han
 cd ~/Development/software-factory
 bash bin/install                          # copies claude-config/ into .claude/
 bin/project add ~/path/to/your-web-app    # register the project (name defaults to the folder name)
-bin/factory your-web-app                  # opens Claude Code as the orchestrator
+bin/factory                               # opens the dispatcher in the tmux session `factory`
 ```
 
-Then, inside the session:
+Then, to the dispatcher, naming the project in each request:
 
 ```
-/feature Let workspace owners invite teammates by email
-/fix-bug Invite link returns 404 after the invitee signs up. Expected: lands on /workspace
-/release
-/incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
+/feature Let workspace owners invite teammates by email project=your-web-app
+/fix-bug Invite link returns 404 after the invitee signs up. Expected: lands on /workspace project=your-web-app
+/release project=your-web-app
+/incident 500s on the billing endpoint since 14:10 project=your-web-app. Pasted error and logs below...
+/improve
 ```
 
-`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill). Running plain `claude` in this folder starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
+`bin/factory` takes no arguments. It creates the tmux session `factory` if it is missing, with window 0 named `dispatcher` running `claude --agent dispatcher` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill), and attaches to it (or switches to it inside tmux). Run it again at any time: it never starts a second dispatcher. It records the dispatcher's session in `jobs/_dispatcher/session`; a dispatcher started any other way refuses every tool call. The tmux status line shows `bin/jobs --summary`, refreshed every 30 seconds. To start the dispatcher afresh, type `/exit` in its window and run `bin/factory`; it catches up on anything that finished meanwhile. Running plain `claude` in this folder starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
 
 ## Projects and worktrees
 
@@ -32,9 +33,9 @@ bin/project list
 bin/project remove <name>
 ```
 
-The orchestrator opens every job with `bin/new-job`, which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so the project's main checkout is never switched and its uncommitted changes are not included.
+The dispatcher opens every job with `bin/new-job` (an improvement with `bin/improve start`), which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so the project's main checkout is never switched and its uncommitted changes are not included.
 
-A job can also be run by its own **foreman**, in a window of the tmux session `factory` (`tmux attach -t factory` to watch it or type into it). Open the job with `bin/new-job` (or `bin/improve start`), then run `bin/start-foreman <job-id>`. If the foreman's session dies, `bin/start-foreman <job-id> --resume` resumes it and `--restart` starts a fresh one that continues after the last logged stage. You get a desktop notification when a foreman waits on a decision page or a permission prompt.
+Every job is run by its own **foreman**, which the dispatcher starts with `bin/start-foreman <job-id>` in a window of the tmux session `factory`, named by the job id (switch to it to watch it or type into it). Ask the dispatcher for the index, or run `bin/jobs` yourself: open jobs grouped as waiting on you (with the page to open), awaiting your merge, needs attention (escalated, or a foreman that is dead or stalled) and running, oldest first. A dead or stalled foreman is never recovered automatically: the dispatcher asks you whether to continue, resume (`bin/start-foreman <job-id> --resume`), restart (`--restart`, a fresh session that continues after the last logged stage) or stop it. You get a desktop notification when a foreman waits on a decision page or a permission prompt. Tell the dispatcher when you've merged a job, and it records it.
 
 A new worktree has no untracked files, so dependencies are installed per job, and any local config or secret files the project needs must be added by you.
 
@@ -46,7 +47,7 @@ git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
 
 ## Questions and approvals (Lavish)
 
-When the factory needs an answer from you, or a document approved, the orchestrator builds a decision page (HTML) and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the orchestrator picks up your feedback. Pages are saved in `jobs/<id>/review/`.
+When the factory needs an answer from you, or a document approved, the job's foreman (or, before a job exists, the dispatcher) builds a decision page (HTML) and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the agent that asked picks up your feedback. Pages are saved in `jobs/<id>/review/` (the dispatcher's in `jobs/_intake/`).
 
 All calls go through `bin/lavish`, which needs Node (`npx`), pins the `lavish-axi` version (override with `LAVISH_AXI_VERSION`), turns its telemetry off, and refuses `share`, which would publish a page to a third-party host.
 
@@ -78,7 +79,7 @@ To check the factory itself, run `bin/test` from the factory or a worktree of it
 
 ## No stack assumptions
 
-The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the orchestrator surveys the project and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the project's own `CLAUDE.md`.
+The factory assumes nothing about a project's language, framework, database or hosting. At the start of every job, the foreman surveys the project and writes `jobs/<id>/stack.md`, which records the commands, test setup, migration approach and conventions, each with the file it came from. Every agent works from that file and from the project's own `CLAUDE.md`.
 
 ## Layout
 
@@ -88,10 +89,12 @@ claude-config/            source for .claude/ (edit here, then re-run bin/instal
 .claude/
   settings.json           every session here: asks before push/merge/deploy; blocks .env reads and force pushes
   factory-settings.json   bin/factory and bin/start-foreman only: observe-event hooks, a desktop notification on permission prompts, accepts cross-session messages
-  agents/                 orchestrator, foreman and specialists (the orchestrator, the foreman and pr-shepherd run push-guard)
+  agents/                 dispatcher, foreman and specialists (the dispatcher, the foreman and pr-shepherd run push-guard)
   skills/                 factory-rules (house rules every factory agent loads)  /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review, factory-test-quality, factory-merge-summary, factory-task-slicing, factory-spec-questions, factory-retro-lens)
-  hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/, or only jobs/$FACTORY_JOB/ in a foreman's job), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/, a foreman only its own job folder and metrics/
-bin/factory               launcher
+  hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/, or only jobs/$FACTORY_JOB/ in a foreman's job), with "tests only", "docs only" and "no tests" limits; the dispatcher writes only jobs/_intake/, instructions.md and a job.md no foreman owns, a foreman only its own job folder and metrics/
+  hooks/dispatcher-guard.sh  refuses every tool call of a dispatcher session other than the one bin/factory recorded
+bin/factory               launcher: the dispatcher in the tmux session `factory`
+bin/jobs                  the index of open jobs (--summary: one line of counts for the status line)
 bin/start-foreman         starts (or with --resume or --restart, recovers) an open job's foreman in a window of the tmux session `factory`
 bin/foreman-state         the only writer of a job's foreman.state (stage, waiting page, finished); notifies you when a page starts waiting
 bin/project               project registry
@@ -99,7 +102,7 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, skill-check-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
@@ -117,8 +120,8 @@ metrics/                  events, grades and suggestion closures (local, not com
 
 | Stage | Agent | Tools | Write limits |
 |---|---|---|---|
-| Orchestration | orchestrator | Agent (specialists only), Read, Bash, Write | jobs/ and metrics/ only (hook) |
-| | foreman | as the orchestrator, plus SendMessage | its own job folder and metrics/ only, never instructions.md, foreman.session or foreman.state (hook) |
+| Orchestration | dispatcher | Read, Bash, Write, Edit, Skill, SendMessage; no Agent | jobs/_intake/, instructions.md, and job.md only while no foreman owns it (hook) |
+| | foreman | Agent (specialists only), Read, Bash, Write, Edit, Skill, SendMessage | its own job folder and metrics/ only, never instructions.md, foreman.session or foreman.state (hook) |
 | Requirements | spec-writer | Read-only | none |
 | | task-planner | Read-only | none |
 | Design | architect | Read, Write | docs only (hook) |
@@ -147,19 +150,19 @@ metrics/                  events, grades and suggestion closures (local, not com
 - **Release:** release-manager → security-reviewer on the release diff → **you approve and deploy**
 - **Incident:** incident-investigator → offers to start a bug job
 
-**PR and CI.** pr-shepherd writes `ci.md` in the job folder, and its first line is one of `CI: GREEN`, `CI: NO CI`, `CI: PENDING`, `CI: ESCALATED` or `NO PR: <reason>`. It waits 3 minutes for checks to appear and 20 minutes for them to finish, and it never reruns a CI run. It fixes only what CI reports, at most 2 CI fix rounds per job. Only `CI: GREEN` is green: the gate says so plainly for `CI: NO CI` and `CI: PENDING`, and the developer chooses on `CI: ESCALATED`. The orchestrator works out the commits pr-shepherd added and the files they changed, and sends them to re-review. A changed test, CI workflow file or lock file is a blocking finding. Wider tooling config is judged by the reviewers and listed on the gate.
+**PR and CI.** pr-shepherd writes `ci.md` in the job folder, and its first line is one of `CI: GREEN`, `CI: NO CI`, `CI: PENDING`, `CI: ESCALATED` or `NO PR: <reason>`. It waits 3 minutes for checks to appear and 20 minutes for them to finish, and it never reruns a CI run. It fixes only what CI reports, at most 2 CI fix rounds per job. Only `CI: GREEN` is green: the gate says so plainly for `CI: NO CI` and `CI: PENDING`, and the developer chooses on `CI: ESCALATED`. The foreman works out the commits pr-shepherd added and the files they changed, and sends them to re-review. A changed test, CI workflow file or lock file is a blocking finding. Wider tooling config is judged by the reviewers and listed on the gate.
 
 ## Guardrails
 
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
-- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only `pr-shepherd` pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR and keep it green before the gate. Every push still asks you. The push-guard allows a push only from `agent_type` pr-shepherd and, in a foreman's job, only to `factory/$FACTORY_JOB`. Known limits: the path-guard hook stops Write and Edit on tests but not writes made through the shell; the push-guard recognises a push however its words are spelled, but not one hidden in a quoted string run by another program (`sh -c "..."`, xargs input), an alias, a git alias or a script; and `gh api`, `gh run rerun` and `gh pr review` are not covered by `settings.json`, so these rely on pr-shepherd's written rules and the re-review of its commits. The push-guard hook runs only in the frontmatter of the orchestrator, the foreman and pr-shepherd, so every other agent is limited only by the ask and deny lists in `settings.json` and its written rules. Frontmatter hooks of a `-p` session run only if the factory folder was trusted interactively first. `bin/config-check` enforces that the guardrail line in the `factory-rules` skill names pr-shepherd, that the orchestrator's, the foreman's and pr-shepherd's frontmatter run push-guard on Bash, and that `settings.json` keeps the push ask and deny rules. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
+- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only `pr-shepherd` pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR and keep it green before the gate. Every push still asks you. The push-guard allows a push only from `agent_type` pr-shepherd and, in a foreman's job, only to `factory/$FACTORY_JOB`. Known limits: the path-guard hook stops Write and Edit on tests but not writes made through the shell; the push-guard recognises a push however its words are spelled, but not one hidden in a quoted string run by another program (`sh -c "..."`, xargs input), an alias, a git alias or a script; and `gh api`, `gh run rerun` and `gh pr review` are not covered by `settings.json`, so these rely on pr-shepherd's written rules and the re-review of its commits. The push-guard hook runs only in the frontmatter of the dispatcher, the foreman and pr-shepherd, so every other agent is limited only by the ask and deny lists in `settings.json` and its written rules. Frontmatter hooks of a `-p` session run only if the factory folder was trusted interactively first. `bin/config-check` enforces that the guardrail line in the `factory-rules` skill names pr-shepherd, that the dispatcher's, the foreman's and pr-shepherd's frontmatter run push-guard on Bash, and that `settings.json` keeps the push ask and deny rules. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
-- Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.
+- Read-only agents return their output in the reply, and the foreman saves it into the job folder.
 
 ## Suggested rollout (from the doc)
 
-Everything is installed, but trust it in this order: **code-reviewer** first (it's read-only and safe), then **/fix-bug**, then **test-writer**, then **security-reviewer**. Use `/feature`, which relies on implementer writing code, once your tests and reviewers catch their mistakes reliably. To switch an agent off, remove its name from the `Agent(...)` list in `.claude/agents/orchestrator.md`.
+Everything is installed, but trust it in this order: **code-reviewer** first (it's read-only and safe), then **/fix-bug**, then **test-writer**, then **security-reviewer**. Use `/feature`, which relies on implementer writing code, once your tests and reviewers catch their mistakes reliably. To switch an agent off, remove its name from the `Agent(...)` list in `.claude/agents/foreman.md`.
 
 ## Hooking up your tools
 
