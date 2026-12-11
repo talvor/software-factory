@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Test claude-config/hooks/dispatcher-guard.sh, the hooks that leave only one working dispatcher.
+usage: dispatcher-guard-test        exit 1 if any case fails
+
+Feeds the hook the JSON a PreToolUse or SessionStart hook receives, with CLAUDE_PROJECT_DIR set to a throwaway
+factory root whose jobs/_dispatcher/session records (or doesn't record) a session id, and checks the exit code
+and output. Also checks that dispatcher.md's frontmatter runs it on every tool call and at session start.
+Writes only to a temporary directory."""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOOK = os.path.join(root, "claude-config", "hooks", "dispatcher-guard.sh")
+AGENT = os.path.join(root, "claude-config", "agents", "dispatcher.md")
+MINE, OTHER = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def run(factory, mode, session, tool="Bash"):
+    payload = {"hook_event_name": "PreToolUse" if mode == "pretool" else "SessionStart", "agent_type": "dispatcher"}
+    if session is not None:
+        payload["session_id"] = session
+    if mode == "pretool":
+        payload.update(tool_name=tool, tool_input={"command": "bin/jobs"})
+    env = dict(os.environ, CLAUDE_PROJECT_DIR=factory)
+    return subprocess.run(["bash", HOOK, mode], input=json.dumps(payload), capture_output=True, text=True, env=env,
+                          cwd="/")
+
+
+def record(factory, text):
+    os.makedirs(os.path.join(factory, "jobs", "_dispatcher"), exist_ok=True)
+    with open(os.path.join(factory, "jobs", "_dispatcher", "session"), "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="dispatcher-guard-test-"))
+try:
+    factory = os.path.join(base, "factory")
+    os.makedirs(factory)
+    record(factory, f"window=factory:dispatcher\nsession_id={MINE}\nname=factory-dispatcher\nstarted=2026-12-11 09:00\n")
+    for tool in ("Bash", "Read", "Write", "SendMessage", "Skill"):
+        done = run(factory, "pretool", MINE, tool)
+        report(done.returncode == 0, f"the recorded session may call {tool}", f"exit {done.returncode}: {done.stderr}")
+    for tool in ("Bash", "Read", "Write", "SendMessage"):
+        done = run(factory, "pretool", OTHER, tool)
+        report(done.returncode == 2, f"another session's {tool} call is refused", f"exit {done.returncode}")
+    done = run(factory, "pretool", OTHER)
+    report("bin/factory" in done.stderr and "jobs/_dispatcher/session" in done.stderr,
+           "the refusal says why and to use bin/factory", done.stderr)
+    done = run(factory, "pretool", None)
+    report(done.returncode == 2, "a call with no session_id is refused", f"exit {done.returncode}")
+    done = run(factory, "pretool", "")
+    report(done.returncode == 2, "a call with an empty session_id is refused", f"exit {done.returncode}")
+
+    done = run(factory, "session-start", OTHER)
+    report(done.returncode == 0 and "bin/factory" in done.stdout and "jobs/_dispatcher/session" in done.stdout,
+           "SessionStart tells a mismatched session why it can do nothing, and to use bin/factory",
+           f"exit {done.returncode}: {done.stdout}")
+    done = run(factory, "session-start", MINE)
+    report(done.returncode == 0 and "bin/factory" not in done.stdout,
+           "SessionStart says nothing to the recorded session", f"exit {done.returncode}: {done.stdout}")
+
+    record(factory, f"session_id={MINE}0\n")
+    done = run(factory, "pretool", MINE)
+    report(done.returncode == 2, "a session id that only starts like the recorded one is refused", f"exit {done.returncode}")
+
+    os.remove(os.path.join(factory, "jobs", "_dispatcher", "session"))
+    done = run(factory, "pretool", MINE)
+    report(done.returncode == 2, "with no session record every call is refused", f"exit {done.returncode}")
+    done = run(factory, "session-start", MINE)
+    report(done.returncode == 0 and "bin/factory" in done.stdout,
+           "with no session record SessionStart says to use bin/factory", done.stdout)
+
+    record(factory, "session_id=\n")
+    done = run(factory, "pretool", "")
+    report(done.returncode == 2, "an empty recorded id matches nothing, not even an empty session_id",
+           f"exit {done.returncode}")
+except OSError as error:
+    report(False, "run the dispatcher hooks", str(error))
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+
+# dispatcher.md runs the hook on every tool call (PreToolUse, any tool) and at session start.
+try:
+    front = open(AGENT, encoding="utf-8").read().split("---")[1]
+except (OSError, IndexError):
+    front = ""
+pre = re.search(r"PreToolUse:\s*\n\s*- matcher: \"\*\"\s*\n\s*hooks:\s*\n\s*- type: command\s*\n\s*command: '[^']*dispatcher-guard\.sh\" pretool'", front)
+report(pre is not None, "dispatcher.md runs dispatcher-guard.sh pretool on every tool call (matcher \"*\")", front[:200])
+report(re.search(r"SessionStart:[\s\S]*dispatcher-guard\.sh\" session-start'", front) is not None,
+       "dispatcher.md runs dispatcher-guard.sh session-start at SessionStart", front[:200])
+
+print(f"dispatcher-guard-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

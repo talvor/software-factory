@@ -5,8 +5,8 @@ usage: config-check-test.py        exit 1 if any case fails
 Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
 to push, and that breaking any part of that rule makes config-check fail. It also shows that every agent
 loads the factory-rules skill and that settings.json stays plain (no default agent, no hooks), so a plain
-session in the factory folder is an ordinary one, and that the foreman holds the orchestrator's roster and push
-rules. Each case copies bin/, claude-config/
+session in the factory folder is an ordinary one, that the foreman holds the specialist roster and push rules,
+and that the dispatcher has no Agent tool, runs its hooks and never pushes. Each case copies bin/, claude-config/
 and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
 exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the rules name
 (the guardrail in the factory-rules skill, the verdict lines, the glossary term). Writes only to a temporary directory."""
@@ -14,7 +14,7 @@ import ast, json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENT = os.path.join("claude-config", "agents", "pr-shepherd.md")
-ORCH = os.path.join("claude-config", "agents", "orchestrator.md")
+DISPATCHER = os.path.join("claude-config", "agents", "dispatcher.md")
 FOREMAN = os.path.join("claude-config", "agents", "foreman.md")
 IMPL = os.path.join("claude-config", "agents", "implementer.md")
 SETTINGS = os.path.join("claude-config", "settings.json")
@@ -158,10 +158,10 @@ def drop_from_roster(tmp):
         if new == text:
             raise OSError("pr-shepherd not found in the Agent(...) roster")
         return new
-    edit(tmp, ORCH, go)
+    edit(tmp, FOREMAN, go)
 
 
-scenario("1 roster-unlisted: pr-shepherd missing from the orchestrator's Agent(...) list", drop_from_roster,
+scenario("1 roster-unlisted: pr-shepherd missing from the foreman's Agent(...) list", drop_from_roster,
          kinds={"roster-unlisted"}, mention="pr-shepherd")
 scenario("1/32 roster-no-file and ref-agent: pr-shepherd listed and referenced but its file is gone",
          lambda tmp: os.remove(os.path.join(tmp, AGENT)),
@@ -181,8 +181,8 @@ scenario("2 unclassified: pr-shepherd without write tools is not silently accept
          kinds={"unclassified"}, where="pr-shepherd")
 
 # --- criteria 5, 10, 30, 31, 32: push rule
-scenario("5/31 push-rule: orchestrator's push text removed", lambda tmp: edit(tmp, ORCH, strip_word(r"\bpush\w*")),
-         kinds={"push-rule"}, where="orchestrator")
+scenario("5/31 push-rule: the dispatcher's push text removed", lambda tmp: edit(tmp, DISPATCHER, strip_word(r"\bpush\w*")),
+         kinds={"push-rule"}, where="dispatcher")
 scenario("31/32 push-rule: push text removed from pr-shepherd", lambda tmp: edit(tmp, AGENT, strip_word(r"\bpush\w*")),
          kinds={"push-rule"}, where="pr-shepherd")
 for phrase in ("never force-push", "gh pr merge", "factory/<job-id>"):
@@ -204,8 +204,8 @@ scenario("10 push-allow: a broader push allow rule added",
          kinds={"push-allow"})
 scenario("10/slice1-5 push-guard: the push-guard hook removed from pr-shepherd's frontmatter",
          drop_push_guard(AGENT), kinds={"push-guard"}, where="pr-shepherd")
-scenario("10/slice1-5 push-guard: the push-guard hook removed from the orchestrator's frontmatter",
-         drop_push_guard(ORCH), kinds={"push-guard"}, where="orchestrator")
+scenario("10/slice1-5 push-guard: the push-guard hook removed from the dispatcher's frontmatter",
+         drop_push_guard(DISPATCHER), kinds={"push-guard"}, where="dispatcher")
 
 def move_push_guard_to_post(rel):
     """Put the push-guard Bash entry under a PostToolUse key instead of PreToolUse."""
@@ -218,7 +218,7 @@ def move_push_guard_to_post(rel):
 
 
 scenario("slice1-5 push-guard: a push-guard entry under PostToolUse instead of PreToolUse fails",
-         move_push_guard_to_post(ORCH), kinds={"push-guard"}, where="orchestrator")
+         move_push_guard_to_post(FOREMAN), kinds={"push-guard"}, where="foreman")
 scenario("slice1-5 push-guard: a push-guard entry with a matcher other than Bash fails",
          lambda tmp: edit(tmp, AGENT, lambda t: t.replace('- matcher: "Bash"', '- matcher: "Read"', 1)),
          kinds={"push-guard"}, where="pr-shepherd")
@@ -229,10 +229,10 @@ scenario("push-rule: a root without the factory-rules skill file must not pass t
 # --- slice 1 criteria 1, 3, 4: factory-rules on every agent, plain settings.json, factory-settings.json
 scenario("slice1-1 factory-rules: an agent that doesn't list factory-rules fails",
          drop_factory_rules(IMPL), kinds={"factory-rules"}, where="implementer")
-scenario("slice1-1 factory-rules: the orchestrator without factory-rules fails",
-         drop_factory_rules(ORCH), kinds={"factory-rules"}, where="orchestrator")
+scenario("slice1-1 factory-rules: the dispatcher without factory-rules fails",
+         drop_factory_rules(DISPATCHER), kinds={"factory-rules"}, where="dispatcher")
 scenario("slice1-3 settings-plain: a default agent in settings.json fails",
-         lambda tmp: edit_json(tmp, lambda d: d.__setitem__("agent", "orchestrator")), kinds={"settings-plain"})
+         lambda tmp: edit_json(tmp, lambda d: d.__setitem__("agent", "dispatcher")), kinds={"settings-plain"})
 scenario("slice1-3 settings-plain: hooks in settings.json fail",
          lambda tmp: edit_json(tmp, lambda d: d.__setitem__("hooks", {"Stop": []})), kinds={"settings-plain"})
 scenario("slice1-4 factory-settings: factory-settings.json missing fails",
@@ -286,10 +286,13 @@ for text in ("factory/<job-id>", "No one else pushes", "force-push"):
 report(re.search(r"main/master|main or master", guard) is not None, "30 factory-rules push guardrail keeps no main or master", guard[:120])
 
 # --- criteria 5, 28, 33, 35: literals the spec names
-orch = read_repo(ORCH)
-report("pr-shepherd" in orch, "5 orchestrator delegates Push and PR to pr-shepherd")
-report(re.search(r"^\s*-?\s*.*\bpr-shepherd →", orch, re.M) is not None or "pr-shepherd" in orch, "32 orchestrator has a pr-shepherd step")
-report("gh pr edit --body-file summary.md" in orch, "28 orchestrator updates the PR body with gh pr edit")
+try:
+    foreman = read_repo(FOREMAN)
+except OSError:
+    foreman = ""
+report("pr-shepherd" in foreman, "5 the foreman delegates Push and PR to pr-shepherd")
+report(re.search(r"^\s*\d+\.\s+pr-shepherd →", foreman, re.M) is not None, "32 the foreman has a pr-shepherd step")
+report("gh pr edit --body-file summary.md" in foreman, "28 the foreman updates the PR body with gh pr edit")
 try:
     expected = None
     for node in ast.parse(read_repo(os.path.join("bin", "factory-check"))).body:
@@ -315,14 +318,11 @@ except OSError:
 report(bool(foreman), "slice2-1 claude-config/agents/foreman.md exists")
 fields = frontmatter_fields(foreman)
 report(fields.get("name", "").strip() == "foreman", "slice2-1 its name is foreman", fields.get("name", ""))
-orch_tools = frontmatter_fields(orch).get("tools", "")
 foreman_tools = fields.get("tools", "")
-report(re.search(r"Agent\([^)]*\)", foreman_tools) is not None
-       and re.search(r"Agent\([^)]*\)", foreman_tools).group(0) == re.search(r"Agent\([^)]*\)", orch_tools).group(0),
-       "slice2-1 the foreman's Agent(...) list is the orchestrator's", foreman_tools)
 report({t.strip() for t in re.sub(r"Agent\([^)]*\)", "Agent", foreman_tools).split(",")}
-       == {t.strip() for t in re.sub(r"Agent\([^)]*\)", "Agent", orch_tools).split(",")} | {"SendMessage"},
-       "slice2-1 the foreman's tools are the orchestrator's plus SendMessage", foreman_tools)
+       == {"Agent", "Read", "Grep", "Glob", "Bash", "Write", "Edit", "Skill", "SendMessage"},
+       "slice2-1 the foreman's tools are its Agent(...) roster, Read, Grep, Glob, Bash, Write, Edit, Skill and "
+       "SendMessage", foreman_tools)
 report(re.search(r"path-guard\.sh\"?\s+factory\s+foreman", foreman) is not None,
        "slice2-1 the foreman's frontmatter runs path-guard in mode factory")
 report("push-guard.sh" in foreman.split("---")[1] if foreman.startswith("---") else False,
@@ -346,6 +346,43 @@ scenario("slice2-11 push-guard: the push-guard hook removed from the foreman's f
          drop_push_guard(FOREMAN), kinds={"push-guard"}, where="foreman")
 scenario("slice2-11 factory-rules: the foreman without factory-rules fails",
          drop_factory_rules(FOREMAN), kinds={"factory-rules"}, where="foreman")
+
+# --- slice 3 criteria 1, 3 and 10: the dispatcher, and the orchestrator retired
+report(not os.path.exists(os.path.join(root, "claude-config", "agents", "orchestrator.md")),
+       "slice3-10 claude-config/agents/orchestrator.md is deleted")
+try:
+    dispatcher = read_repo(DISPATCHER)
+except OSError:
+    dispatcher = ""
+report(bool(dispatcher), "slice3-1 claude-config/agents/dispatcher.md exists")
+fields = frontmatter_fields(dispatcher)
+report(fields.get("name", "").strip() == "dispatcher", "slice3-1 its name is dispatcher", fields.get("name", ""))
+report({t.strip() for t in fields.get("tools", "").split(",")}
+       == {"Read", "Grep", "Glob", "Bash", "Write", "Edit", "Skill", "SendMessage"},
+       "slice3-1 the dispatcher's tools are Read, Grep, Glob, Bash, Write, Edit, Skill and SendMessage (no Agent)",
+       fields.get("tools", ""))
+report(re.search(r"path-guard\.sh\"?\s+factory\s+dispatcher", dispatcher) is not None,
+       "slice3-1 the dispatcher's frontmatter runs path-guard in mode factory")
+for literal in ("bin/new-job", "bin/improve start", "bin/start-foreman", "bin/jobs", "instructions.md",
+                "follow-up.md", "handover", "foreman.state", "jobs/_intake/", "cleanup", "merged", "abandoned",
+                "continue", "resume", "restart", "abandon: run Assessment and finish", "bin/project resolve"):
+    report(literal in dispatcher, f"slice3-1 dispatcher.md names {literal}")
+
+scenario("slice3-1 dispatcher-agent: a dispatcher with an Agent tool fails",
+         lambda tmp: edit(tmp, DISPATCHER, lambda t: re.sub(r"^tools: ", "tools: Agent(implementer), ", t, count=1, flags=re.M)),
+         kinds={"dispatcher-agent"}, where="dispatcher")
+scenario("slice3-1 push-rule: the dispatcher carries a git push command",
+         lambda tmp: edit(tmp, DISPATCHER, lambda t: t + "\nRun `git push origin factory/x` yourself.\n"),
+         kinds={"push-rule"}, where="dispatcher")
+scenario("slice3-3 dispatcher-guard: the dispatcher without its PreToolUse guard on every tool fails",
+         lambda tmp: edit(tmp, DISPATCHER, lambda t: t.replace("dispatcher-guard.sh\" pretool", "dispatcher-guard.sh\" off", 1)),
+         kinds={"dispatcher-guard"}, where="dispatcher")
+scenario("slice3-3 dispatcher-guard: the dispatcher without its SessionStart hook fails",
+         lambda tmp: edit(tmp, DISPATCHER, lambda t: t.replace("dispatcher-guard.sh\" session-start", "dispatcher-guard.sh\" off", 1)),
+         kinds={"dispatcher-guard"}, where="dispatcher")
+scenario("slice3-3 hook-script: a missing dispatcher-guard.sh fails",
+         lambda tmp: os.remove(os.path.join(tmp, "claude-config", "hooks", "dispatcher-guard.sh")),
+         kinds={"hook-script"}, where="dispatcher")
 
 print(f"config-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)
