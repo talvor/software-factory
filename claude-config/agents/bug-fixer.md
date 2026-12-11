@@ -4,6 +4,7 @@ description: Makes the smallest change that fixes a bug's root cause so the repr
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-bug-fixing
 hooks:
   PreToolUse:

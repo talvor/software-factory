@@ -22,4 +22,8 @@ fi
 cd "$here"
 export FACTORY_PROJECT="$repo"
 export FACTORY_TARGET_REPO="$repo"  # old name, kept for now so nothing that still reads it breaks
-exec claude --agent orchestrator --add-dir "$repo" "$@"
+# The factory's hooks and house rules are passed here, not loaded from .claude/settings.json or CLAUDE.md,
+# so a plain `claude` session in this folder stays an ordinary session. A main session started with --agent
+# doesn't preload the agent's `skills:`, so the factory-rules skill is appended to the system prompt.
+exec claude --agent orchestrator --settings .claude/factory-settings.json \
+  --append-system-prompt-file .claude/skills/factory-rules/SKILL.md --add-dir "$repo" "$@"

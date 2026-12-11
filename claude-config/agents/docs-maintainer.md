@@ -4,6 +4,7 @@ description: Keeps the README, API docs and runbooks in step with code changes. 
 tools: Read, Grep, Glob, Edit, Write, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-domain-modeling
 hooks:
   PreToolUse:

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-check-test and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-check-test, factory-test, skill-check-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -36,6 +36,8 @@ step job-open-test python3 -I -B "$root/bin/job-open-test.py"
 step push-guard-test python3 -I -B "$root/bin/push-guard-test"
 step push-guard-ci-test python3 -I -B "$root/bin/push-guard-ci-test.py"
 step factory-check-test python3 -I -B "$root/bin/factory-check-test"
+step factory-test python3 -I -B "$root/bin/factory-test"
+step skill-check-test python3 -I -B "$root/bin/skill-check-test"
 step syntax syntax
 
 if [ "${#failed[@]}" -eq 0 ]; then

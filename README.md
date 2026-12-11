@@ -20,7 +20,7 @@ Then, inside the session:
 /incident 500s on the billing endpoint since 14:10. Pasted error and logs below...
 ```
 
-`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator`. Running plain `claude` in this folder also starts the orchestrator, because `.claude/settings.json` sets `"agent": "orchestrator"`, but then you need to name the project yourself.
+`bin/factory` accepts a registered project's name or path, gives Claude access to it (`--add-dir`), sets `FACTORY_PROJECT` (and the older `FACTORY_TARGET_REPO`), and starts `claude --agent orchestrator` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill). Running plain `claude` in this folder starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
 
 ## Projects and worktrees
 
@@ -81,12 +81,13 @@ The factory assumes nothing about a project's language, framework, database or h
 ## Layout
 
 ```
-CLAUDE.md                 house rules every agent inherits
+CLAUDE.md                 agent-skill pointers for any session here; points to the factory-rules skill
 claude-config/            source for .claude/ (edit here, then re-run bin/install)
 .claude/
-  settings.json           main agent = orchestrator; asks before push/merge/deploy; blocks .env reads and force pushes
-  agents/                 orchestrator and specialists
-  skills/                 /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review, factory-test-quality, factory-merge-summary, factory-task-slicing, factory-spec-questions, factory-retro-lens)
+  settings.json           every session here: asks before push/merge/deploy; blocks .env reads and force pushes
+  factory-settings.json   bin/factory only: observe-event hooks, accepts cross-session messages
+  agents/                 orchestrator and specialists (the orchestrator and pr-shepherd run push-guard)
+  skills/                 factory-rules (house rules every factory agent loads)  /feature  /fix-bug  /release  /incident  /improve  decision-page  and vendored skills (see factory-design-vocabulary, factory-domain-modeling, factory-writing-for-agents, factory-bug-reproduction, factory-bug-fixing, factory-code-review, factory-test-quality, factory-merge-summary, factory-task-slicing, factory-spec-questions, factory-retro-lens)
   hooks/path-guard.sh     keeps specialists' writes inside job worktrees (plus jobs/), with "tests only", "docs only" and "no tests" limits; the orchestrator writes only jobs/ and metrics/
 bin/factory               launcher
 bin/project               project registry
@@ -94,7 +95,7 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-test, skill-check-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
@@ -146,7 +147,7 @@ metrics/                  events, grades and suggestion closures (local, not com
 ## Guardrails
 
 - Jobs run only for registered projects. `bin/factory` and `bin/new-job` enforce this; `settings.json` asks you before `bin/project add` or `remove`.
-- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only `pr-shepherd` pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR and keep it green before the gate. Every push still asks you. Known limits: the path-guard hook stops Write and Edit on tests but not writes made through the shell, and the push-guard cannot tell which agent pushes, and `gh api`, `gh run rerun` and `gh pr review` are not covered by `settings.json`, so these rely on pr-shepherd's written rules and the re-review of its commits. `bin/config-check` enforces that the guardrail line in `CLAUDE.md` matches the agents and settings. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
+- Agents commit only to `factory/<job-id>` branches in the job's worktree. Only `pr-shepherd` pushes, and only a feature or bug job's own `factory/<job-id>` branch, to open a PR and keep it green before the gate. Every push still asks you. Known limits: the path-guard hook stops Write and Edit on tests but not writes made through the shell, and the push-guard cannot tell which agent pushes, and `gh api`, `gh run rerun` and `gh pr review` are not covered by `settings.json`, so these rely on pr-shepherd's written rules and the re-review of its commits. The push-guard hook runs only in the frontmatter of the orchestrator and pr-shepherd, so every other agent is limited only by the ask and deny lists in `settings.json` and its written rules. Frontmatter hooks of a `-p` session run only if the factory folder was trusted interactively first. `bin/config-check` enforces that the guardrail line in the `factory-rules` skill names pr-shepherd, that the orchestrator's and pr-shepherd's frontmatter run push-guard on Bash, and that `settings.json` keeps the push ask and deny rules. No agent merges, deploys, or runs migrations against anything but a local database. `settings.json` asks you before any `git push`, `merge`, `rebase` or `gh pr merge`, and blocks force pushes and `.env` reads. Deploy commands vary by project, so they're covered by the agents' instructions, not by a settings rule.
 - Reviewers have no Write or Edit tools.
 - The path-guard hook limits **Write/Edit** calls. It does not stop shell writes: a shell command can still write a file anywhere the permission settings allow.
 - Read-only agents return their output in the reply, and the orchestrator saves it into the job folder.

@@ -4,6 +4,7 @@ description: Reviews a diff for correctness, readability and consistency with th
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-code-review
 ---
 

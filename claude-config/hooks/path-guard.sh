@@ -59,7 +59,7 @@ case "$mode" in
   no-tests) is_test "$path" && block "test files are off-limits; the failing test is the referee" ;;
   instructions)
     case "$path" in
-      "$factory"/worktrees/.factory/*/claude-config/agents/*.md|"$factory"/worktrees/.factory/*/claude-config/skills/*/SKILL.md|"$factory"/worktrees/.factory/*/CLAUDE.md) ;;
+      "$factory"/worktrees/.factory/*/claude-config/agents/*.md|"$factory"/worktrees/.factory/*/claude-config/skills/*/SKILL.md) ;;
       *) block "only instruction files in an improvement worktree" ;;
     esac ;;
   factory)

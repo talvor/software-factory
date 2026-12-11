@@ -4,6 +4,7 @@ description: Investigates a reported bug, reproduces it and writes a failing tes
 tools: Read, Grep, Glob, Bash, Write, Edit
 model: inherit
 skills:
+  - factory-rules
   - factory-bug-reproduction
 hooks:
   PreToolUse:

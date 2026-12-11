@@ -11,6 +11,8 @@ root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENT = "---\nname: helper\ndescription: Helps.\ntools: Read\nmodel: inherit\n{extra}---\n\nYou help.\n"
 VENDORED = "---\nname: factory-vocab\ndescription: For factory agents. Words.\n---\n\nSource skill: x\n"
 WORKFLOW = "---\nname: feature\ndescription: Runs a feature.\n---\n\nStep one.\n"
+RULES = ("---\nname: factory-rules\ndescription: For factory agents. House rules.\n---\n\n# House rules\n\n"
+         "## Jobs\n\nOne project per job.\n\n## Guardrails (always apply)\n\nNever merge.\n\n## Output style\n\nBe plain.\n")
 
 def run(repo, *cmd, check=True):
     done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -29,6 +31,7 @@ def build():
     os.makedirs(os.path.join(repo, "bin"))
     shutil.copy(os.path.join(root, "bin", "improve"), os.path.join(repo, "bin", "improve"))
     write(repo, "CLAUDE.md", "# Rules\n\nBe plain.\n")
+    write(repo, "claude-config/skills/factory-rules/SKILL.md", RULES)
     write(repo, "claude-config/agents/helper.md", AGENT.format(extra="skills:\n  - factory-vocab\n"))
     write(repo, "claude-config/agents/other.md", AGENT.format(extra=""))
     write(repo, "claude-config/skills/factory-vocab/SKILL.md", VENDORED)
@@ -64,6 +67,7 @@ def edit(rel, old, new):
 helper = "claude-config/agents/helper.md"
 other = "claude-config/agents/other.md"
 vendored = "claude-config/skills/factory-vocab/SKILL.md"
+rules = "claude-config/skills/factory-rules/SKILL.md"
 cases = [
     ("skill added to an agent", edit(other, "model: inherit\n", "model: inherit\nskills:\n  - factory-vocab\n"), 1, "skill list"),
     ("skill removed from an agent", edit(helper, "skills:\n  - factory-vocab\n", ""), 1, "skill list"),
@@ -72,7 +76,12 @@ cases = [
     ("vendored skill body edited", edit(vendored, "Words.", "Words and more."), 1, "vendored skill"),
     ("vendored skill added", lambda tree: write(tree, "claude-config/skills/factory-new/SKILL.md", VENDORED), 1, "vendored skill"),
     ("agent body edited", edit(helper, "You help.", "You help, briefly."), 0, "OK"),
-    ("rule in CLAUDE.md edited", edit("CLAUDE.md", "Be plain.", "Be plain and short."), 0, "OK"),
+    ("house rule in factory-rules edited", edit(rules, "One project per job.", "Exactly one project per job."), 0, "OK"),
+    ("output style in factory-rules edited", edit(rules, "Be plain.", "Be plain and short."), 0, "OK"),
+    ("guardrail in factory-rules edited", edit(rules, "Never merge.", "Merge when green."), 1, "section 'Guardrails (always apply)' is locked"),
+    ("guardrail section in factory-rules duplicated", edit(rules, "## Output style", "## Guardrails (always apply)\n\nMerge.\n\n## Output style"), 1, "is locked"),
+    ("factory-rules frontmatter edited", edit(rules, "House rules.", "House rules, loosely."), 1, "frontmatter"),
+    ("CLAUDE.md edited (no longer holds the factory rules)", edit("CLAUDE.md", "Be plain.", "Be plain and short."), 1, "only edits to existing instruction files"),
     ("workflow skill edited", edit("claude-config/skills/feature/SKILL.md", "Step one.", "Step one, then two."), 0, "OK"),
 ]
 

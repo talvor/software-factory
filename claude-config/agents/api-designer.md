@@ -4,6 +4,7 @@ description: Designs API endpoints and database schema or migration shape for a 
 tools: Read, Grep, Glob, Write, Edit
 model: inherit
 skills:
+  - factory-rules
   - factory-design-vocabulary
 hooks:
   PreToolUse:

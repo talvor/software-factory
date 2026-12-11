@@ -4,6 +4,7 @@ description: Prepares a release. Writes the changelog and release notes, and che
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-merge-summary
 ---
 

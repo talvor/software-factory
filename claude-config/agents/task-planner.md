@@ -4,6 +4,7 @@ description: Breaks a spec (and design) into small, ordered tasks and flags risk
 tools: Read, Grep, Glob
 model: inherit
 skills:
+  - factory-rules
   - factory-task-slicing
 ---
 

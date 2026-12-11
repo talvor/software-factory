@@ -4,6 +4,7 @@ description: Turns a request into a spec with acceptance criteria, edge cases an
 tools: Read, Grep, Glob
 model: inherit
 skills:
+  - factory-rules
   - factory-design-vocabulary
   - factory-spec-questions
 ---

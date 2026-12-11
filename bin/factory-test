@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Test the command line bin/factory starts Claude Code with, against a throwaway copy of the factory.
+usage: factory-test        exit 1 if any case fails
+
+Registers a throwaway project, puts a stub `claude` first on PATH that records its arguments, runs
+bin/factory and checks what it passed: the orchestrator agent, the installed factory settings (hooks that a
+plain session in the folder must not get), the installed factory-rules skill as an appended system prompt
+(a main session started with --agent doesn't preload its `skills:`), the project directory, and any extra
+arguments. Writes only to a temporary directory and needs no git identity."""
+import os, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+STUB = "#!/usr/bin/env bash\nprintf '%s\\n' \"$PWD\" \"$@\" > \"$FACTORY_TEST_ARGS\"\n"
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def run(cwd, env, *cmd):
+    done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}: exit {done.returncode}: {done.stderr or done.stdout}")
+    return done.stdout
+
+
+def build(base, env):
+    factory, project = os.path.join(base, "factory"), os.path.join(base, "project")
+    os.makedirs(os.path.join(factory, "bin"))
+    for script in ("factory", "project"):
+        shutil.copy(os.path.join(root, "bin", script), os.path.join(factory, "bin", script))
+    os.makedirs(project)
+    with open(os.path.join(project, "README.md"), "w", encoding="utf-8") as handle:
+        handle.write("# Throwaway\n")
+    run(project, env, "git", "init", "-q", "-b", "main")
+    run(project, env, "git", "add", ".")
+    run(project, env, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+    run(factory, env, "bash", "bin/project", "add", project, "throwaway")
+    stubs = os.path.join(base, "stubs")
+    os.makedirs(stubs)
+    with open(os.path.join(stubs, "claude"), "w", encoding="utf-8") as handle:
+        handle.write(STUB)
+    os.chmod(os.path.join(stubs, "claude"), 0o755)
+    return factory, project, stubs
+
+
+def flag_value(args, flag):
+    return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="factory-test-"))
+try:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_"))}
+    env.update(HOME=base, XDG_CONFIG_HOME=base, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    factory, project, stubs = build(base, env)
+    env.update(PATH=stubs + os.pathsep + env.get("PATH", ""), FACTORY_TEST_ARGS=os.path.join(base, "args"))
+    run(base, env, "bash", os.path.join(factory, "bin", "factory"), "throwaway", "-p", "/fix-bug x")
+    with open(env["FACTORY_TEST_ARGS"], encoding="utf-8") as handle:
+        cwd, *args = handle.read().splitlines()
+    report(cwd == factory, "runs claude from the factory root", cwd)
+    report(flag_value(args, "--agent") == "orchestrator", "starts the orchestrator agent", str(args))
+    report(flag_value(args, "--settings") == ".claude/factory-settings.json",
+           "passes the installed factory settings with --settings", str(args))
+    report(flag_value(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
+           "appends the installed factory-rules skill to the system prompt", str(args))
+    report(flag_value(args, "--add-dir") == project, "gives Claude the project directory", str(args))
+    report(args[-2:] == ["-p", "/fix-bug x"], "passes extra arguments through, last", str(args))
+except (OSError, RuntimeError, ValueError) as error:
+    report(False, "run bin/factory against a throwaway project", str(error))
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+
+print(f"factory-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

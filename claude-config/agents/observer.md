@@ -4,6 +4,7 @@ description: Catches process failures in a job and recurring failure patterns ac
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills:
+  - factory-rules
   - factory-retro-lens
 ---
 

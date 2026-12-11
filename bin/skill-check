@@ -10,8 +10,8 @@ import os, re, sys
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 config = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(root, ".claude")
 plugins = os.environ.get("SKILL_CHECK_PLUGINS", os.path.expanduser("~/.claude/plugins/cache"))
-WORKFLOW = {"feature", "fix-bug", "improve", "incident", "release", "decision-page"}
-MAX_SKILLS = 2
+WORKFLOW = {"feature", "fix-bug", "improve", "incident", "release", "decision-page", "factory-rules"}
+MAX_SKILLS = 2  # vendored skills per agent; the factory's own skills (such as factory-rules) don't count
 TRACKER = re.compile(r"\b(issue[- ]?trackers?|trackers?|labels?|set[- ]?up)\b", re.I)
 failed = False
 
@@ -86,8 +86,9 @@ for file in sorted(os.listdir(agents_dir)) if os.path.isdir(agents_dir) else []:
     for skill in wanted:
         if skill not in skills:
             report("FAIL", "missing-skill", f"{agent} lists '{skill}', which is not installed")
-    if len(wanted) > MAX_SKILLS:
-        report("FAIL", "too-many-skills", f"{agent} loads {len(wanted)} skills ({', '.join(wanted)}), the limit is {MAX_SKILLS}")
+    vendored = [s for s in wanted if s not in WORKFLOW]
+    if len(vendored) > MAX_SKILLS:
+        report("FAIL", "too-many-skills", f"{agent} loads {len(vendored)} vendored skills ({', '.join(vendored)}), the limit is {MAX_SKILLS}")
     tools = [t.strip() for t in re.split(r",(?![^()]*\))", scalar(front, "tools") or "")]
     if agent != "orchestrator" and "Skill" in tools:
         report("FAIL", "skill-tool", f"{agent} can call arbitrary skills; only the orchestrator may")
