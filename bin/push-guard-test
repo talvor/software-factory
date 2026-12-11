@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Test the push guard hook: only `git push [-u] origin factory/<job-id>` may pass.
+"""Test the push guard hook: only pr-shepherd's `git push [-u] origin factory/<job-id>` may pass, and with
+FACTORY_JOB set only to factory/$FACTORY_JOB.
 usage: push-guard-test        exit 1 if any case fails
 
 Feeds claude-config/hooks/push-guard.sh the JSON a PreToolUse hook receives and checks the exit code
-(0 allows, 2 blocks). Logging is switched off, so it writes nothing."""
+(0 allows, 2 blocks). ALLOW and BLOCK cases come from pr-shepherd with no FACTORY_JOB; BY_AGENT varies both.
+Logging is switched off, so it writes nothing."""
 import json, os, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -55,22 +57,52 @@ BLOCK = [
     "python3 - <<'PY' && git push origin main\nx = 1\nPY",
 ]
 
+UNSET = object()  # no agent_type field in the payload
+OTHER = "20261209-y"
+# Who pushes: only agent_type pr-shepherd, and with FACTORY_JOB set only factory/$FACTORY_JOB.
+# (want, command, agent_type, FACTORY_JOB or None)
+BY_AGENT = [
+    (2, f"git push -u origin factory/{JOB}", "orchestrator", None),
+    (2, f"git push -u origin factory/{JOB}", "foreman", JOB),
+    (2, f"git push -u origin factory/{JOB}", "dispatcher", None),
+    (2, f"git push -u origin factory/{JOB}", "implementer", JOB),
+    (2, f"git push -u origin factory/{JOB}", UNSET, None),
+    (2, f"git push -u origin factory/{JOB}", "", JOB),
+    (0, f"git push -u origin factory/{JOB}", "pr-shepherd", JOB),
+    (0, f"git -C /w/{JOB} push origin factory/{JOB}", "pr-shepherd", JOB),
+    (2, f"git push -u origin factory/{OTHER}", "pr-shepherd", JOB),
+    (2, f"git push -u origin factory/{JOB}-x", "pr-shepherd", JOB),
+    (2, f"git push -u origin factory/{JOB}/x", "pr-shepherd", JOB),
+    (2, f"git push origin factory/{JOB}; git push origin factory/{OTHER}", "pr-shepherd", JOB),
+    (0, f"git push -u origin factory/{OTHER}", "pr-shepherd", None),
+    (0, "git status", "foreman", JOB),
+    (0, "git commit -m 'x'", UNSET, None),
+    (0, 'git commit -m "git push origin main"', "orchestrator", None),
+]
+
 failed = 0
 
 
-def exit_code(command):
-    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
-    done = subprocess.run(["bash", GUARD], input=payload, capture_output=True, text=True,
-                          env={**os.environ, "PUSH_GUARD_NO_LOG": "1"})
+def exit_code(command, agent, job):
+    payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+    if agent is not UNSET:
+        payload["agent_type"] = agent
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+    env["PUSH_GUARD_NO_LOG"] = "1"
+    if job is not None:
+        env["FACTORY_JOB"] = job
+    done = subprocess.run(["bash", GUARD], input=json.dumps(payload), capture_output=True, text=True, env=env)
     return done.returncode
 
 
-def case(want, command):
+def case(want, command, agent="pr-shepherd", job=None):
     global failed
-    got = exit_code(command)
+    got = exit_code(command, agent, job)
     ok = got == want
     failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {command}" + ("" if ok else f" (exit {got})"))
+    who = "(no agent_type)" if agent is UNSET else agent or "(empty agent_type)"
+    print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {who}"
+          + (f" FACTORY_JOB={job}" if job else "") + f": {command}" + ("" if ok else f" (exit {got})"))
 
 
 if not os.path.isfile(GUARD):
@@ -79,5 +111,8 @@ for command in ALLOW:
     case(0, command)
 for command in BLOCK:
     case(2, command)
-print(f"push-guard-test: {'FAILED' if failed else 'OK'} ({len(ALLOW)} allowed, {len(BLOCK)} blocked)")
+for want, command, agent, job in BY_AGENT:
+    case(want, command, agent, job)
+print(f"push-guard-test: {'FAILED' if failed else 'OK'} ({len(ALLOW)} allowed, {len(BLOCK)} blocked, "
+      f"{len(BY_AGENT)} by agent)")
 sys.exit(1 if failed else 0)

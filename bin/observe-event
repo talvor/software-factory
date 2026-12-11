@@ -8,12 +8,14 @@ def main():
     event = sys.argv[1] if len(sys.argv) > 1 else data.get("hook_event_name", "unknown")
     tool_input = data.get("tool_input") or {}
     haystack = " ".join([json.dumps(tool_input), str(data.get("last_assistant_message", "")), str(data.get("cwd", ""))])
-    job = next((j for j in re.findall(r"\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*", haystack)
-                if os.path.isdir(os.path.join(root, "jobs", j))), None)
+    # A foreman and its specialists run with FACTORY_JOB set; anything else is matched by a job id in the payload.
+    job = os.environ.get("FACTORY_JOB") or next((j for j in re.findall(r"\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*", haystack)
+                                                 if os.path.isdir(os.path.join(root, "jobs", j))), None)
     record = {
         "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "event": event,
-        "agent": data.get("agent_type") or "orchestrator",
+        # No agent_type: a session started without --agent, or a resumed one; its session id still traces it.
+        "agent": data.get("agent_type") or "unknown",
         "job": job,
         "session": data.get("session_id"),
     }

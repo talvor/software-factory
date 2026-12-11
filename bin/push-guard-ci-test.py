@@ -63,9 +63,11 @@ failed = 0
 
 
 def exit_code(command):
-    payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
+    # Every case is pr-shepherd's own command (the only agent_type allowed to push), with no FACTORY_JOB.
+    payload = json.dumps({"tool_name": "Bash", "agent_type": "pr-shepherd", "tool_input": {"command": command}})
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
     done = subprocess.run(["bash", GUARD], input=payload, capture_output=True, text=True,
-                          env={**os.environ, "PUSH_GUARD_NO_LOG": "1"})
+                          env={**env, "PUSH_GUARD_NO_LOG": "1"})
     return done.returncode
 
 

@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Test how bin/observe-event labels an event's agent and job.
+usage: observe-event-test        exit 1 if any case fails
+
+Each case copies observe-event into a throwaway factory root with two job folders, feeds it a hook payload, and
+reads the line it appends to metrics/events.jsonl. The agent is the payload's agent_type, or `unknown` when there
+is none. The job is FACTORY_JOB when it is set, else a job id found in the payload. Writes only to a temporary
+directory."""
+import json, os, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+MINE, OTHER = "20261211-mine", "20261211-other"
+UNSET = object()
+
+# (name, agent_type, FACTORY_JOB or None, cwd in the payload, expected agent, expected job)
+CASES = [
+    ("agent_type is the label", "foreman", None, "/x", "foreman", None),
+    ("a missing agent_type is unknown", UNSET, None, "/x", "unknown", None),
+    ("an empty agent_type is unknown", "", None, "/x", "unknown", None),
+    ("a specialist keeps its name", "implementer", None, "/x", "implementer", None),
+    ("the job comes from FACTORY_JOB", "foreman", MINE, f"/w/{OTHER}", "foreman", MINE),
+    ("with no FACTORY_JOB the payload is scanned", "implementer", None, f"/w/{OTHER}", "implementer", OTHER),
+    ("an empty FACTORY_JOB falls back to the scan", "implementer", "", f"/w/{OTHER}", "implementer", OTHER),
+]
+
+failed = 0
+base = tempfile.mkdtemp(prefix="observe-event-test-")
+try:
+    os.makedirs(os.path.join(base, "bin"))
+    shutil.copy(os.path.join(root, "bin", "observe-event"), os.path.join(base, "bin", "observe-event"))
+    for job in (MINE, OTHER):
+        os.makedirs(os.path.join(base, "jobs", job))
+    events = os.path.join(base, "metrics", "events.jsonl")
+    for name, agent, job, cwd, want_agent, want_job in CASES:
+        payload = {"hook_event_name": "PostToolUseFailure", "session_id": "s-1", "cwd": cwd,
+                   "tool_name": "Bash", "tool_input": {"command": "false"}, "error": "exit 1"}
+        if agent is not UNSET:
+            payload["agent_type"] = agent
+        env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+        if job is not None:
+            env["FACTORY_JOB"] = job
+        if os.path.exists(events):
+            os.remove(events)
+        subprocess.run([sys.executable, "-I", "-B", os.path.join(base, "bin", "observe-event")],
+                       input=json.dumps(payload), capture_output=True, text=True, env=env)
+        try:
+            record = json.loads(open(events).read().splitlines()[-1])
+        except (OSError, IndexError, ValueError):
+            record = {}
+        got = (record.get("agent"), record.get("job"), record.get("session"))
+        ok = got == (want_agent, want_job, "s-1")
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": got {got}"))
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+print(f"observe-event-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

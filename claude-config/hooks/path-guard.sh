@@ -5,16 +5,25 @@
 #   tests     -> may write test files only, in a project job worktree (common test-path conventions across languages)  (test-writer, bug-reproducer)
 #   docs      -> may write docs only, in a project job worktree      (architect, api-designer, docs-maintainer)
 #   no-tests  -> may write anything except tests, in a project job worktree  (bug-fixer: must not edit the failing test; pr-shepherd: must not edit tests to get CI passing)
-#   factory   -> the orchestrator may write only in jobs/ and metrics/ of the factory. This hook also runs
-#                on specialists' writes, which it leaves to the specialist's own hook.
+#   factory   -> restricts the orchestrator, the dispatcher, a foreman and a caller with no agent_type:
+#                  orchestrator: only jobs/ and metrics/ of the factory;
+#                  foreman: only jobs/$FACTORY_JOB/ and metrics/, and nothing at all without FACTORY_JOB;
+#                  no agent_type: as a foreman when FACTORY_JOB is set (a resumed foreman reports none),
+#                    otherwise as the orchestrator;
+#                  dispatcher: nothing yet (its write rules come with the dispatcher).
+#                This hook also runs on specialists' writes (any other agent_type), which it leaves to the
+#                specialist's own hook.
 #   instructions -> may write instruction files in a factory improvement worktree only (improver)
 # A project job worktree is <factory>/worktrees/<project>/<job-id>/..., where <project> is not .factory.
-# Any agent may always write inside the factory's jobs/ folder (its job output files).
+# Any agent may always write inside the factory's jobs/ folder (its job output files). When FACTORY_JOB is set,
+# that narrows to jobs/$FACTORY_JOB/, where instructions.md, foreman.session and foreman.state are refused:
+# their writers are the dispatcher, bin/start-foreman and bin/foreman-state.
 # Exit 2 blocks the tool call, and stderr is shown to the agent.
 
 mode="${1:-}"
 agent="${2:-agent}"
 input="$(cat)"
+job="${FACTORY_JOB:-}"
 
 path="$(printf '%s' "$input" \
   | grep -oE '"(file_path|notebook_path)"[[:space:]]*:[[:space:]]*"[^"]*"' \
@@ -25,9 +34,25 @@ path="$(printf '%s' "$input" \
 
 factory="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 case "/$path/" in */../*) echo "path-guard: paths containing '..' are not allowed" >&2; exit 2 ;; esac
-case "$path" in
-  "$factory"/jobs/*|jobs/*) exit 0 ;;
-esac
+
+# True if the path is in the job folders this caller may write: all of jobs/, or only jobs/$FACTORY_JOB/ (less
+# the files other writers own) when FACTORY_JOB is set. An unsafe FACTORY_JOB allows no job folder.
+in_jobs() {
+  local rel="${path#"$factory"/}"
+  if [ -z "$job" ]; then
+    case "$rel" in jobs/*) return 0 ;; *) return 1 ;; esac
+  fi
+  [[ "$job" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+  case "$rel" in
+    "jobs/$job/instructions.md"|"jobs/$job/foreman.session"|"jobs/$job/foreman.state") return 1 ;;
+    "jobs/$job/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+in_metrics() {
+  case "$path" in "$factory"/metrics/*|metrics/*) return 0 ;; *) return 1 ;; esac
+}
+if [ "$mode" != factory ] && in_jobs; then exit 0; fi
 
 is_test() {
   printf '%s' "$1" | grep -Eq \
@@ -65,10 +90,17 @@ case "$mode" in
   factory)
     # Parsed as JSON so that file content in the payload can't pose as the caller. Unparseable input stays blocked.
     caller="$(printf '%s' "$input" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("agent_type") or "")' 2>/dev/null)" || caller=""
-    [ -n "$caller" ] && [ "$caller" != orchestrator ] && exit 0
-    case "$path" in
-      "$factory"/metrics/*|metrics/*) exit 0 ;;
-      *) block "the orchestrator delegates code changes to specialists" ;;
+    case "$caller" in
+      "") if [ -n "$job" ]; then caller=foreman; else caller=orchestrator; fi ;;
+      orchestrator|foreman|dispatcher) ;;
+      *) exit 0 ;;
+    esac
+    case "$caller" in
+      dispatcher) block "the dispatcher's write rules are not in place yet" ;;
+      foreman)
+        [ -n "$job" ] || block "no FACTORY_JOB is set, so a foreman may write nothing"
+        in_jobs || in_metrics || block "a foreman writes only in jobs/$job/ (never instructions.md, foreman.session or foreman.state; use bin/foreman-state) and metrics/" ;;
+      *) in_jobs || in_metrics || block "the orchestrator delegates code changes to specialists" ;;
     esac ;;
   *) exit 0 ;;
 esac
