@@ -222,11 +222,12 @@ else:
         stamp = found.group(1)
         if not any("foreman" in agents_of(row) and row[0][:16] >= stamp and stamp in row[3] for row in rows):
             report("FAIL", "foreman-instructions", f"instruction {stamp} has no later foreman Log row that names it")
-    # 4. foreman.state's stage is the last Log row's stage.
+    # 4. foreman.state's stage is the last Log row's stage, while the foreman runs. Once it has set finished, the
+    # dispatcher owns job.md and logs later rows (merged, cleanup), so there is nothing to compare.
     state_text = read_job_file("foreman.state")
     if state_text is None:
         report("WARN", "foreman-state", "foreman.state is missing")
-    else:
+    elif not key_values(state_text).get("finished", "").strip():
         stage = key_values(state_text).get("stage", "").strip()
         last = rows[-1][1].strip() if rows else ""
         if stage.lower() != last.lower():

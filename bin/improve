@@ -15,6 +15,7 @@ SKILL_PATH = re.compile(r"claude-config/skills/([\w-]+)/.*")
 LOCKED_SECTIONS = {
     "claude-config/skills/factory-rules/SKILL.md": ["Guardrails (always apply)", "Questions and approvals for the developer", "Assessment"],
     "claude-config/agents/orchestrator.md": ["Talking to the developer", "Assessment", "Hard rules"],
+    "claude-config/agents/foreman.md": ["Talking to the developer", "Assessment", "Hard rules"],
 }
 
 def die(message):

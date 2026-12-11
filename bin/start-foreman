@@ -32,8 +32,16 @@ window="$session:$job"
 field() { sed -n "s/^- \*\*$1:\*\* *//p" "$job_dir/job.md" | head -n1; }
 
 # The environment is given in full: a tmux server keeps the environment it started with, which may hold another
-# job's or project's values.
-env_args=(env -u FACTORY_PROJECT -u FACTORY_TARGET_REPO "FACTORY_JOB=$job")
+# job's or project's values, or the variables a Claude Code session sets for its children (if the server or this
+# script was started from inside one). Those would make the foreman a nested session, or point its messaging at
+# the other session, so they are removed. The developer's own CLAUDE_CODE_* settings are kept.
+env_args=(env -u FACTORY_PROJECT -u FACTORY_TARGET_REPO)
+for name in CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION \
+    CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET \
+    CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXECPATH CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS CLAUDE_PID CLAUDE_EFFORT; do
+  env_args+=(-u "$name")
+done
+env_args+=("FACTORY_JOB=$job")
 dir_args=()
 if [ "$(field Type)" != improve ]; then
   repo="$(field 'Project path')"
@@ -79,13 +87,16 @@ esac
 cmd=("${env_args[@]}" claude --agent foreman "${id_args[@]}" --settings .claude/factory-settings.json
      --append-system-prompt-file .claude/skills/factory-rules/SKILL.md "${dir_args[@]}" "$prompt")
 
+# The window opens on a placeholder that waits on its terminal, gets remain-on-exit (so a crash stays readable and
+# shows as a dead pane, even one at start-up), and only then is respawned with the foreman's command.
+placeholder=(cat)
 if tmux has-session -t "=$session" 2>/dev/null; then
-  wid="$(tmux new-window -d -t "=$session:" -n "$job" -c "$here" -P -F '#{window_id}' -- "${cmd[@]}")"
+  wid="$(tmux new-window -d -t "=$session:" -n "$job" -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}")"
 else
-  wid="$(tmux new-session -d -s "$session" -n "$job" -c "$here" -P -F '#{window_id}' -- "${cmd[@]}")"
+  wid="$(tmux new-session -d -s "$session" -n "$job" -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}")"
 fi
-# Keep the window when Claude exits, so a crash stays readable and shows as a dead pane.
-tmux set-option -w -t "$wid" remain-on-exit on >/dev/null 2>&1 || true
+tmux set-option -w -t "$wid" remain-on-exit on
+tmux respawn-window -k -t "$wid" -c "$here" -- "${cmd[@]}"
 
 printf 'window=%s\nsession_id=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$(date '+%Y-%m-%d %H:%M')" "$mode" \
   > "$record.tmp"

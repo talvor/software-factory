@@ -11,6 +11,11 @@ import json, os, re, shutil, subprocess, sys, tempfile, traceback
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 JOB, IMPROVE = "20261211-thing", "20261211-improve-rules"
 STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+# Variables a running Claude Code session sets for its children; a foreman must not inherit them.
+NESTING = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+           "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
+           "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+           "CLAUDE_PID", "CLAUDE_EFFORT"]
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 NOTIFY = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FOREMAN_TEST/notifications\"\n"
@@ -18,7 +23,7 @@ CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 out = os.environ["FOREMAN_TEST"]
 n = len([f for f in os.listdir(out) if f.startswith("claude-")])
-env = {k: v for k, v in os.environ.items() if k.startswith("FACTORY_")}
+env = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "CLAUDE"))}
 json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env}, open(os.path.join(out, f"claude-{n}.json"), "w"))
 """
 # A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}.
@@ -46,11 +51,11 @@ def session_of(target):
 def save():
     json.dump(state, open(path, "w"))
 def open_window(session, name, cwd):
+    # The window's first command is recorded, not run: start-foreman opens a placeholder, then respawns the window.
     wid = "@%d" % (len(state["windows"]) + 1)
-    state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {}})
+    state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {},
+                             "first": command})
     save()
-    if command:
-        subprocess.run(command, cwd=cwd)
     if "-P" in opts:
         print(wid)
 if verb == "has-session":
@@ -77,6 +82,13 @@ elif verb == "kill-window":
     target = opts["-t"]
     state["windows"] = [w for w in state["windows"] if w["id"] != target]
     save()
+elif verb == "respawn-window":
+    for w in state["windows"]:
+        if w["id"] == opts["-t"]:
+            w["options_at_respawn"] = dict(w["options"])
+            w["respawned"] = command
+    save()
+    subprocess.run(command, cwd=opts.get("-c", "."))
 elif verb == "set-option":
     target = opts["-t"]
     for w in state["windows"]:
@@ -140,6 +152,8 @@ class Factory:
                 os.symlink(found, os.path.join(tools, tool))
         self.env.update(PATH=bins + os.pathsep + tools, FOREMAN_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
                         FACTORY_PROJECT="/stale/project", FACTORY_JOB="stale-job")
+        # As if the tmux server (or this script) was started from inside a Claude Code session.
+        self.env.update({name: "1" for name in NESTING}, CLAUDE_CODE_USE_BEDROCK="1")
 
     def run(self, script, *args):
         return subprocess.run([os.path.join(self.root, "bin", script), *args], cwd=self.base, env=self.env,
@@ -253,6 +267,8 @@ def test_start(base):
     report(bool(created) and "-d" in created[0], "the session is created detached", str(created))
     windows = [w for w in tmux["windows"] if w["session"] == "factory"]
     report([w["name"] for w in windows] == [JOB], "it opens one window named by the job id", str(windows))
+    report(bool(windows) and windows[0].get("options_at_respawn", {}).get("remain-on-exit") == "on",
+           "remain-on-exit is on before the foreman's command starts, so a quick exit leaves a dead pane", str(windows))
     runs = f.claude_runs()
     report(len(runs) == 1, "it runs claude once", str(runs))
     if not runs:
@@ -270,6 +286,10 @@ def test_start(base):
     report(not any(a.startswith(("--permission-mode", "--dangerously", "--allowedTools", "--allowed-tools"))
                    for a in args), "no permission flags: the same mode and lists as today", str(args))
     report(run["env"].get("FACTORY_JOB") == JOB, "FACTORY_JOB is the job id", str(run["env"]))
+    report(not set(NESTING) & set(run["env"]), "the calling Claude session's variables are not passed on (no nesting)",
+           str(sorted(set(NESTING) & set(run["env"]))))
+    report(run["env"].get("CLAUDE_CODE_USE_BEDROCK") == "1", "the developer's own Claude Code settings are passed on",
+           str(run["env"]))
     report(run["env"].get("FACTORY_PROJECT") == f.project, "FACTORY_PROJECT is the job's project", str(run["env"]))
     record = session_of(f)
     report(record.get("window") == f"factory:{JOB}" and record.get("session_id") == flag(args, "--session-id")

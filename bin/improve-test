@@ -13,6 +13,9 @@ VENDORED = "---\nname: factory-vocab\ndescription: For factory agents. Words.\n-
 WORKFLOW = "---\nname: feature\ndescription: Runs a feature.\n---\n\nStep one.\n"
 RULES = ("---\nname: factory-rules\ndescription: For factory agents. House rules.\n---\n\n# House rules\n\n"
          "## Jobs\n\nOne project per job.\n\n## Guardrails (always apply)\n\nNever merge.\n\n## Output style\n\nBe plain.\n")
+FOREMAN = ("---\nname: foreman\ndescription: Runs a job.\ntools: Read\nmodel: inherit\n---\n\nYou run one job.\n\n"
+           "## Talking to the developer\n\nUse decision pages.\n\n## Pipelines\n\nRun the stages.\n\n"
+           "## Assessment\n\nAssess every job.\n\n## Hard rules\n\nYou never push.\n")
 
 def run(repo, *cmd, check=True):
     done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -34,6 +37,7 @@ def build():
     write(repo, "claude-config/skills/factory-rules/SKILL.md", RULES)
     write(repo, "claude-config/agents/helper.md", AGENT.format(extra="skills:\n  - factory-vocab\n"))
     write(repo, "claude-config/agents/other.md", AGENT.format(extra=""))
+    write(repo, "claude-config/agents/foreman.md", FOREMAN)
     write(repo, "claude-config/skills/factory-vocab/SKILL.md", VENDORED)
     write(repo, "claude-config/skills/feature/SKILL.md", WORKFLOW)
     run(repo, "git", "init", "-q", "-b", "main")
@@ -68,6 +72,7 @@ helper = "claude-config/agents/helper.md"
 other = "claude-config/agents/other.md"
 vendored = "claude-config/skills/factory-vocab/SKILL.md"
 rules = "claude-config/skills/factory-rules/SKILL.md"
+foreman = "claude-config/agents/foreman.md"
 cases = [
     ("skill added to an agent", edit(other, "model: inherit\n", "model: inherit\nskills:\n  - factory-vocab\n"), 1, "skill list"),
     ("skill removed from an agent", edit(helper, "skills:\n  - factory-vocab\n", ""), 1, "skill list"),
@@ -83,6 +88,11 @@ cases = [
     ("factory-rules frontmatter edited", edit(rules, "House rules.", "House rules, loosely."), 1, "frontmatter"),
     ("CLAUDE.md edited (no longer holds the factory rules)", edit("CLAUDE.md", "Be plain.", "Be plain and short."), 1, "only edits to existing instruction files"),
     ("workflow skill edited", edit("claude-config/skills/feature/SKILL.md", "Step one.", "Step one, then two."), 0, "OK"),
+    ("foreman pipelines edited", edit(foreman, "Run the stages.", "Run the stages in order."), 0, "OK"),
+    ("foreman hard rules edited", edit(foreman, "You never push.", "Push when green."), 1, "section 'Hard rules' is locked"),
+    ("foreman assessment edited", edit(foreman, "Assess every job.", "Assess some jobs."), 1, "section 'Assessment' is locked"),
+    ("foreman talking to the developer edited", edit(foreman, "Use decision pages.", "Ask in the terminal."), 1,
+     "section 'Talking to the developer' is locked"),
 ]
 
 failed = 0

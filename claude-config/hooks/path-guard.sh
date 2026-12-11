@@ -34,6 +34,9 @@ path="$(printf '%s' "$input" \
 
 factory="${CLAUDE_PROJECT_DIR:-$(pwd)}"
 case "/$path/" in */../*) echo "path-guard: paths containing '..' are not allowed" >&2; exit 2 ;; esac
+# Paths are compared as strings, so only one spelling of each path may pass: no '.' segments and no '//'.
+case "/$path/" in */./*) echo "path-guard: paths containing a '.' segment are not allowed; write the plain path" >&2; exit 2 ;; esac
+case "$path/" in *//*) echo "path-guard: paths containing '//' are not allowed; write the plain path" >&2; exit 2 ;; esac
 
 # True if the path is in the job folders this caller may write: all of jobs/, or only jobs/$FACTORY_JOB/ (less
 # the files other writers own) when FACTORY_JOB is set. An unsafe FACTORY_JOB allows no job folder.

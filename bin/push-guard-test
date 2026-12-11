@@ -78,6 +78,42 @@ BY_AGENT = [
     (0, "git status", "foreman", JOB),
     (0, "git commit -m 'x'", UNSET, None),
     (0, 'git commit -m "git push origin main"', "orchestrator", None),
+    (0, "grep -rn push src/", "implementer", JOB),
+    (0, "git log --oneline -- docs/push.md", "foreman", JOB),
+]
+
+# However a push is spelled, it is recognised. Each is blocked for the foreman and for pr-shepherd (FACTORY_JOB=JOB):
+# for pr-shepherd only the plain `git [-C <path>] push [-u] origin factory/<job>` passes.
+SPELLINGS = [
+    f"command git push origin factory/{JOB}",
+    "command git push origin main",
+    "/usr/bin/git push origin main",
+    f"/usr/bin/git push origin factory/{JOB}",
+    "time git push origin main",
+    "exec git push origin main",
+    "! git push origin main",
+    "{ git push origin main; }",
+    "if git push origin main; then :; fi",
+    "while git push origin main; do :; done",
+    '"git" push origin main',
+    "'git' push origin main",
+    'git "push" origin main',
+    "git pu''sh origin main",
+    "git p\\ush origin main",
+    "git -P push origin main",
+    f"git -P push origin factory/{JOB}",
+    "git --git-dir .git push origin main",
+    f"git --git-dir .git push origin factory/{JOB}",
+    "git --no-pager push origin main",
+    "g=git; $g push origin main",
+    "eval git push origin main",
+    "nohup git push origin main",
+    "echo $(git push origin main)",
+    "echo `git push origin main`",
+    "sudo git push origin main",
+    "git push origin main 2>&1",
+    "git\tpush origin main",
+    "git 'push' origin main 'unbalanced",
 ]
 
 failed = 0
@@ -113,6 +149,9 @@ for command in BLOCK:
     case(2, command)
 for want, command, agent, job in BY_AGENT:
     case(want, command, agent, job)
+for command in SPELLINGS:
+    for agent in ("foreman", "pr-shepherd"):
+        case(2, command, agent, JOB)
 print(f"push-guard-test: {'FAILED' if failed else 'OK'} ({len(ALLOW)} allowed, {len(BLOCK)} blocked, "
-      f"{len(BY_AGENT)} by agent)")
+      f"{len(BY_AGENT)} by agent, {len(SPELLINGS)} spellings x 2)")
 sys.exit(1 if failed else 0)

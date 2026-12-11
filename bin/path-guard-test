@@ -36,6 +36,17 @@ CASES = [
     ("foreman with no FACTORY_JOB writes metrics/", "factory", "foreman", None, f"{F}/metrics/x.csv", 2),
     ("foreman with an unsafe FACTORY_JOB", "factory", "foreman", "..", f"{F}/jobs/../x", 2),
     ("foreman with FACTORY_JOB '.' writes jobs/", "factory", "foreman", ".", f"{F}/jobs/./x.md", 2),
+    # Non-canonical spellings ('.' segments, '//') are refused, so a channel file can't be reached another way.
+    ("foreman writes foreman.state through a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/./foreman.state", 2),
+    ("foreman writes foreman.state through '//'", "factory", "foreman", J, f"{F}/jobs/{J}//foreman.state", 2),
+    ("foreman writes instructions.md through a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/./instructions.md", 2),
+    ("foreman writes foreman.session through '//'", "factory", "foreman", J, f"{F}/jobs/{J}//foreman.session", 2),
+    ("foreman writes a relative ./ path to foreman.state", "factory", "foreman", J, f"jobs/{J}/./foreman.state", 2),
+    ("foreman writes a path ending in '/.'", "factory", "foreman", J, f"{F}/jobs/{J}/.", 2),
+    ("implementer writes foreman.state through a '.' segment", "code", "implementer", J, f"{F}/jobs/{J}/./foreman.state", 2),
+    ("implementer writes instructions.md through '//'", "code", "implementer", J, f"{F}/jobs/{J}//instructions.md", 2),
+    ("orchestrator writes a job folder through '//'", "factory", "orchestrator", None, f"{F}/jobs//{K}/job.md", 2),
+    ("a dot file is not a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/.notes.md", 0),
     # A missing agent_type is restricted: a foreman's resumed session reports none.
     ("no agent_type, FACTORY_JOB set, own job folder", "factory", UNSET, J, f"{F}/jobs/{J}/stack.md", 0),
     ("no agent_type, FACTORY_JOB set, instructions.md", "factory", UNSET, J, f"{F}/jobs/{J}/instructions.md", 2),

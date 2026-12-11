@@ -414,6 +414,11 @@ CASES2 = [
          [line("WARN foreman-state: foreman.state says stage 'review' but the last Log row's stage is 'build'")],
          session=SESSION, state="stage=review\n", log=[FSTACK, IMPL]),
     case("a missing foreman.state warns", [count("WARN foreman-state", 1)], session=SESSION, log=[FSTACK, IMPL]),
+    case("a finished foreman's stage is not compared (the dispatcher logs after it)", [count("WARN foreman-state", 0)],
+         session=SESSION, state="stage=assessment\nwaiting=\nwaiting_since=\nfinished=gate-answered\n",
+         log=[FSTACK, IMPL, ASSESS, DISPATCH_CLEANUP]),
+    case("an empty finished is not finished", [count("WARN foreman-state", 1)], session=SESSION,
+         state="stage=review\nfinished=\n", log=[FSTACK, IMPL]),
 ]
 
 
