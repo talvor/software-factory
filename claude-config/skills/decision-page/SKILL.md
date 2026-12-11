@@ -5,7 +5,7 @@ description: Present a question the developer must answer, or a document the dev
 
 # Decision pages with Lavish
 
-Only the orchestrator does this. Run every command as `bin/lavish` from the factory root, never `npx lavish-axi` directly. Where Lavish output suggests a `lavish-axi ...` command, run it as `bin/lavish ...`.
+Only the agent that talks to the developer does this: a job's foreman, or the orchestrator. Run every command as `bin/lavish` from the factory root, never `npx lavish-axi` directly. Where Lavish output suggests a `lavish-axi ...` command, run it as `bin/lavish ...`.
 
 ## 1. Get current guidance
 
@@ -32,7 +32,7 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 
 1. `bin/lavish <page.html>`
 2. Tell the developer in one or two lines what is waiting for them.
-3. `bin/lavish poll <page.html>` with the Bash tool's `run_in_background: true`, so you are notified when feedback arrives. In a non-interactive (`-p`) session, run it in the foreground and re-run it if it times out.
+3. `bin/lavish poll <page.html>` with the Bash tool's `run_in_background: true`, so you are notified when feedback arrives. A foreman always runs in an interactive session, so this applies to it as written. For the orchestrator only: in a non-interactive (`-p`) session, run it in the foreground and re-run it if it times out.
 
 ## 4. Act on the response
 
@@ -40,7 +40,7 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 - If the developer asks for changes, have the owning agent make them, update the page, and reply and wait again with `bin/lavish poll <page.html> --agent-reply "..."`.
 - When no further feedback is needed, close the loop with `bin/lavish reply <page.html> --agent-reply "..."`.
 - Silence, a closed or disconnected window, or an ended session without an answer is **not** approval. Don't reopen an ended session uninvited. Stop and say what is still open.
-- Approving a page never lifts a guardrail: you still don't merge or deploy, and the orchestrator never pushes. Only pr-shepherd's PR and CI stage pushes, and the guardrails limit it.
+- Approving a page never lifts a guardrail: you still don't merge or deploy, and neither the foreman nor the orchestrator ever pushes. Only pr-shepherd's PR and CI stage pushes, and the guardrails limit it.
 
 ## If Lavish doesn't work
 

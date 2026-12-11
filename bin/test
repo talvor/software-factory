@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, factory-check-test, factory-test, skill-check-test and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, skill-check-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -35,8 +35,11 @@ step assess-test python3 -I -B "$root/bin/assess-test"
 step job-open-test python3 -I -B "$root/bin/job-open-test.py"
 step push-guard-test python3 -I -B "$root/bin/push-guard-test"
 step push-guard-ci-test python3 -I -B "$root/bin/push-guard-ci-test.py"
+step path-guard-test python3 -I -B "$root/bin/path-guard-test"
+step observe-event-test python3 -I -B "$root/bin/observe-event-test"
 step factory-check-test python3 -I -B "$root/bin/factory-check-test"
 step factory-test python3 -I -B "$root/bin/factory-test"
+step foreman-test python3 -I -B "$root/bin/foreman-test"
 step skill-check-test python3 -I -B "$root/bin/skill-check-test"
 step syntax syntax
 

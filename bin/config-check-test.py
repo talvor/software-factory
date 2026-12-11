@@ -5,7 +5,8 @@ usage: config-check-test.py        exit 1 if any case fails
 Shows that the pr-shepherd agent is a real, listed agent, that only pr-shepherd (and nobody else) is allowed
 to push, and that breaking any part of that rule makes config-check fail. It also shows that every agent
 loads the factory-rules skill and that settings.json stays plain (no default agent, no hooks), so a plain
-session in the factory folder is an ordinary one. Each case copies bin/, claude-config/
+session in the factory folder is an ordinary one, and that the foreman holds the orchestrator's roster and push
+rules. Each case copies bin/, claude-config/
 and CLAUDE.md into a temporary root, changes one thing, runs the copy and checks the
 exit status and the FAIL kinds it prints. A few cases read the real repo's text for literals the rules name
 (the guardrail in the factory-rules skill, the verdict lines, the glossary term). Writes only to a temporary directory."""
@@ -14,6 +15,7 @@ import ast, json, os, re, shutil, subprocess, sys, tempfile
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENT = os.path.join("claude-config", "agents", "pr-shepherd.md")
 ORCH = os.path.join("claude-config", "agents", "orchestrator.md")
+FOREMAN = os.path.join("claude-config", "agents", "foreman.md")
 IMPL = os.path.join("claude-config", "agents", "implementer.md")
 SETTINGS = os.path.join("claude-config", "settings.json")
 FACTORY_SETTINGS = os.path.join("claude-config", "factory-settings.json")
@@ -250,8 +252,9 @@ hooks = factory_settings.get("hooks") or {}
 for event in ("PostToolUseFailure", "PermissionDenied", "SubagentStop"):
     report(f"observe-event\\\" {event}" in json.dumps(hooks.get(event)),
            f"slice1-4 factory-settings.json runs observe-event on {event}", json.dumps(hooks.get(event))[:200])
-report(set(hooks) == {"PostToolUseFailure", "PermissionDenied", "SubagentStop"},
-       "slice1-4 factory-settings.json has no other hooks (push-guard lives in frontmatter)", str(sorted(hooks)))
+report(set(hooks) == {"PostToolUseFailure", "PermissionDenied", "SubagentStop", "Notification"},
+       "slice1-4/slice2-9 factory-settings.json has no other hooks than observe-event's and the Notification hook "
+       "(push-guard lives in frontmatter)", str(sorted(hooks)))
 report(factory_settings.get("crossSessionInbound") == "accept", "slice1-4 factory-settings.json accepts cross-session messages")
 
 # --- slice 1 criteria 1 and 2: the house rules moved verbatim from CLAUDE.md to the factory-rules skill
@@ -303,6 +306,46 @@ report("pr-shepherd" in read_repo("README.md"), "35 README mentions pr-shepherd"
 for skill in ("feature", "fix-bug"):
     report("pr-shepherd" in read_repo(os.path.join("claude-config", "skills", skill, "SKILL.md")),
            f"35 {skill} skill mentions pr-shepherd")
+
+# --- slice 2 criteria 1 and 11: the foreman
+try:
+    foreman = read_repo(FOREMAN)
+except OSError:
+    foreman = ""
+report(bool(foreman), "slice2-1 claude-config/agents/foreman.md exists")
+fields = frontmatter_fields(foreman)
+report(fields.get("name", "").strip() == "foreman", "slice2-1 its name is foreman", fields.get("name", ""))
+orch_tools = frontmatter_fields(orch).get("tools", "")
+foreman_tools = fields.get("tools", "")
+report(re.search(r"Agent\([^)]*\)", foreman_tools) is not None
+       and re.search(r"Agent\([^)]*\)", foreman_tools).group(0) == re.search(r"Agent\([^)]*\)", orch_tools).group(0),
+       "slice2-1 the foreman's Agent(...) list is the orchestrator's", foreman_tools)
+report({t.strip() for t in re.sub(r"Agent\([^)]*\)", "Agent", foreman_tools).split(",")}
+       == {t.strip() for t in re.sub(r"Agent\([^)]*\)", "Agent", orch_tools).split(",")} | {"SendMessage"},
+       "slice2-1 the foreman's tools are the orchestrator's plus SendMessage", foreman_tools)
+report(re.search(r"path-guard\.sh\"?\s+factory\s+foreman", foreman) is not None,
+       "slice2-1 the foreman's frontmatter runs path-guard in mode factory")
+report("push-guard.sh" in foreman.split("---")[1] if foreman.startswith("---") else False,
+       "slice2-1 the foreman's frontmatter runs push-guard")
+report(re.search(r"^skills:\s*\n\s+- factory-rules", foreman, re.M) is not None, "slice2-1 the foreman lists factory-rules")
+for literal in ("bin/foreman-state", "SendMessage", "instructions.md", "follow-up.md", "jobs/_dispatcher/session",
+                "recovery", "finished"):
+    report(literal in foreman, f"slice2-5 foreman.md names {literal}")
+report("bin/new-job" not in foreman or re.search(r"never (?:open|run)[^.\n]*bin/new-job|bin/new-job[^.\n]*never", foreman, re.I),
+       "slice2-1 the foreman never opens a job")
+
+scenario("slice2-11 roster-unlisted: pr-shepherd missing from the foreman's Agent(...) list",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: re.sub(r"(Agent\([^)]*?),\s*pr-shepherd\b", r"\1", t, count=1)),
+         kinds={"roster-unlisted"}, where="foreman", mention="pr-shepherd")
+scenario("slice2-11 push-rule: the foreman's push text removed", lambda tmp: edit(tmp, FOREMAN, strip_word(r"\bpush\w*")),
+         kinds={"push-rule"}, where="foreman")
+scenario("slice2-11 push-rule: the foreman carries a git push command",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t + "\nRun `git push origin factory/x` yourself.\n"),
+         kinds={"push-rule"}, where="foreman")
+scenario("slice2-11 push-guard: the push-guard hook removed from the foreman's frontmatter",
+         drop_push_guard(FOREMAN), kinds={"push-guard"}, where="foreman")
+scenario("slice2-11 factory-rules: the foreman without factory-rules fails",
+         drop_factory_rules(FOREMAN), kinds={"factory-rules"}, where="foreman")
 
 print(f"config-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)

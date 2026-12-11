@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Test the path guard hook's factory mode and its job-folder rule.
+usage: path-guard-test        exit 1 if any case fails
+
+Feeds claude-config/hooks/path-guard.sh the JSON a PreToolUse hook receives, with CLAUDE_PROJECT_DIR set to a
+made-up factory root, and checks the exit code (0 allows, 2 blocks). The made-up root has no bin/, so a block
+logs nothing. Writes nothing."""
+import json, os, subprocess, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+GUARD = os.path.join(root, "claude-config", "hooks", "path-guard.sh")
+F = "/nonexistent/factory"
+J, K = "20261211-mine", "20261211-other"
+WT = f"{F}/worktrees/proj/{J}"
+UNSET = object()  # no agent_type field in the payload
+
+# (description, mode, agent_type, FACTORY_JOB or None, path, expected exit)
+CASES = [
+    # A foreman writes only in its own job folder and metrics/, and never the channel files it doesn't own.
+    ("foreman writes its own job folder", "factory", "foreman", J, f"{F}/jobs/{J}/stack.md", 0),
+    ("foreman writes a decision page in its job folder", "factory", "foreman", J, f"{F}/jobs/{J}/review/03-gate.html", 0),
+    ("foreman writes job.md", "factory", "foreman", J, f"{F}/jobs/{J}/job.md", 0),
+    ("foreman writes follow-up.md", "factory", "foreman", J, f"{F}/jobs/{J}/follow-up.md", 0),
+    ("foreman writes metrics/", "factory", "foreman", J, f"{F}/metrics/evaluations.csv", 0),
+    ("foreman writes its job folder by a relative path", "factory", "foreman", J, f"jobs/{J}/plan.md", 0),
+    ("foreman writes another job's folder", "factory", "foreman", J, f"{F}/jobs/{K}/stack.md", 2),
+    ("foreman writes a job folder whose name starts with its own", "factory", "foreman", J, f"{F}/jobs/{J}-x/stack.md", 2),
+    ("foreman writes jobs/_intake/", "factory", "foreman", J, f"{F}/jobs/_intake/page.html", 2),
+    ("foreman writes the dispatcher's session file", "factory", "foreman", J, f"{F}/jobs/_dispatcher/session", 2),
+    ("foreman writes instructions.md", "factory", "foreman", J, f"{F}/jobs/{J}/instructions.md", 2),
+    ("foreman writes foreman.session", "factory", "foreman", J, f"{F}/jobs/{J}/foreman.session", 2),
+    ("foreman writes foreman.state", "factory", "foreman", J, f"{F}/jobs/{J}/foreman.state", 2),
+    ("foreman writes code in the worktree", "factory", "foreman", J, f"{WT}/src/app.py", 2),
+    ("foreman writes the factory's instructions", "factory", "foreman", J, f"{F}/claude-config/agents/foreman.md", 2),
+    ("foreman with no FACTORY_JOB writes a job folder", "factory", "foreman", None, f"{F}/jobs/{J}/stack.md", 2),
+    ("foreman with no FACTORY_JOB writes metrics/", "factory", "foreman", None, f"{F}/metrics/x.csv", 2),
+    ("foreman with an unsafe FACTORY_JOB", "factory", "foreman", "..", f"{F}/jobs/../x", 2),
+    ("foreman with FACTORY_JOB '.' writes jobs/", "factory", "foreman", ".", f"{F}/jobs/./x.md", 2),
+    # Non-canonical spellings ('.' segments, '//') are refused, so a channel file can't be reached another way.
+    ("foreman writes foreman.state through a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/./foreman.state", 2),
+    ("foreman writes foreman.state through '//'", "factory", "foreman", J, f"{F}/jobs/{J}//foreman.state", 2),
+    ("foreman writes instructions.md through a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/./instructions.md", 2),
+    ("foreman writes foreman.session through '//'", "factory", "foreman", J, f"{F}/jobs/{J}//foreman.session", 2),
+    ("foreman writes a relative ./ path to foreman.state", "factory", "foreman", J, f"jobs/{J}/./foreman.state", 2),
+    ("foreman writes a path ending in '/.'", "factory", "foreman", J, f"{F}/jobs/{J}/.", 2),
+    ("implementer writes foreman.state through a '.' segment", "code", "implementer", J, f"{F}/jobs/{J}/./foreman.state", 2),
+    ("implementer writes instructions.md through '//'", "code", "implementer", J, f"{F}/jobs/{J}//instructions.md", 2),
+    ("orchestrator writes a job folder through '//'", "factory", "orchestrator", None, f"{F}/jobs//{K}/job.md", 2),
+    ("a dot file is not a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/.notes.md", 0),
+    # A missing agent_type is restricted: a foreman's resumed session reports none.
+    ("no agent_type, FACTORY_JOB set, own job folder", "factory", UNSET, J, f"{F}/jobs/{J}/stack.md", 0),
+    ("no agent_type, FACTORY_JOB set, instructions.md", "factory", UNSET, J, f"{F}/jobs/{J}/instructions.md", 2),
+    ("no agent_type, FACTORY_JOB set, another job", "factory", UNSET, J, f"{F}/jobs/{K}/stack.md", 2),
+    ("empty agent_type, FACTORY_JOB set, foreman.state", "factory", "", J, f"{F}/jobs/{J}/foreman.state", 2),
+    ("no agent_type, no FACTORY_JOB, worktree code", "factory", UNSET, None, f"{WT}/src/app.py", 2),
+    ("no agent_type, no FACTORY_JOB, a job folder", "factory", UNSET, None, f"{F}/jobs/{K}/job.md", 0),
+    ("no agent_type, no FACTORY_JOB, metrics/", "factory", UNSET, None, f"{F}/metrics/x.csv", 0),
+    # The orchestrator's rule is unchanged: jobs/ and metrics/.
+    ("orchestrator writes any job folder", "factory", "orchestrator", None, f"{F}/jobs/{K}/job.md", 0),
+    ("orchestrator writes metrics/", "factory", "orchestrator", None, f"{F}/metrics/x.csv", 0),
+    ("orchestrator writes worktree code", "factory", "orchestrator", None, f"{WT}/src/app.py", 2),
+    # The dispatcher is a restricted caller. Its write rules come with the dispatcher, so until then it writes nothing.
+    ("dispatcher writes a job folder", "factory", "dispatcher", None, f"{F}/jobs/{J}/job.md", 2),
+    ("dispatcher writes worktree code", "factory", "dispatcher", None, f"{WT}/src/app.py", 2),
+    # Any other agent_type is a specialist, left to its own hook.
+    ("specialist under the foreman's factory hook", "factory", "implementer", J, f"{WT}/src/app.py", 0),
+    ("specialist named like nothing known", "factory", "probe", J, f"{F}/anything", 0),
+    # Specialists' own hooks: "any agent may write in jobs/" becomes jobs/$FACTORY_JOB/ when it is set.
+    ("implementer writes its job folder", "code", "implementer", J, f"{F}/jobs/{J}/build-notes.md", 0),
+    ("implementer writes another job's folder", "code", "implementer", J, f"{F}/jobs/{K}/build-notes.md", 2),
+    ("implementer writes instructions.md", "code", "implementer", J, f"{F}/jobs/{J}/instructions.md", 2),
+    ("implementer, no FACTORY_JOB, any job folder", "code", "implementer", None, f"{F}/jobs/{K}/build-notes.md", 0),
+    ("implementer writes worktree code", "code", "implementer", J, f"{WT}/src/app.py", 0),
+    ("test-writer writes its job folder", "tests", "test-writer", J, f"{F}/jobs/{J}/tests.md", 0),
+    ("test-writer writes another job's folder", "tests", "test-writer", J, f"{F}/jobs/{K}/tests.md", 2),
+    ("improver writes its job folder", "instructions", "improver", J, f"{F}/jobs/{J}/proposal.md", 0),
+    ("improver writes another job's folder", "instructions", "improver", J, f"{F}/jobs/{K}/proposal.md", 2),
+]
+
+failed = 0
+
+
+def exit_code(mode, agent, job, path):
+    payload = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}}
+    if agent is not UNSET:
+        payload["agent_type"] = agent
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+    env["CLAUDE_PROJECT_DIR"] = F
+    if job is not None:
+        env["FACTORY_JOB"] = job
+    done = subprocess.run(["bash", GUARD, mode, "agent"], input=json.dumps(payload), capture_output=True,
+                          text=True, env=env, cwd="/")
+    return done.returncode
+
+
+if not os.path.isfile(GUARD):
+    sys.exit(f"path-guard-test: {GUARD} does not exist")
+for name, mode, agent, job, path, want in CASES:
+    got = exit_code(mode, agent, job, path)
+    ok = got == want
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {name}" + ("" if ok else f" (exit {got})"))
+print(f"path-guard-test: {'FAILED' if failed else 'OK'} ({len(CASES)} cases)")
+sys.exit(1 if failed else 0)
