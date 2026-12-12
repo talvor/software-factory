@@ -284,8 +284,8 @@ scenario("slice1-4 hook-script: a factory-settings.json hook that runs a missing
          lambda tmp: os.remove(os.path.join(tmp, "bin", "observe-event")), kinds={"hook-script"}, where="factory-settings")
 
 settings = json.loads(read_repo(SETTINGS))
-report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "deny"},
-       "slice1-3 settings.json holds only the permission ask and deny lists", str(sorted(settings)))
+report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "allow", "deny"},
+       "slice1-3 settings.json holds only the permission ask, allow and deny lists", str(sorted(settings)))
 try:
     factory_settings = json.loads(read_repo(FACTORY_SETTINGS))
 except (OSError, ValueError) as error:
