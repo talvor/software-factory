@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""How many foremen may run at once, and which queued jobs start next. The dispatcher asks; it never counts itself.
+usage: slots limit          the limit on unfinished foremen (the one setting, LIMIT below)
+       slots running        the ids of jobs with an unfinished foreman, one per line
+       slots check <id>     "start", or "queue: <reason>", for a job just opened (no foreman yet)
+       slots next           the ids of queued jobs to start now, oldest first (one per line)
+
+A foreman counts from `bin/start-foreman` until it sets `finished` in foreman.state: a dead or stalled foreman keeps
+its slot until it is resumed, restarted or stopped. There is no limit per project or job type. A project marked
+exclusive in projects.tsv (third column, set by `bin/project exclusive`) has at most one unfinished foreman.
+Queued jobs (job.md Status `queued`, no foreman.session) start oldest first by Opened time, then by job id; a job
+that cannot start (exclusive project busy) is skipped and later jobs may start. Reads job folders and projects.tsv;
+writes nothing."""
+import os, re, sys
+
+LIMIT = 3  # the one setting: foremen that may be unfinished at once
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # same set as bin/jobs: a closed job holds no slot
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def read(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+
+def field(text, name):
+    found = re.search(rf"^- \*\*{re.escape(name)}:\*\* ?(.*)$", text, re.M)
+    return found.group(1).strip() if found else ""
+
+
+def exclusive_projects():
+    names = set()
+    for line in read(os.path.join(root, "projects.tsv")).splitlines():
+        columns = line.split("\t")
+        if len(columns) >= 3 and columns[2].strip() == "exclusive" and columns[0].strip():
+            names.add(columns[0].strip())
+    return names
+
+
+def jobs():
+    """[{id, project, status, opened, foreman, unfinished}] for every job folder with a job.md."""
+    found, base = [], os.path.join(root, "jobs")
+    for job_id in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        text = read(os.path.join(base, job_id, "job.md"))
+        if job_id.startswith(("_", ".")) or not text:
+            continue
+        closed = (field(text, "Status").split() or [""])[0] in CLOSED
+        has_foreman = os.path.isfile(os.path.join(base, job_id, "foreman.session"))
+        state = dict(line.split("=", 1) for line in read(os.path.join(base, job_id, "foreman.state")).splitlines()
+                     if "=" in line)
+        found.append({"id": job_id, "project": field(text, "Project") if field(text, "Type") != "improve" else "",
+                      "status": field(text, "Status"), "opened": field(text, "Opened"), "foreman": has_foreman,
+                      "unfinished": has_foreman and not closed and not state.get("finished", "").strip()})
+    return found
+
+
+def plan(extra=None):
+    """Simulate starting queued jobs (and `extra`, a just-opened id) oldest first. Returns (started ids, reasons)."""
+    everything, exclusive = jobs(), exclusive_projects()
+    busy = [j for j in everything if j["unfinished"]]
+    count, busy_projects = len(busy), {j["project"] for j in busy if j["project"]}
+    candidates = [j for j in everything if not j["foreman"] and (j["status"] == "queued" or j["id"] == extra)]
+    started, reasons = [], {}
+    for job in sorted(candidates, key=lambda j: (j["opened"], j["id"])):
+        if count >= LIMIT:
+            reasons[job["id"]] = f"queue: {count} of {LIMIT} foremen unfinished"
+        elif job["project"] in exclusive and job["project"] in busy_projects:
+            reasons[job["id"]] = f"queue: project {job['project']} is exclusive and has a foreman running"
+        else:
+            started.append(job["id"])
+            count += 1
+            if job["project"] in exclusive:
+                busy_projects.add(job["project"])
+    return started, reasons
+
+
+def main(argv):
+    if argv == ["limit"]:
+        print(LIMIT)
+    elif argv == ["running"]:
+        print("\n".join(j["id"] for j in jobs() if j["unfinished"]))
+    elif argv == ["next"]:
+        print("\n".join(plan()[0]))
+    elif len(argv) == 2 and argv[0] == "check":
+        job_id = argv[1]
+        match = [j for j in jobs() if j["id"] == job_id] if ID.fullmatch(job_id) and ".." not in job_id else []
+        if not match or match[0]["foreman"]:
+            sys.exit(f"slots: '{job_id}' is not an open job without a foreman")
+        started, reasons = plan(job_id)
+        print("start" if job_id in started else reasons[job_id])
+    else:
+        print("usage: slots limit | running | check <job-id> | next", file=sys.stderr)
+        sys.exit(2)
+
+
+main(sys.argv[1:])

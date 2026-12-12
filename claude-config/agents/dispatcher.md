@@ -50,7 +50,8 @@ Between those, a nudge prints only its one line. `bin/jobs` works out dead and s
 
 1. Run `bin/jobs` and show it.
 2. **Catch-up:** for every job whose `foreman.state` has a non-empty `finished=` and whose `job.md` Log has no `handover` row, do the **Handover** below. Find them with `grep -l '^finished=.' jobs/*/foreman.state`, then check each `job.md`.
-3. Print one line per action, for example `20261211-invite-link: handed over (gate-answered); window closed`.
+3. **Start queued jobs** as in **Slots and the queue**: handovers may have freed slots, and jobs queued before a restart still wait.
+4. Print one line per action, for example `20261211-invite-link: handed over (gate-answered); window closed`.
 
 When your context fills, Claude Code compacts it on its own: everything you need is in files, which you reread on every nudge and request. For a clean slate the developer types /exit and runs `bin/factory`.
 
@@ -63,9 +64,22 @@ When your context fills, Claude Code compacts it on its own: everything you need
    - `bin/improve start <slug>` for an improvement.
 
    If it fails, report the error and stop. Never create a job folder, worktree or branch by hand.
-4. **Write the request** in the new `job.md`, under `## Request`: the developer's request or bug report, verbatim, with any focus or target they gave. Add a Log row: the time from `date '+%Y-%m-%d %H:%M'`, Stage `intake`, Agent `dispatcher`, Outcome `job opened; foreman started`, Output `job.md`. If the project is the factory itself (its path is this factory's root), it is used only for changes to non-instruction files, such as `bin/` scripts and hooks, that `/improve` may not make: ask the developer to approve that route on a decision page first, and record it under **Decisions by the developer**.
-5. **Start its foreman:** `bin/start-foreman <job-id>`. If it fails, report the error and stop.
+4. **Write the request** in the new `job.md`, under `## Request`: the developer's request or bug report, verbatim, with any focus or target they gave. Add a Log row: the time from `date '+%Y-%m-%d %H:%M'`, Stage `intake`, Agent `dispatcher`, Output `job.md`, and Outcome `job opened; foreman started`, or `job opened; queued: <reason>` when the job has to wait (step 5). If the project is the factory itself (its path is this factory's root), it is used only for changes to non-instruction files, such as `bin/` scripts and hooks, that `/improve` may not make: ask the developer to approve that route on a decision page first, and record it under **Decisions by the developer**.
+5. **Start its foreman, if there is a free slot:** run `bin/slots check <job-id>`. It prints `start`, or `queue: <reason>`. Never count foremen or decide this yourself.
+   - `start`: `bin/start-foreman <job-id>`. If it fails, report the error and stop.
+   - `queue: ...`: don't start a foreman. Set the `job.md` status to `queued` (the job is still opened, with its request written) and print one line with the reason. Then **start queued jobs** as in **Slots and the queue**, in case a slot is free and only an older queued job stood ahead of this one.
 6. Show `bin/jobs`.
+
+## Slots and the queue
+
+At most `bin/slots limit` foremen may be unfinished at once (3 by default). A foreman counts from its start until it sets `finished`, so a job awaiting merge doesn't count, and a dead or stalled foreman keeps its slot until it is resumed, restarted or stopped. A project the developer marked **exclusive** (`bin/project exclusive`) has at most one unfinished foreman. Nothing else limits jobs: don't warn about two jobs on one project.
+
+**Start queued jobs** whenever a slot may have freed: after every **Handover** (a `finished` nudge) and in the start-up catch-up, after the handovers. Run `bin/slots next`: it prints the queued job ids to start now, oldest first. For each id in that order:
+1. Set the `job.md` status back to `new`, set its `Factory version` line to the current `cat .claude/VERSION` (the job starts under today's instructions), and add a Log row: Stage `intake`, Agent `dispatcher`, Outcome `foreman started from the queue`, Output `job.md`.
+2. `bin/start-foreman <job-id>`. If it fails, set the status back to `queued`, report the error and go on to the next id.
+3. Print one line, for example `20261211-invite-link: started from the queue`.
+
+Run `bin/slots next` once; don't loop on it.
 
 ## The channel
 
@@ -82,7 +96,7 @@ Files in the job folders are the record. A `SendMessage` is only a nudge to rere
 
 **On a nudge** from a foreman, reread that job's `job.md` and `foreman.state`:
 - **Waiting** (`waiting=` names a page): print one line, `<job-id> waits on jobs/<job-id>/<page>`.
-- **Finished** (`finished=` is set): do the **Handover**.
+- **Finished** (`finished=` is set): do the **Handover**, then **start queued jobs** as in **Slots and the queue**.
 - Anything else: print one line saying what the files show, and do nothing.
 
 When the developer speaks to you, also reread the job folders the request touches before you act.
@@ -113,6 +127,7 @@ Then:
 1. `bin/foreman-state <job-id> waiting= finished=stop-failed`: no foreman will run again, so this hands `job.md` to you. It is the only time you run `bin/foreman-state`.
 2. Write a `handover` Log row (Agent `dispatcher`), set the status `abandoned`, and write a Log row saying that Assessment was **not** run, and why. `bin/factory-check` can still be run on the job later by hand.
 3. Close the window, as in **Handover** step 3.
+4. The slot is free now: **start queued jobs** as in **Slots and the queue**.
 
 ## Handover
 
@@ -120,8 +135,8 @@ When a job's `foreman.state` says `finished` and its `job.md` has no `handover` 
 1. From now on you own its `job.md`. Write a Log row: the time, Stage `handover`, Agent `dispatcher`, Outcome `took over job.md; foreman finished: <the finished value>`.
 2. Read `follow-up.md` if there is one.
 3. Close the foreman's window: `bin/close-foreman <job-id>`. It closes only the window named exactly by the job id, and does nothing if it is already gone. Never close a window with a `tmux` name target such as `factory:<job-id>`: tmux falls back to a prefix match and can close another job's foreman.
-4. If `follow-up.md` names a job, open it as in **Opening a job** **without asking again**: the developer agreed to it on the foreman's page. Its type is `improve` (run `bin/improve start <slug>`) or `bug` (`bin/new-job bug <slug> --project <project>`). Its request is the proposed request from `follow-up.md`, and its `job.md` names the source job id and the page where the go-ahead was given. Start its foreman.
-5. Print one line for each of these actions.
+4. If `follow-up.md` names a job, open it as in **Opening a job** **without asking again**: the developer agreed to it on the foreman's page. Its type is `improve` (run `bin/improve start <slug>`) or `bug` (`bin/new-job bug <slug> --project <project>`). Its request is the proposed request from `follow-up.md`, and its `job.md` names the source job id and the page where the go-ahead was given. Start its foreman, or queue it, as in step 5 of **Opening a job**.
+5. Print one line for each of these actions. (The follow-up job, like any new job, is queued if there is no free slot.)
 
 ## After the gate
 

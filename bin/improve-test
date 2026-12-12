@@ -110,5 +110,69 @@ for name, change, code, expect in cases:
     ok = got == code and expect in output
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": exit {got}, wanted {code} with '{expect}'\n{output}"))
+def apply_case(unfinished, answers):
+    """Run `improve apply` on a pty (it refuses without a terminal) with `answers` typed in, in a copy of the
+    factory holding foreman folders for `unfinished` job ids. Returns (exit code, terminal output)."""
+    import pty
+    repo = build()
+    try:
+        shutil.copy(os.path.join(root, "bin", "slots"), os.path.join(repo, "bin", "slots"))
+        for name in unfinished:
+            write(repo, f"jobs/{name}/job.md", f"# Job: {name}\n\n- **Type:** feature\n- **Project:** shop\n- **Status:** build\n")
+            write(repo, f"jobs/{name}/foreman.session", f"name={name}\n")
+        write(repo, "jobs/20261201-done/job.md", "# Job: 20261201-done\n\n- **Type:** feature\n- **Status:** merged\n")
+        write(repo, "jobs/20261201-done/foreman.session", "name=x\n")
+        write(repo, "jobs/20261201-done/foreman.state", "finished=gate-answered\n")
+        started = run(repo, "python3", "-I", "-B", "bin/improve", "start", "case").stdout
+        job = re.search(r"job_id=(\S+)", started).group(1)
+        tree = re.search(r"worktree=(\S+)", started).group(1)
+        edit(helper, "You help.", "You help, briefly.")(tree)
+        run(tree, "git", "add", "-A")
+        run(tree, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "proposal")
+        run(repo, "git", "add", "-A")
+        run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "jobs")
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.chdir(repo)
+            os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        output = b""
+        for answer in answers:
+            while True:  # read until the program waits on a prompt
+                chunk = os.read(fd, 4096)
+                output += chunk
+                if output.rstrip().endswith(b"[y/N]"):
+                    break
+            os.write(fd, answer.encode() + b"\n")
+        try:
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                output += chunk
+        except OSError:
+            pass
+        status = os.waitpid(pid, 0)[1]
+        return os.waitstatus_to_exitcode(status), output.decode(errors="replace"), repo
+    except Exception:
+        shutil.rmtree(repo, ignore_errors=True)
+        raise
+
+for name, unfinished, answers, merged, expect in [
+    ("apply lists running foremen and stops when the developer says no", ["20261201-run"], ["n"], False,
+     "20261201-run"),
+    ("apply lists running foremen and goes on when the developer confirms, then asks to merge", ["20261201-run"], ["y", "n"], False,
+     "Merge improve/"),
+    ("apply with no foreman running does not ask about foremen", [], ["n"], False, "Merge improve/"),
+]:
+    code, output, repo = apply_case(unfinished, answers)
+    try:
+        listed = "20261201-run" in output and "still running" in output
+        ok = (code != 0 and expect in output and listed == bool(unfinished) and "20261201-done" not in output
+              and ("Merge improve/" in output) == (len(answers) == 2 or not unfinished))
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": exit {code}\n{output}"))
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+
 print("improve-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)

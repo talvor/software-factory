@@ -68,7 +68,7 @@ fill "<branch>" "$branch"
 fill "<base>" "$base @ $base_commit"
 version="$(cat "$here/.claude/VERSION" 2>/dev/null || echo unknown)"
 fill "<factory-version>" "$version"
-fill "new | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | merged | abandoned" "new"
+fill "new | queued | spec | design | plan | build | review | docs | awaiting-human-merge | awaiting-human-approval | escalated | done | merged | abandoned" "new"
 fill "<YYYY-MM-DD HH:MM>" "$(date '+%Y-%m-%d %H:%M')"
 printf '%s\n' "$template" > "$job_dir/job.md"
 

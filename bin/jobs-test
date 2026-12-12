@@ -80,13 +80,15 @@ class Factory:
         return tools
 
     def job(self, job_id, kind="feature", project="shop", status="build", opened=600, log=(), branch=None,
-            session=None, state=None, window=None, agent=None):
+            session=None, state=None, window=None, agent=None, version=None):
         """A job folder. session: True for a foreman.session; state: foreman.state keys; window: 0 live, 1 dead,
         None for no window; agent: (status, waitingFor) of its Claude session in `claude agents --json`."""
         sid = "%08d-0000-4000-8000-000000000000" % (len(self.sessions) + 1)
         lines = [f"# Job: {job_id}", "", f"- **Type:** {kind}"]
         if project is not None:
             lines.append(f"- **Project:** {project}")
+        if version is not None:
+            lines.append(f"- **Factory version:** {version}")
         lines += [f"- **Branch:** {branch or ('factory/' + job_id)}", f"- **Status:** {status}",
                   f"- **Opened:** {stamp(opened)}", "", "## Request", "", "x", "", "## Log", "",
                   "| Time | Stage | Agent | Outcome | Output |", "|------|-------|-------|---------|--------|"]
@@ -260,6 +262,48 @@ def test_no_tmux_no_agents(base):
            done.stdout + done.stderr)
 
 
+def test_queue_and_version(base):
+    f = Factory(base)
+    live = dict(session=True, window=0)
+    write(os.path.join(f.root, ".claude", "VERSION"), "v2\n")
+    f.job("20261211-q-old", status="queued", opened=900)
+    f.job("20261211-q-new", status="queued", opened=30, kind="improve", project=None)
+    f.job("20261211-same", state={"stage": "build"}, agent=("busy", None), version="v2", **live)
+    f.job("20261211-older", state={"stage": "build"}, agent=("busy", None), version="v1", **live)
+    f.job("20261211-older-waiting", state={"stage": "gate", "waiting": "review/01.html", "waiting_since": stamp(5)},
+          agent=("idle", None), version="v1", **live)
+    f.job("20261211-older-dead", state={"stage": "build"}, session=True, version="v1")
+    f.job("20261211-older-done", status="awaiting-human-merge", state={"finished": "gate-answered"}, session=True,
+          version="v1")
+    f.job("20261211-older-queued", status="queued", version="v1", opened=60)
+    f.job("20261211-no-version", state={"stage": "build"}, agent=("busy", None), **live)
+    done = f.run()
+    found, _ = groups(done.stdout)
+    for job_id in ("20261211-q-old", "20261211-q-new", "20261211-older-queued"):
+        title, line = line_of(found, job_id)
+        report(title == "RUNNING" and "queued" in line, f"{job_id} is queued, shown under running", f"{title}: {line}")
+    title, line = line_of(found, "20261211-q-new")
+    report("(factory)" in line, "a queued improvement shows (factory)", line)
+    running = [next(w for w in line.split() if w.startswith("2026")) for line in found["RUNNING"]]
+    report(running[:2] == ["20261211-q-old", "20261211-older-queued"] or running.index("20261211-q-old") == 0,
+           "queued jobs are ordered oldest first with the rest of running", str(running))
+    report(not any("no foreman" in l for l in found.get("NEEDS ATTENTION", [])), "a queued job is not 'no foreman'",
+           done.stdout)
+    marked = {job_id: "factory" in (line_of(found, job_id)[1] or "") and "v1" in (line_of(found, job_id)[1] or "")
+              for job_id in ("20261211-same", "20261211-older", "20261211-older-waiting", "20261211-older-dead",
+                             "20261211-older-done", "20261211-older-queued", "20261211-no-version")}
+    report(marked == {"20261211-same": False, "20261211-older": True, "20261211-older-waiting": True,
+                      "20261211-older-dead": True, "20261211-older-done": False, "20261211-older-queued": False,
+                      "20261211-no-version": False},
+           "an unfinished foreman's job from another factory version is marked with both versions", str(marked))
+    line = line_of(found, "20261211-older")[1]
+    report("v1" in line and "v2" in line, "the mark names the job's version and the current one", line)
+    os.remove(os.path.join(f.root, ".claude", "VERSION"))
+    done = f.run()
+    report("v1" not in done.stdout and done.returncode == 0, "with no current version nothing is marked",
+           done.stdout + done.stderr)
+
+
 def test_empty(base):
     f = Factory(base)
     done = f.run()
@@ -275,7 +319,8 @@ def test_empty(base):
 
 base = os.path.realpath(tempfile.mkdtemp(prefix="jobs-test-"))
 try:
-    for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents), ("empty", test_empty)]:
+    for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents),
+                       ("queue", test_queue_and_version), ("empty", test_empty)]:
         os.makedirs(os.path.join(base, name))
         test(os.path.join(base, name))
 except (OSError, ValueError, KeyError, StopIteration) as error:
