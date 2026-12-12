@@ -25,8 +25,9 @@ NOT_SPECIALISTS = {"foreman", "dispatcher"}  # every other agent file must be on
 # The dispatcher opens jobs and starts foremen: it starts no specialist, so it has no Agent tool, never pushes, and
 # its frontmatter runs dispatcher-guard.sh on every tool call and at session start.
 DISPATCHER = "dispatcher"
-GATE_SECTION = "## Gate page layout"  # the foreman section that holds the merge and improvement gate layout
 GATE_NAME = "Gate page layout"  # the name the gate steps and the decision-page skill use to point to it
+GATE_SECTION = f"## {GATE_NAME}"  # the foreman section that holds the merge and improvement gate layout
+GATE_PIPELINES = ("Feature", "Bug", "Improvement")  # the pipelines whose **Gate:** step must point to the section
 FOLLOW_UP_FIELDS = re.compile(r"`follow-up\.md` fields are ([^.\n]*)\.")  # one sentence, same in foreman and dispatcher
 DISPATCHER_GUARD = re.compile(r"dispatcher-guard\.sh\"?\s+(pretool|session-start)\b")
 
@@ -480,10 +481,18 @@ def check_gate_layout():
             for needed in ("**Merge gate**", "**Improvement gate**", "bin/assess close-suggestion"):
                 if needed not in section:
                     fail(FOREMAN, start + 1, "gate-layout", f"the '{GATE_NAME}' section lacks {needed}")
-            outside = "\n".join(lines[:start] + lines[start + 1:])
-            if outside.count(GATE_NAME) < 3:
-                fail(FOREMAN, start + 1, "gate-layout",
-                     f"the merge and improvement gate steps must refer to '{GATE_NAME}' (found {outside.count(GATE_NAME)}, need 3)")
+            for pipeline in GATE_PIPELINES:
+                head = next((i for i, text in enumerate(lines) if text.startswith(f"**{pipeline}**")), None)
+                if head is None:
+                    fail(FOREMAN, 1, "gate-layout", f"no '**{pipeline}**' pipeline to hold a gate step")
+                    continue
+                stop = next((i for i in range(head + 1, len(lines)) if lines[i].startswith(("**", "## "))), len(lines))
+                gate = next((i for i in range(head + 1, stop) if "**Gate:**" in lines[i]), None)
+                if gate is None:
+                    fail(FOREMAN, head + 1, "gate-layout", f"the {pipeline.lower()} pipeline has no **Gate:** step")
+                elif GATE_NAME not in lines[gate]:
+                    fail(FOREMAN, gate + 1, "gate-layout",
+                         f"the {pipeline.lower()} gate steps must refer to '{GATE_NAME}' (the {pipeline.lower()} **Gate:** step does not)")
     skill = read(skill_rel)
     if skill is not None and GATE_NAME not in skill:
         fail(skill_rel, 1, "gate-layout", f"the decision-page skill must point to '{GATE_NAME}'")
