@@ -209,7 +209,7 @@ def discard(job_id):
     tree, branch = paths(job_id)
     if job_status(job_id) == "applied":
         die(f"{job_id} is already applied; its changes are merged, so there is nothing to discard (undo with git revert -m 1 <merge commit>)")
-    had_tree =os.path.isdir(tree)
+    had_tree = os.path.isdir(tree)
     if had_tree:
         git(root, "worktree", "remove", "--force", tree)
     git(root, "worktree", "prune")
