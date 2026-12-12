@@ -202,6 +202,49 @@ scenario("10 push-deny: a deny rule removed",
 scenario("10 push-allow: a broader push allow rule added",
          lambda tmp: edit_json(tmp, lambda d: d["permissions"].setdefault("allow", []).append("Bash(git push *)")),
          kinds={"push-allow"})
+C_PUSH_ALLOW = ["Bash(git -C * push -u origin factory/*)", "Bash(git -C * push origin factory/*)"]
+C_PUSH_ASK = "Bash(git -C * push *)"
+
+
+def allow_c_push(extra=()):
+    def change(d):
+        d["permissions"]["ask"] = [r for r in d["permissions"]["ask"] if r != C_PUSH_ASK]
+        d["permissions"].setdefault("allow", []).extend(list(C_PUSH_ALLOW) + list(extra))
+    return lambda tmp: edit_json(tmp, change)
+
+
+scenario("72 push-allow: the two git -C factory/* push allow rules are accepted", allow_c_push())
+scenario("72 push-allow: only the -u -C push allow rule is accepted too",
+         lambda tmp: edit_json(tmp, lambda d: d["permissions"].setdefault("allow", []).append(C_PUSH_ALLOW[0])))
+scenario("72 push-allow: a broader git -C push allow rule is rejected", allow_c_push([C_PUSH_ASK]),
+         kinds={"push-allow"}, mention=C_PUSH_ASK)
+scenario("72 push-allow: a git -C push allow rule to another ref is rejected",
+         allow_c_push(["Bash(git -C * push origin *)"]), kinds={"push-allow"}, mention="push origin *")
+def allow_c_push_without_plain_ask(tmp):
+    def change(d):
+        d["permissions"]["ask"] = [r for r in d["permissions"]["ask"] if r not in (C_PUSH_ASK, "Bash(git push *)")]
+        d["permissions"].setdefault("allow", []).extend(C_PUSH_ALLOW)
+    edit_json(tmp, change)
+
+
+scenario("72 push-ask: plain Bash(git push *) must stay asked even with the -C allow rules",
+         allow_c_push_without_plain_ask, kinds={"push-ask"})
+
+try:
+    _perms = json.loads(read_repo(SETTINGS))["permissions"]
+except (OSError, ValueError, KeyError):
+    _perms = {}
+report(all(r in (_perms.get("allow") or []) for r in C_PUSH_ALLOW),
+       "72 settings.json allows exactly the two git -C factory/* pushes", f"allow is {_perms.get('allow')}")
+report(C_PUSH_ASK not in (_perms.get("ask") or []), "72 settings.json no longer asks on Bash(git -C * push *)",
+       "the ask rule is still there, so every pr-shepherd push prompts")
+report("Bash(git push *)" in (_perms.get("ask") or []), "72 settings.json still asks on plain Bash(git push *)")
+report(all(r in (_perms.get("deny") or []) for r in (
+    "Bash(git -C * push --force *)", "Bash(git -C * push -f *)", "Bash(git -C * push *--force*)",
+    "Bash(git -C * push *+*)", "Bash(git -C * push *--delete*)", "Bash(git -C * push * -d *)",
+    "Bash(git -C * push *--mirror*)", "Bash(git -C * push * main)", "Bash(git -C * push * master)",
+    "Bash(git -C * push *:main)", "Bash(git -C * push *:master)")), "72 settings.json keeps every git -C push deny rule")
+
 scenario("10/slice1-5 push-guard: the push-guard hook removed from pr-shepherd's frontmatter",
          drop_push_guard(AGENT), kinds={"push-guard"}, where="pr-shepherd")
 scenario("10/slice1-5 push-guard: the push-guard hook removed from the dispatcher's frontmatter",
@@ -241,8 +284,8 @@ scenario("slice1-4 hook-script: a factory-settings.json hook that runs a missing
          lambda tmp: os.remove(os.path.join(tmp, "bin", "observe-event")), kinds={"hook-script"}, where="factory-settings")
 
 settings = json.loads(read_repo(SETTINGS))
-report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "deny"},
-       "slice1-3 settings.json holds only the permission ask and deny lists", str(sorted(settings)))
+report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "allow", "deny"},
+       "slice1-3 settings.json holds only the permission ask, allow and deny lists", str(sorted(settings)))
 try:
     factory_settings = json.loads(read_repo(FACTORY_SETTINGS))
 except (OSError, ValueError) as error:

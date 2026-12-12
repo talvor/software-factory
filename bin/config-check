@@ -377,7 +377,11 @@ def check_expected():
 REQUIRED_DENY = ["Bash(git push --force *)", "Bash(git push -f *)", "Bash(git push *--force*)",
                  "Bash(git push *+*)", "Bash(git push *--delete*)", "Bash(git push * main)",
                  "Bash(git push * master)", "Bash(git push *:main)", "Bash(git push *:master)"]
-ALLOWED_PUSH_RULE = "Bash(git push -u origin factory/*)"  # the only push that may ever be on the allow list
+ALLOWED_PUSH_RULES = (  # the only pushes that may ever be on the allow list
+    "Bash(git push -u origin factory/*)",
+    "Bash(git -C * push -u origin factory/*)",
+    "Bash(git -C * push origin factory/*)",
+)
 NEVER_PUSH = re.compile(r"\b(never|don't|do not)\b[^.\n]*\bpush\b", re.I)
 PUSH_GUARD = "push-guard.sh"
 NEVER_PUSHERS = MANAGERS + [DISPATCHER]  # must say "you never push", name pr-shepherd and carry no push command
@@ -416,7 +420,7 @@ def check_push_rules(tools_by_name):
         if rule not in (perms.get("deny") or []):
             fail(SETTINGS, "permissions.deny", "push-deny", f"missing deny rule {rule}")
     for rule in perms.get("allow") or []:
-        if re.search(r"git\s+push", rule) and rule != ALLOWED_PUSH_RULE:
+        if re.search(r"git\s+(-C\s+\S+\s+)?push", rule) and rule not in ALLOWED_PUSH_RULES:
             fail(SETTINGS, "permissions.allow", "push-allow", f"{rule} allows a push beyond origin factory/*")
     for name in PUSH_GUARDED:
         rel = os.path.join(AGENTS, name + ".md")

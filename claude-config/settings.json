@@ -7,8 +7,11 @@
       "Bash(gh pr merge *)",
       "Bash(bin/project add *)",
       "Bash(bin/project remove *)",
-      "Bash(bin/project exclusive *)",
-      "Bash(git -C * push *)"
+      "Bash(bin/project exclusive *)"
+    ],
+    "allow": [
+      "Bash(git -C * push -u origin factory/*)",
+      "Bash(git -C * push origin factory/*)"
     ],
     "deny": [
       "Read(**/.env)",
