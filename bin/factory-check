@@ -161,6 +161,14 @@ if kind in ("feature", "bug") and finished:
     if pr_url and branch.startswith("factory/") and os.path.isdir(worktree) \
             and git(worktree, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") is None:
         report("WARN", "pr-branch", f"a PR is recorded but origin/{branch} is not known locally (run git fetch, or check the push)")
+    # A Request that names an issue needs a closing line in summary.md, so the PR body closes it. A missing or
+    # empty summary is the output check's FAIL, so it is skipped here.
+    section = re.search(r"^## Request\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
+    request = section.group(1) if section else ""
+    numbers = list(dict.fromkeys(re.findall(r"(?:issues/|#)(\d+)", request, re.ASCII)))
+    if numbers and summary != "" and not any(
+            re.search(rf"^(?:Closes|Fixes|Resolves) #{re.escape(n)}\b", summary, re.I | re.M) for n in numbers):
+        report("FAIL", "closes", f"summary.md has no 'Closes #<n>' line (or Fixes/Resolves) for issue(s) {', '.join('#' + n for n in numbers)}")
 
 # The pr-shepherd stage leaves ci.md (first line a verdict) and a 'pr-shepherd:' Log line. Jobs opened on a factory
 # version without pr-shepherd are skipped. WARN only: ci.md is not an expected output.
