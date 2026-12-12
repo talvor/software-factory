@@ -68,7 +68,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 | Grade | evaluator | grades every agent's output 1–5, with evidence | `evaluation.md`, `metrics/evaluations.csv` |
 | Observe | observer | finds process failures and patterns across jobs, and the instruction that allowed them; marks a suggestion that needs a hook or check you build with a `developer-built: hook` or `developer-built: check` field | `observations.md` |
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
-| Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, reinstalls | merge commit |
+| Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, sets the job's Status to `applied`, reinstalls (`bin/improve discard <id>` drops the proposal and sets `discarded`) | merge commit |
 
 `bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. `bin/assess report --version <v>` shows, per agent, the jobs and average grade before and after factory version `<v>` (an agent with no jobs on one side shows `none`). Versions are ordered by the earliest date a grade was recorded for them, at day resolution, so the command fails if `<v>` shares that date with another version, leaves out grades whose version is `unknown`, and can be thrown off when re-grading an old job moves that version's date later. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
 
