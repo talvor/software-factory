@@ -212,11 +212,21 @@ def test_index(base):
           name="a finished improvement waits for bin/improve apply, not under needs attention")
     where("20261211-invite", "NEEDS ATTENTION", "window gone",
           name="a job whose id is a prefix of a live job's window is still dead: window gone")
-    where("20261211-invite-teammates", "RUNNING", "build", name="the longer job id keeps its own live window")
-    where("20261211-building", "RUNNING", "feature", "build", "shop",
-          name="a busy foreman is running, with its type, project and stage")
+    where("20261211-invite-teammates", "RUNNING", "after build", name="the longer job id keeps its own live window")
+    where("20261211-building", "RUNNING", "feature shop  after build",
+          name="a busy foreman is running, with its type, project and the last finished stage (criteria 1, 10, 11)")
     where("20261211-rules", "RUNNING", "(factory)", name="an improvement shows (factory) as its project")
+    _, rules_line = line_of(found, "20261211-rules")
+    report(re.search(r"\(factory\)\s+after improve(\s|$)", rules_line or "") is not None,
+           "an improvement's detail is 'after <stage>' (criterion 4)", str(rules_line))
     where("20261211-no-state", "RUNNING", "feature", name="a live foreman with no foreman.state yet is running")
+    _, no_state_line = line_of(found, "20261211-no-state")
+    report(no_state_line is not None and "after" not in no_state_line and "feature shop  build" in no_state_line,
+           "a running job with no foreman.state has no 'after' label (criterion 3)", str(no_state_line))
+    for title, lines in found.items():
+        if title != "RUNNING":
+            report(not any("after " in line for line in lines),
+                   f"no line under {title.lower()} gains an 'after' label (criterion 6)", "\n".join(lines))
     got, _ = line_of(found, "20261211-question")
     report(got == "WAITING ON YOU", "an idle foreman waiting on a page is not stalled", str(got))
     for closed in ("merged", "applied", "done", "discarded", "abandoned"):
@@ -304,6 +314,85 @@ def test_queue_and_version(base):
            done.stdout + done.stderr)
 
 
+def test_stage_label(base):
+    f = Factory(base)
+    live = dict(session=True, window=0)
+    write(os.path.join(f.root, ".claude", "VERSION"), "v2\n")
+    cases = {"20261212-s-build": ("build", "after build"), "20261212-s-recovery": ("recovery", "after recovery"),
+             "20261212-s-instruction": ("instruction", "after instruction"),
+             "20261212-s-padded": ("  review  ", "after review"), "20261212-s-spaces": ("two words", "after two words"),
+             "20261212-s-odd": ("a/b-c_d.1", "after a/b-c_d.1")}
+    for job_id, (stage, _) in cases.items():
+        f.job(job_id, state={"stage": stage}, agent=("busy", None), **live)
+    f.job("20261212-e-empty", status="spec", state={"stage": ""}, agent=("busy", None), **live)
+    f.job("20261212-e-blank", status="plan", state={"stage": "   "}, agent=("busy", None), **live)
+    f.job("20261212-e-nostatus", status="", state={"stage": ""}, agent=("busy", None), **live)
+    f.job("20261212-e-same", status="build", state={"stage": ""}, agent=("busy", None), **live)
+    f.job("20261212-e-nofile", status="design", agent=("busy", None), **live)
+    f.job("20261212-i-improve", kind="improve", project=None, state={"stage": "plan"}, agent=("busy", None), **live)
+    f.job("20261212-i-empty", kind="improve", project=None, status="build", state={"stage": ""},
+          agent=("busy", None), **live)
+    f.job("20261212-m-marked", state={"stage": "build"}, agent=("busy", None), version="v1", **live)
+    f.job("20261212-q-queued", status="queued")
+    f.job("20261212-w-wait", state={"stage": "spec", "waiting": "review/01.html", "waiting_since": stamp(5)},
+          agent=("idle", None), **live)
+    f.job("20261212-x-dead", state={"stage": "build"}, session=True)
+    f.job("20261212-x-stalled", state={"stage": "plan"}, agent=("idle", None), **live)
+    f.job("20261212-y-merge", status="awaiting-human-merge", state={"stage": "gate", "finished": "gate-answered"},
+          session=True)
+    done = f.run()
+    found, _ = groups(done.stdout)
+
+    def detail(job_id):
+        title, line = line_of(found, job_id)
+        return title, line
+
+    for job_id, (_, label) in cases.items():
+        title, line = detail(job_id)
+        report(title == "RUNNING" and re.search(r"feature shop  " + re.escape(label) + r"\s*$", line or "") is not None,
+               f"{job_id}: detail is exactly '{label}' (criteria 1, 2)", f"{title}: {line}")
+    for job_id, text in (("20261212-e-empty", "spec"), ("20261212-e-blank", "plan"), ("20261212-e-same", "build"),
+                         ("20261212-e-nofile", "design"), ("20261212-e-nostatus", "starting")):
+        title, line = detail(job_id)
+        report(title == "RUNNING" and re.search(r"feature shop  " + text + r"\s*$", line or "") is not None
+               and "after" not in (line or ""),
+               f"{job_id}: no stage gives the unprefixed fallback '{text}' (criterion 3, edge case)", f"{title}: {line}")
+    title, line = detail("20261212-i-improve")
+    report(title == "RUNNING" and re.search(r"\(factory\)\s+after plan\s*$", line or "") is not None,
+           "an improvement job shows (factory) then 'after <stage>' (criterion 4)", f"{title}: {line}")
+    title, line = detail("20261212-i-empty")
+    report(title == "RUNNING" and re.search(r"\(factory\)\s+build\s*$", line or "") is not None
+           and "after" not in (line or ""),
+           "an improvement with no stage shows its Status unprefixed (criteria 3, 4)", f"{title}: {line}")
+    title, line = detail("20261212-m-marked")
+    report(title == "RUNNING" and "after build" in line and "[factory changed: v1 -> v2]" in line
+           and line.index("after build") < line.index("[factory changed: v1 -> v2]"),
+           "the factory-changed marker follows the stage label (criterion 7)", f"{title}: {line}")
+    title, line = detail("20261212-q-queued")
+    report(title == "RUNNING" and "queued" in line and "after" not in line,
+           "a queued job prints queued and no 'after' (criterion 5)", f"{title}: {line}")
+    for job_id, group in (("20261212-w-wait", "WAITING ON YOU"), ("20261212-x-dead", "NEEDS ATTENTION"),
+                          ("20261212-x-stalled", "NEEDS ATTENTION"), ("20261212-y-merge", "AWAITING YOUR MERGE")):
+        title, line = detail(job_id)
+        report(title == group and "after " not in (line or ""),
+               f"{job_id} under {group.lower()} has no 'after' label (criterion 6, edge case)", f"{title}: {line}")
+    every = [line for lines in found.values() for line in lines]
+    report(all(re.match(r"^\s*\d+[mhd]\s", line) for line in every), "every line still starts with its age (criterion 8)",
+           "\n".join(every))
+    done = f.run("--summary")
+    report(done.stdout.strip() == "1 waiting · 1 merge · 2 attention · 15 running",
+           "--summary is unchanged by the label (criterion 8)", repr(done.stdout))
+
+
+def test_header_comment(base):
+    with open(os.path.join(root, "bin", "jobs"), encoding="utf-8") as handle:
+        text = handle.read()
+    header = text.split("\nimport ", 1)[0].lower()
+    report("current stage" not in header and "last finished stage" in header,
+           "the bin/jobs header calls the stage the last finished stage, not the current stage (criterion 9)",
+           header)
+
+
 def test_empty(base):
     f = Factory(base)
     done = f.run()
@@ -320,7 +409,8 @@ def test_empty(base):
 base = os.path.realpath(tempfile.mkdtemp(prefix="jobs-test-"))
 try:
     for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents),
-                       ("queue", test_queue_and_version), ("empty", test_empty)]:
+                       ("queue", test_queue_and_version), ("stage", test_stage_label),
+                       ("header", test_header_comment), ("empty", test_empty)]:
         os.makedirs(os.path.join(base, name))
         test(os.path.join(base, name))
 except (OSError, ValueError, KeyError, StopIteration) as error:
