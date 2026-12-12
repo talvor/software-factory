@@ -20,6 +20,10 @@ DISPATCHER = ("---\nname: dispatcher\ndescription: Opens jobs.\ntools: Read\nmod
               "## Talking to the developer\n\nNever answer a foreman's page.\n\n## Opening a job\n\nOpen it.\n\n"
               "## Hard rules\n\nYou never push.\n")
 
+# Environment for `improve apply` runs: a git identity, so the merge works on a machine with none configured.
+APPLY_ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+             "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
 def run(repo, *cmd, check=True):
     done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     if check and done.returncode:
@@ -134,7 +138,7 @@ def apply_case(unfinished, answers):
         pid, fd = pty.fork()
         if pid == 0:
             os.chdir(repo)
-            os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
         output = b""
         for answer in answers:
             while True:  # read until the program waits on a prompt
@@ -222,7 +226,7 @@ def pty_apply(repo, job, answers):
     pid, fd = pty.fork()
     if pid == 0:
         os.chdir(repo)
-        os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
     output = b""
     try:
         for answer in answers:
