@@ -22,10 +22,10 @@ Save it as `jobs/<job-id>/review/<NN>-<topic>.html`. If there is no job yet, use
 
   ➡️ <your recommended answer>
   ```
-- **Merge gates (feature and bug jobs):** the page opens with the job's `summary.md` (summary as a diagram or tree, before and after evidence, merge danger), rendered from the file with `<!-- md ../summary.md -->`, then the PR URL (or "no PR: <reason>"), the CI verdict and final CI check results, any commits pr-shepherd added, the re-review verdicts of those commits, the test results, review verdicts and open items, then the verdict control.
-- **Documents:** show the full content faithfully, not just your summary. Link claims to file paths and lines. Put open findings and risks at the top.
+- **Merge and improvement gates:** lay the page out as the **Gate page layout** section of the foreman's instructions says. It puts the verdict, the follow-up and the "when you answer" line before the evidence, and collapses the evidence behind its verdict.
+- **Documents:** show the full content faithfully, not just your summary. Link claims to file paths and lines. Put open findings and risks at the top (except merge and improvement gates, see Gate page layout).
 - **Markdown files:** never paste or retype markdown into the page. Where each document goes, write `<!-- md <path relative to the page> -->` and `<!-- /md -->` on their own lines (for example `<!-- md ../spec.md -->`), then run `bin/render-md <page.html>`. It fills the block with the document as formatted HTML. Don't wrap the block in `<pre>`. Run it again whenever the document changes.
-- **Gates:** end with an explicit verdict control, such as *Approve* or *Request changes*, plus a comment box.
+- **Gates:** end with an explicit verdict control, such as *Approve* or *Request changes*, plus a comment box (except merge and improvement gates, see Gate page layout).
 - Never put secrets or the contents of secret files in a page.
 
 ## 3. Open it and wait

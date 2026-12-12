@@ -25,6 +25,10 @@ NOT_SPECIALISTS = {"foreman", "dispatcher"}  # every other agent file must be on
 # The dispatcher opens jobs and starts foremen: it starts no specialist, so it has no Agent tool, never pushes, and
 # its frontmatter runs dispatcher-guard.sh on every tool call and at session start.
 DISPATCHER = "dispatcher"
+GATE_NAME = "Gate page layout"  # the name the gate steps and the decision-page skill use to point to it
+GATE_SECTION = f"## {GATE_NAME}"  # the foreman section that holds the merge and improvement gate layout
+GATE_PIPELINES = ("Feature", "Bug", "Improvement")  # the pipelines whose **Gate:** step must point to the section
+FOLLOW_UP_FIELDS = re.compile(r"`follow-up\.md` fields are ([^.\n]*)\.")  # one sentence, same in foreman and dispatcher
 DISPATCHER_GUARD = re.compile(r"dispatcher-guard\.sh\"?\s+(pretool|session-start)\b")
 
 # Agents that must not write files: they report, and the foreman saves their output.
@@ -460,6 +464,55 @@ def check_push_rules(tools_by_name):
             fail(RULES, 1, "push-rule", f"the push guardrail no longer says '{phrase}'")
 
 
+def check_gate_layout():
+    """The merge and improvement gate layout lives in one foreman section; the gate steps and the decision-page
+    skill must point to it, and foreman and dispatcher must agree on the follow-up.md field names."""
+    skill_rel = os.path.join(SKILLS, "decision-page", "SKILL.md")
+    dispatcher_rel = os.path.join(AGENTS, DISPATCHER + ".md")
+    foreman = read(FOREMAN)
+    if foreman is not None:
+        lines = foreman.split("\n")
+        start = next((i for i, text in enumerate(lines) if text.rstrip() == GATE_SECTION), None)
+        if start is None:
+            fail(FOREMAN, 1, "gate-layout", f"no '{GATE_SECTION}' section")
+        else:
+            end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+            section = "\n".join(lines[start:end])
+            for needed in ("**Merge gate**", "**Improvement gate**", "bin/assess close-suggestion"):
+                if needed not in section:
+                    fail(FOREMAN, start + 1, "gate-layout", f"the '{GATE_NAME}' section lacks {needed}")
+            for pipeline in GATE_PIPELINES:
+                head = next((i for i, text in enumerate(lines) if text.startswith(f"**{pipeline}**")), None)
+                if head is None:
+                    fail(FOREMAN, 1, "gate-layout", f"no '**{pipeline}**' pipeline to hold a gate step")
+                    continue
+                stop = next((i for i in range(head + 1, len(lines)) if lines[i].startswith(("**", "## "))), len(lines))
+                gate = next((i for i in range(head + 1, stop) if "**Gate:**" in lines[i]), None)
+                if gate is None:
+                    fail(FOREMAN, head + 1, "gate-layout", f"the {pipeline.lower()} pipeline has no **Gate:** step")
+                elif GATE_NAME not in lines[gate]:
+                    fail(FOREMAN, gate + 1, "gate-layout",
+                         f"the {pipeline.lower()} gate steps must refer to '{GATE_NAME}' (the {pipeline.lower()} **Gate:** step does not)")
+    skill = read(skill_rel)
+    if skill is not None and GATE_NAME not in skill:
+        fail(skill_rel, 1, "gate-layout", f"the decision-page skill must point to '{GATE_NAME}'")
+    names = {}
+    for rel, text in ((FOREMAN, foreman), (dispatcher_rel, read(dispatcher_rel))):
+        if text is None:
+            continue
+        match = FOLLOW_UP_FIELDS.search(text)
+        if not match:
+            fail(rel, 1, "follow-up-fields", "no sentence 'The `follow-up.md` fields are ...'")
+            continue
+        names[rel] = set(re.findall(r"`(\w+)`", match.group(1)))
+        if "items" not in names[rel]:
+            fail(rel, 1, "follow-up-fields", "the follow-up.md fields must include `items`")
+    if len(names) == 2 and names[FOREMAN] != names[dispatcher_rel]:
+        diff = sorted(names[FOREMAN] ^ names[dispatcher_rel])
+        fail(dispatcher_rel, 1, "follow-up-fields",
+             f"the follow-up.md fields differ from foreman.md's: {', '.join(diff)}")
+
+
 def main():
     counts = {}
 
@@ -478,6 +531,7 @@ def main():
     run("dispatcher", lambda: check_dispatcher(tools))
     run("settings", lambda: check_settings(modes))
     run("push rules", lambda: check_push_rules(tools))
+    run("gate layout", check_gate_layout)
     counts["types"] = run("expected files", check_expected) or 0
     if fails:
         sys.exit(1)

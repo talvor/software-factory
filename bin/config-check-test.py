@@ -385,5 +385,85 @@ scenario("slice3-3 hook-script: a missing dispatcher-guard.sh fails",
          lambda tmp: os.remove(os.path.join(tmp, "claude-config", "hooks", "dispatcher-guard.sh")),
          kinds={"hook-script"}, where="dispatcher")
 
+# --- gate-pages redesign criteria 1, 2, 22-28, 33, 35: the gate page layout section and the follow-up.md fields
+SKILL_DECISION = os.path.join("claude-config", "skills", "decision-page", "SKILL.md")
+HEADING = "## Gate page layout"
+
+
+def replace_outside_heading(old, new):
+    """Replace old by new on every line except the section heading line."""
+    def go(text):
+        return "\n".join(line if line.strip() == HEADING else line.replace(old, new) for line in text.split("\n"))
+    return go
+
+
+def drop_items_field(rel):
+    """In the sentence that lists the follow-up.md fields, swap the `items` name for another, so the list lacks it."""
+    def go(text):
+        out, hit = [], False
+        for line in text.split("\n"):
+            if "follow-up.md" in line and "`items`" in line and "`request`" in line:
+                line, hit = line.replace("`items`", "`entries`"), True
+            out.append(line)
+        if not hit:
+            raise OSError(f"no follow-up.md field list with `items` found in {rel}")
+        return "\n".join(out)
+    return lambda tmp: edit(tmp, rel, go)
+
+
+scenario("33 gate-layout: the foreman's 'Gate page layout' section heading is missing",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace(HEADING, "## Page layout")),
+         kinds={"gate-layout"}, where="foreman", mention="Gate page layout")
+scenario("33 gate-layout: the section lacks the **Merge gate** structure",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace("**Merge gate**", "Merge gate")),
+         kinds={"gate-layout"}, where="foreman", mention="Merge gate")
+scenario("33 gate-layout: the section lacks the **Improvement gate** structure",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace("**Improvement gate**", "Improvement gate")),
+         kinds={"gate-layout"}, where="foreman", mention="Improvement gate")
+scenario("33 gate-layout: the decision-page skill does not point to 'Gate page layout'",
+         lambda tmp: edit(tmp, SKILL_DECISION, lambda t: t.replace("Gate page layout", "the foreman's page layout")),
+         kinds={"gate-layout"}, where="decision-page", mention="Gate page layout")
+scenario("33 gate-layout: the foreman's gate steps no longer point to 'Gate page layout' (heading untouched)",
+         lambda tmp: edit(tmp, FOREMAN, replace_outside_heading("Gate page layout", "the page layout")),
+         kinds={"gate-layout"}, where="foreman", mention="gate steps")
+def drop_gate_pointer(prefix):
+    """On the one **Gate:** step line that starts with prefix, replace every 'Gate page layout' (section heading untouched)."""
+    def go(text):
+        out, hit = [], False
+        for line in text.split("\n"):
+            if line.startswith(prefix):
+                line, hit = line.replace("Gate page layout", "the page layout"), True
+            out.append(line)
+        if not hit:
+            raise OSError(f"no foreman step line starting {prefix!r}")
+        return "\n".join(out)
+    return lambda tmp: edit(tmp, FOREMAN, go)
+
+
+for _name, _prefix in (("feature step 11", "11. **Gate:**"), ("bug step 6", "6. **Gate:**"),
+                       ("improvement step 5", "5. **Gate:**")):
+    scenario(f"3 33 gate-layout: only the {_name} Gate: line loses its 'Gate page layout' pointer",
+             drop_gate_pointer(_prefix), kinds={"gate-layout"}, where="foreman", mention="gate steps")
+scenario("33 follow-up-fields: the dispatcher's follow-up.md field list lacks `items`",
+         drop_items_field(DISPATCHER), kinds={"follow-up-fields"}, where="dispatcher")
+scenario("33 follow-up-fields: the foreman's follow-up.md field list lacks `items`",
+         drop_items_field(FOREMAN), kinds={"follow-up-fields"}, where="foreman")
+scenario("33 gate-layout: the foreman no longer mentions bin/assess close-suggestion",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace("close-suggestion", "REDACTED")),
+         kinds={"gate-layout"}, where="foreman", mention="close-suggestion")
+
+# literal reports on the real repo
+try:
+    foreman_now = read_repo(FOREMAN)
+    skill_now = read_repo(SKILL_DECISION)
+except OSError:
+    foreman_now = skill_now = ""
+report(re.search(r"^## Gate page layout[ \t]*$", foreman_now, re.M) is not None,
+       "1 foreman.md has the '## Gate page layout' section")
+report("assess close-suggestion" in foreman_now, "28 foreman.md mentions assess close-suggestion")
+report(bool(skill_now) and "Merge gates (feature and bug jobs)" not in skill_now,
+       "2 the decision-page skill no longer holds the old 'Merge gates (feature and bug jobs)' order text")
+report("Gate page layout" in skill_now, "2 the decision-page skill points to 'Gate page layout'")
+
 print(f"config-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)
