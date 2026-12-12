@@ -1,23 +1,17 @@
 ---
 name: fix-bug
-description: Run the bug pipeline (reproduce with a failing test → minimal root-cause fix → independent validation) for a reported bug.
+description: Open a bug job and start its foreman, which runs the bug pipeline (reproduce with a failing test → minimal root-cause fix → independent validation → PR and CI → merge gate).
 disable-model-invocation: true
-argument-hint: "<bug report: expected vs actual, steps, logs> [project=<name|path>]"
+argument-hint: "<bug report: expected vs actual, steps, logs> project=<name|path>"
 ---
 
-Run a **bug job** as the orchestrator.
+Open a **bug job** as the dispatcher. You don't run its pipeline: its foreman does, as the foreman's **Pipelines**, Bug, says, from the reproduction through pr-shepherd's PR and CI stage to the merge gate.
 
 Bug report: $ARGUMENTS
 
-Default project (from bin/factory): !`echo "${FACTORY_PROJECT:-<none set>}"`
-
-Steps:
-1. Set up the job: open the job with `bin/new-job bug <slug> --project <name|path>` (refuse if the project isn't registered), then survey the stack of the new worktree into `stack.md` and install dependencies there.
-2. bug-reproducer → `repro.md` plus a committed failing test. If it can't reproduce the bug, **stop** and tell me what it tried and what information it needs.
-3. bug-fixer → `fix.md`. The failing test must pass, and no test may be edited.
-4. fix-validator → save `validation.md`. If the verdict is REJECTED, send the findings to bug-fixer and validate again. Allow at most 2 rounds, then escalate to me.
-5. Save `summary.md` (before evidence is the failing test, after evidence the same test passing). It is the PR body.
-6. pr-shepherd → `ci.md`, following the orchestrator's **PR and CI** section: it pushes `factory/<job-id>`, opens the PR and watches its CI checks, and its first line is the verdict. If it added commits, fix-validator validates only that range (`validation-ci.md`). Rejected findings go back to bug-fixer within the limit of 2 rounds, then escalate to me.
-7. Set the status to `awaiting-human-merge` and show the gate page with: the PR URL (or "no PR: <reason>"), the CI verdict and final CI check results (`CI: NO CI` and `CI: PENDING` are not green), any commits pr-shepherd added, the root cause, the fix, test evidence, the validator's verdicts, any similar issues found elsewhere, and the branch to review. Don't merge.
-
-Before the final report or gate, and also if the job escalates or fails, run the orchestrator's **Assessment** steps.
+Steps (the dispatcher's **Opening a job**):
+1. Find the project the report names and check it with `bin/project resolve <name|path>`. If it isn't registered, refuse the job and tell me to register it with `bin/project add <path>`. If no project is named, ask me.
+2. `bin/new-job bug <slug> --project <name|path>`.
+3. Write the bug report in `job.md`, verbatim, and its `intake` Log row.
+4. `bin/start-foreman <job-id>`.
+5. Show `bin/jobs`.

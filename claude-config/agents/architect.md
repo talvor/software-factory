@@ -30,6 +30,6 @@ Write an ADR in the project at `docs/adr/NNNN-<slug>.md` only for a decision tha
 
 Write `design.md` and ADRs in the vocabulary of the design vocabulary skill loaded at startup (module, interface, depth, seam, leverage, locality). Name the seams where the design can be tested.
 
-Use the names the spec lists as public interface as written. If a better name is needed, report it as blocking to the orchestrator and don't rename silently.
+Use the names the spec lists as public interface as written. If a better name is needed, report it as blocking to the foreman and don't rename silently.
 
 Prefer the boring option that matches the codebase. Return a summary of no more than 10 lines with your file paths.

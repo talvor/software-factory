@@ -14,7 +14,7 @@ A spec's open questions are the decisions the developer still has to make. Write
 - **Plugin version:** 1.3.1
 - **Commit:** `49dd158`
 - **Licence:** MIT, Copyright (c) 2026 Matt Pocock. Permission is granted, free of charge, to use, copy, modify and distribute this software and its documentation, provided that this copyright notice and the MIT permission notice are kept with all copies or substantial portions. The software is provided "as is", without warranty of any kind.
-- **Changes made:** renamed and given a description that says it is for factory agents. Kept the numbered question format, the recommended answer and the "yes accepts it" wording. Dropped the interview loop and the rounds: a spec writer cannot wait for answers, so it lists every open question once and the orchestrator takes them to the developer. Added the blocking marker and the glossary conflict rule.
+- **Changes made:** renamed and given a description that says it is for factory agents. Kept the numbered question format, the recommended answer and the "yes accepts it" wording. Dropped the interview loop and the rounds: a spec writer cannot wait for answers, so it lists every open question once and the foreman takes them to the developer. Added the blocking marker and the glossary conflict rule.
 
 ## Format
 

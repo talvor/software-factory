@@ -129,7 +129,7 @@ class Factory:
         self.out = os.path.join(base, "out")
         os.makedirs(self.out)
         os.makedirs(os.path.join(self.root, "bin"))
-        for script in ("foreman-state", "start-foreman"):
+        for script in ("foreman-state", "start-foreman", "close-foreman"):
             if os.path.exists(os.path.join(root, "bin", script)):
                 shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
         self.project = os.path.join(base, "project")
@@ -277,6 +277,8 @@ def test_start(base):
     args = run["args"]
     report(run["cwd"] == f.root, "claude runs from the factory root", run["cwd"])
     report(flag(args, "--agent") == "foreman", "claude --agent foreman", str(args))
+    report(flag(args, "--name") == JOB, "the session is named by the job id, the address the dispatcher nudges",
+           str(args))
     report(re.fullmatch(UUID, flag(args, "--session-id") or "") is not None, "a new --session-id uuid", str(args))
     report(flag(args, "--settings") == ".claude/factory-settings.json", "--settings .claude/factory-settings.json", str(args))
     report(flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md",
@@ -295,8 +297,8 @@ def test_start(base):
     report(run["env"].get("FACTORY_PROJECT") == f.project, "FACTORY_PROJECT is the job's project", str(run["env"]))
     record = session_of(f)
     report(record.get("window") == f"factory:{JOB}" and record.get("session_id") == flag(args, "--session-id")
-           and re.fullmatch(STAMP, record.get("started", "")) is not None,
-           "foreman.session records the window, the session id and the start time", str(record))
+           and re.fullmatch(STAMP, record.get("started", "")) is not None and record.get("name") == JOB,
+           "foreman.session records the window, the session id, its name and the start time", str(record))
 
     done = f.run("start-foreman", JOB)
     report(done.returncode != 0 and len(f.claude_runs()) == 1, "a second plain start is refused", done.stderr)
@@ -368,7 +370,7 @@ def test_recovery(base, option):
                f"{option} ({how}): the dead window is closed and one live window remains", str(windows))
         args, env = runs[1]["args"], runs[1]["env"]
         report(flag(args, "--agent") == "foreman" and flag(args, "--settings") == ".claude/factory-settings.json"
-               and flag(args, "--add-dir") == f.project
+               and flag(args, "--add-dir") == f.project and flag(args, "--name") == JOB
                and flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md"
                and env.get("FACTORY_JOB") == JOB and env.get("FACTORY_PROJECT") == f.project,
                f"{option} ({how}): the same flags and environment", f"{args} {env}")
@@ -390,6 +392,52 @@ def test_recovery(base, option):
                    "--restart prompts to continue after the last Log stage, check the commits and log Stage recovery",
                    prompt)
             report(session_of(f).get("session_id") == new, "--restart records the new session id", str(session_of(f)))
+
+
+PREFIXED = JOB + "-two"  # a job id that starts with another job's id
+
+
+def test_close_and_prefix(base):
+    f, first = started(os.path.join(base, "close"))
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    f.run("start-foreman", PREFIXED)
+    done = f.run("close-foreman", JOB)
+    names = [w["name"] for w in f.tmux()["windows"]]
+    report(done.returncode == 0 and names == [PREFIXED],
+           "close-foreman closes only the window named exactly by the job id, not one it is a prefix of",
+           f"{done.stderr} {names}")
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and [w["name"] for w in f.tmux()["windows"]] == [PREFIXED],
+           "close-foreman with the window already gone closes nothing else and succeeds", done.stderr)
+    done = f.run("close-foreman", JOB[:-2])
+    report([w["name"] for w in f.tmux()["windows"]] == [PREFIXED], "a prefix of a job id closes nothing",
+           str(f.tmux()["windows"]))
+    done = f.run("close-foreman", "../x")
+    report(done.returncode != 0, "close-foreman refuses a job id with a path in it", done.stderr)
+
+    # --resume on the shorter id, whose window is gone, while the longer id's foreman runs.
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = sorted((w["name"], w["dead"]) for w in f.tmux()["windows"])
+    report(done.returncode == 0 and windows == [(JOB, 0), (PREFIXED, 0)],
+           "start-foreman --resume is not stopped, and closes nothing, because of a live window whose name it prefixes",
+           f"{done.stderr} {windows}")
+
+    g = Factory(os.path.join(base, "none"))
+    done = g.run("close-foreman", JOB)
+    report(done.returncode == 0, "close-foreman with no tmux session 'factory' succeeds", done.stderr)
+
+
+def test_restart_stalled(base):
+    """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
+    f, first = started(base)
+    done = f.run("start-foreman", JOB, "--restart")
+    report(done.returncode != 0, "--restart is still refused while the stalled foreman's window is live", done.stderr)
+    f.run("close-foreman", JOB)
+    done = f.run("start-foreman", JOB, "--restart")
+    runs = f.claude_runs()
+    windows = [w for w in f.tmux()["windows"] if w["name"] == JOB]
+    report(done.returncode == 0 and len(runs) == 2 and len(windows) == 1 and windows[0]["dead"] == 0,
+           "after close-foreman, --restart starts a fresh foreman in one live window", f"{done.stderr} {windows}")
 
 
 def test_notification_hook():
@@ -422,7 +470,8 @@ def test_notification_hook():
 base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
-                       ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals)]:
+                       ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
+                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)

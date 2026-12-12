@@ -12,7 +12,7 @@ A change is reviewed along two axes, each by a separate reviewer call so that ne
 
 A change can pass one axis and fail the other. Code that follows every standard but builds the wrong thing passes Standards and fails Spec. Code that does what the spec asked but breaks the project's conventions passes Spec and fails Standards.
 
-Your brief names **one** axis. Review only that axis. Never merge the two, never rerank across them and never start another agent: the orchestrator makes the two calls and presents the reports side by side.
+Your brief names **one** axis. Review only that axis. Never merge the two, never rerank across them and never start another agent: the foreman makes the two calls and presents the reports side by side.
 
 ## Provenance
 
@@ -21,7 +21,7 @@ Your brief names **one** axis. Review only that axis. Never merge the two, never
 - **Plugin version:** 1.3.1
 - **Commit:** `49dd158`
 - **Licence:** MIT, Copyright (c) 2026 Matt Pocock. Permission is granted, free of charge, to use, copy, modify and distribute this software and its documentation, provided that this copyright notice and the MIT permission notice are kept with all copies or substantial portions. The software is provided "as is", without warranty of any kind.
-- **Changes made:** renamed and given a description that says it is for factory agents. Kept the two axes, the fixed list of design smells with its two binding rules, the per-axis briefs and the reason for keeping the axes apart. Dropped pinning the fixed point, finding the spec and the standards sources, starting one sub-agent per axis and aggregating their reports, because the orchestrator now does those steps and no reviewer starts another agent. Dropped the pointer to the source's configuration command. Reports use the factory's finding format and severities.
+- **Changes made:** renamed and given a description that says it is for factory agents. Kept the two axes, the fixed list of design smells with its two binding rules, the per-axis briefs and the reason for keeping the axes apart. Dropped pinning the fixed point, finding the spec and the standards sources, starting one sub-agent per axis and aggregating their reports, because the foreman now does those steps and no reviewer starts another agent. Dropped the pointer to the source's configuration command. Reports use the factory's finding format and severities.
 
 ## Before you start
 

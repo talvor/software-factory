@@ -16,7 +16,7 @@ Use the project's `GLOSSARY.md` terms in task names if it exists, and respect an
 - **Plugin version:** 1.3.1
 - **Commit:** `49dd158`
 - **Licence:** MIT, Copyright (c) 2026 Matt Pocock. Permission is granted, free of charge, to use, copy, modify and distribute this software and its documentation, provided that this copyright notice and the MIT permission notice are kept with all copies or substantial portions. The software is provided "as is", without warranty of any kind.
-- **Changes made:** renamed and given a description that says it is for factory agents. Kept the vertical-slice rules, prefactoring, blocking edges and expand–contract. Dropped the ticket-publishing steps and the step of quizzing the user: here the planner returns a plan and the orchestrator takes it to the developer. Mapped "blocking edges" onto the plan's `Depends on` field and "verifiable on its own" onto `Done when`.
+- **Changes made:** renamed and given a description that says it is for factory agents. Kept the vertical-slice rules, prefactoring, blocking edges and expand–contract. Dropped the ticket-publishing steps and the step of quizzing the user: here the planner returns a plan and the foreman takes it to the developer. Mapped "blocking edges" onto the plan's `Depends on` field and "verifiable on its own" onto `Done when`.
 
 ## Vertical slices
 

@@ -18,12 +18,16 @@ FACTORY_SETTINGS = os.path.join("claude-config", "factory-settings.json")  # pas
 RULES_SKILL = "factory-rules"
 RULES = os.path.join(SKILLS, RULES_SKILL, "SKILL.md")
 FACTORY_CHECK = os.path.join("bin", "factory-check")
-ORCHESTRATOR = os.path.join(AGENTS, "orchestrator.md")
+FOREMAN = os.path.join(AGENTS, "foreman.md")  # holds the pipelines, so its references prove the patterns still match
 # Agents that run jobs and direct specialists: each holds an Agent(...) roster of every specialist, and never pushes.
-MANAGERS = ["orchestrator", "foreman"]
-NOT_SPECIALISTS = {"orchestrator", "foreman", "dispatcher"}  # every other agent file must be on each roster
+MANAGERS = ["foreman"]
+NOT_SPECIALISTS = {"foreman", "dispatcher"}  # every other agent file must be on each roster
+# The dispatcher opens jobs and starts foremen: it starts no specialist, so it has no Agent tool, never pushes, and
+# its frontmatter runs dispatcher-guard.sh on every tool call and at session start.
+DISPATCHER = "dispatcher"
+DISPATCHER_GUARD = re.compile(r"dispatcher-guard\.sh\"?\s+(pretool|session-start)\b")
 
-# Agents that must not write files: they report, and the orchestrator saves their output.
+# Agents that must not write files: they report, and the foreman saves their output.
 READONLY = ["spec-writer", "task-planner", "code-reviewer", "security-reviewer", "performance-reviewer",
             "fix-validator", "release-manager", "incident-investigator", "evaluator", "observer"]
 WRITERS_WITHOUT_WRITE = []  # deliberate exceptions to "every other agent can write", empty today
@@ -256,7 +260,7 @@ def check_refs():
         text = read(rel)
         if text is None:
             continue
-        counted = rel == ORCHESTRATOR
+        counted = rel == FOREMAN
         for number, row in enumerate(text.splitlines(), 1):
             names = []
             step = STEP.match(row)
@@ -271,10 +275,28 @@ def check_refs():
                 hits["skill"] += counted
                 if name not in skills:
                     fail(rel, number, "ref-skill", f"refers to skill '{name}', which has no folder")
-    if os.path.isfile(os.path.join(root, ORCHESTRATOR)):
+    if os.path.isfile(os.path.join(root, FOREMAN)):
         for kind in ("agent", "skill"):
             if not hits[kind]:
-                fail(ORCHESTRATOR, "references", "ref-none", f"no {kind} reference matched; the patterns need updating")
+                fail(FOREMAN, "references", "ref-none", f"no {kind} reference matched; the patterns need updating")
+
+
+def check_dispatcher(tools_by_name):
+    rel = os.path.join(AGENTS, DISPATCHER + ".md")
+    text = read(rel)
+    if text is None:
+        fail(rel, 1, "dispatcher-missing", "the dispatcher has no agent file")
+        return
+    if "Agent" in tools_by_name.get(DISPATCHER, set()):
+        fail(rel, 1, "dispatcher-agent", "the dispatcher lists the Agent tool; it never starts a specialist")
+    rows = [row for _, row in frontmatter(text)[1]]
+    pre = pre_tool_use_block(rows)
+    if not re.search(r"^\s*- matcher:\s*[\"']\*[\"']\s*\n\s*hooks:\s*\n\s*- type: command\s*\n\s*command:[^\n]*"
+                     r"dispatcher-guard\.sh\"?\s+pretool\b", pre, re.M):
+        fail(rel, 1, "dispatcher-guard", "no PreToolUse hook on every tool (matcher \"*\") runs dispatcher-guard.sh pretool")
+    if not any(m.group(1) == "session-start" for m in DISPATCHER_GUARD.finditer("\n".join(rows))) \
+            or not any(re.match(r"^\s+SessionStart:\s*$", row) for row in rows):
+        fail(rel, 1, "dispatcher-guard", "no SessionStart hook runs dispatcher-guard.sh session-start")
 
 
 def walk_commands(node, trail=""):
@@ -354,7 +376,8 @@ REQUIRED_DENY = ["Bash(git push --force *)", "Bash(git push -f *)", "Bash(git pu
 ALLOWED_PUSH_RULE = "Bash(git push -u origin factory/*)"  # the only push that may ever be on the allow list
 NEVER_PUSH = re.compile(r"\b(never|don't|do not)\b[^.\n]*\bpush\b", re.I)
 PUSH_GUARD = "push-guard.sh"
-PUSH_GUARDED = MANAGERS + ["pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
+NEVER_PUSHERS = MANAGERS + [DISPATCHER]  # must say "you never push", name pr-shepherd and carry no push command
+PUSH_GUARDED = NEVER_PUSHERS + ["pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
 GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?(?:Bash|\*)[\"']?\s*\n\s*hooks:\s*\n(?:\s*- type: command\s*\n\s*command:.*\n)*?"
                          r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(PUSH_GUARD), re.M)
 
@@ -399,7 +422,7 @@ def check_push_rules(tools_by_name):
         if not GUARD_ENTRY.search(pre_tool_use_block([row for _, row in frontmatter(text)[1]])):
             fail(rel, 1, "push-guard", f"{name}'s frontmatter has no PreToolUse hook on Bash that runs {PUSH_GUARD}")
     for name, tools in sorted(tools_by_name.items()):
-        if name in MANAGERS or name == "pr-shepherd" or name in READONLY or "Bash" not in tools:
+        if name in NEVER_PUSHERS or name == "pr-shepherd" or name in READONLY or "Bash" not in tools:
             continue
         rel = os.path.join(AGENTS, name + ".md")
         if not NEVER_PUSH.search(read(rel) or ""):
@@ -415,11 +438,11 @@ def check_push_rules(tools_by_name):
             fail(shepherd_rel, 1, "push-rule", "pr-shepherd no longer says 'never push main or master'")
         if 'path-guard.sh" no-tests' not in shepherd:
             fail(shepherd_rel, 1, "push-rule", "pr-shepherd's hook line no longer runs path-guard.sh in no-tests mode")
-    for manager in MANAGERS:
+    for manager in NEVER_PUSHERS:
         rel = os.path.join(AGENTS, manager + ".md")
         text = read(rel)
         if text is None:
-            continue  # a missing file is already reported by the roster checks
+            continue  # a missing file is already reported by the roster or dispatcher checks
         text = text.lower()
         for phrase in ("you never push", "pr-shepherd"):
             if phrase not in text:
@@ -452,6 +475,7 @@ def main():
     run("roster", check_roster)
     run("skills", check_skills)
     run("references", check_refs)
+    run("dispatcher", lambda: check_dispatcher(tools))
     run("settings", lambda: check_settings(modes))
     run("push rules", lambda: check_push_rules(tools))
     counts["types"] = run("expected files", check_expected) or 0

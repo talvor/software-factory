@@ -3,13 +3,13 @@
 #   git [-C <path>] push [-u|--set-upstream] origin factory/<job-id>
 # made by agent_type pr-shepherd. That is the one push pr-shepherd makes. When FACTORY_JOB is set, <job-id>
 # must be exactly $FACTORY_JOB, so one job's pr-shepherd can't push another job's branch. Any other caller
-# (orchestrator, dispatcher, foreman, another specialist, or no agent_type) and anything else (main/master,
+# (dispatcher, foreman, another specialist, or no agent_type) and anything else (main/master,
 # force, +refspec, --delete, --mirror, bare `git push`, another remote, or any other spelling) is refused.
 # The command is split into words as the shell would, so a push is recognised whatever comes before it
 # (command, exec, time, !, {, if, sudo, eval, a git path, git options, a variable holding git) and however
 # its words are quoted or escaped.
 #
-# Usage (from the frontmatter of orchestrator, foreman and pr-shepherd): bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"
+# Usage (from the frontmatter of the dispatcher, foreman and pr-shepherd): bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"
 # Exit 2 blocks the tool call, and stderr is shown to the agent.
 # A block is also logged to metrics/events.jsonl as PushGuardBlock, which
 # bin/factory-check reports. Set PUSH_GUARD_NO_LOG=1 (tests do) to skip the log.

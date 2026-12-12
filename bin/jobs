@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Print the index of open jobs, grouped by who has to act, oldest first in each group.
+usage: jobs              the index (the dispatcher shows it verbatim)
+       jobs --summary    the counts on one line, for the tmux status line
+
+Groups, in order:
+  WAITING ON YOU       a foreman waits on a decision page (its path), or on a permission prompt ("approval in window")
+  AWAITING YOUR MERGE  no foreman runs it any more and it waits on you: awaiting-human-merge (its PR, or its
+                       branch), awaiting-human-approval ("approve and deploy"), or an improvement to apply
+  NEEDS ATTENTION      escalated; dead (its tmux window is gone, or the Claude process in it exited); stalled (its
+                       session is idle per `claude agents --json` and foreman.state names no page); a job whose
+                       foreman finished at an unexpected status; a job with no foreman that waits on nothing above
+  RUNNING              the rest: type, project and current stage
+Closed jobs (merged, applied, done, discarded, abandoned) are left out, and so are jobs/_* folders. Each line
+starts with its age: how long it has waited on its page, otherwise the time since the job's last Log row (or
+since it opened). An improvement shows (factory) as its project. Reads job.md, foreman.session and foreman.state,
+`tmux list-windows -t =factory` and `claude agents --json`; writes nothing. Dead and stalled are worked out here
+on every run and never stored."""
+import datetime, json, os, re, subprocess, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SESSION = "factory"
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}
+GROUPS = [("waiting", "WAITING ON YOU"), ("merge", "AWAITING YOUR MERGE"), ("attention", "NEEDS ATTENTION"),
+          ("running", "RUNNING")]
+STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
+PR = re.compile(r"https://\S+/pull/\d+")
+
+
+def read(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+
+
+def key_values(text):
+    return dict(line.split("=", 1) for line in (text or "").splitlines() if "=" in line)
+
+
+def field(text, name):
+    found = re.search(rf"^- \*\*{re.escape(name)}:\*\* ?(.*)$", text, re.M)
+    return found.group(1).strip() if found else ""
+
+
+def parse_time(text):
+    found = STAMP.search(text or "")
+    if not found:
+        return None
+    try:
+        return datetime.datetime.strptime(found.group(0), "%Y-%m-%d %H:%M")
+    except ValueError:
+        return None
+
+
+def last_log_time(text):
+    times = [parse_time(line.split("|")[1]) for line in text.split("## Log", 1)[-1].splitlines()
+             if line.strip().startswith("|") and len(line.split("|")) > 2]
+    times = [t for t in times if t]
+    return times[-1] if times else None
+
+
+def age(since, now):
+    if since is None:
+        return "?"
+    minutes = max(0, int((now - since).total_seconds() // 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    if minutes < 48 * 60:
+        return f"{minutes // 60}h"
+    return f"{minutes // 1440}d"
+
+
+def windows():
+    """{window name: pane dead (bool)} for the tmux session `factory`, or {} when there is none."""
+    try:
+        done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F", "#{window_name}\t#{pane_dead}"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if done.returncode:
+        return {}
+    found = {}
+    for line in done.stdout.splitlines():
+        name, _, dead = line.partition("\t")
+        # A window counts as live if any window of that name is live.
+        found[name] = found.get(name, True) and dead.strip() == "1"
+    return found
+
+
+def sessions():
+    """{session id: (status, waitingFor)} from `claude agents --json`, or None when it can't be read."""
+    try:
+        done = subprocess.run(["claude", "agents", "--json"], capture_output=True, text=True, timeout=20)
+        listed = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if isinstance(listed, dict):
+        listed = listed.get("agents") or listed.get("sessions")
+    if not isinstance(listed, list):
+        return None
+    return {s.get("sessionId"): (s.get("status") or "", s.get("waitingFor") or "") for s in listed
+            if isinstance(s, dict) and s.get("sessionId")}
+
+
+def classify(job_id, job_dir, text, tmux, claude, now):
+    """(group, age, detail) for an open job."""
+    kind = field(text, "Type") or "?"
+    project = field(text, "Project") if kind != "improve" else ""
+    status = field(text, "Status")
+    who = f"{kind} {project or '(factory)'}"
+    last = last_log_time(text) or parse_time(field(text, "Opened"))
+    record = read(os.path.join(job_dir, "foreman.session"))
+    state = key_values(read(os.path.join(job_dir, "foreman.state")))
+    finished = state.get("finished", "").strip()
+
+    def where_to_merge():
+        found = PR.search(read(os.path.join(job_dir, "ci.md")) or "") or PR.search(text)
+        return found.group(0) if found else (field(text, "Branch") or "no branch recorded")
+
+    if record is None or finished:
+        # A job whose gate was answered waits on the developer: merge it, deploy it, or apply the improvement.
+        if status == "escalated":
+            return "attention", last, f"{who}  escalated"
+        if kind == "improve" and (finished or status.startswith("awaiting-human")):
+            return "merge", last, f"{who}  bin/improve apply {job_id} (or bin/improve discard {job_id})"
+        if status == "awaiting-human-merge":
+            return "merge", last, f"{who}  {where_to_merge()}"
+        if status == "awaiting-human-approval":
+            return "merge", last, f"{who}  approve and deploy"
+        if record is None:
+            return "attention", last, f"{who}  no foreman, status {status or 'unknown'}"
+        return "attention", last, f"{who}  foreman finished ({finished}), status {status or 'unknown'}"
+
+    if job_id not in tmux:
+        return "attention", last, f"{who}  dead: window gone"
+    if tmux[job_id]:
+        return "attention", last, f"{who}  dead: Claude process exited"
+    page = state.get("waiting", "").strip()
+    if page:
+        return "waiting", parse_time(state.get("waiting_since")) or last, f"{who}  jobs/{job_id}/{page}"
+    session_id = key_values(record).get("session_id", "").strip()
+    run_status, waiting_for = (claude or {}).get(session_id, ("", ""))
+    if run_status == "waiting":
+        what = "approval" if "permission" in waiting_for.lower() else (waiting_for or "input")
+        return "waiting", last, f"{who}  {what} in window"
+    if run_status == "idle":
+        return "attention", last, f"{who}  stalled: idle with no page waiting"
+    if status == "escalated":
+        return "attention", last, f"{who}  escalated"
+    return "running", last, f"{who}  {state.get('stage', '').strip() or status or 'starting'}"
+
+
+def main(argv):
+    if argv not in ([], ["--summary"]):
+        sys.exit("usage: jobs [--summary]")
+    now = datetime.datetime.now()
+    jobs_dir = os.path.join(root, "jobs")
+    tmux, claude = windows(), sessions()
+    grouped = {key: [] for key, _ in GROUPS}
+    for job_id in sorted(os.listdir(jobs_dir)) if os.path.isdir(jobs_dir) else []:
+        job_dir = os.path.join(jobs_dir, job_id)
+        text = read(os.path.join(job_dir, "job.md"))
+        if job_id.startswith(("_", ".")) or text is None:
+            continue
+        if (field(text, "Status").split() or [""])[0] in CLOSED:
+            continue
+        group, since, detail = classify(job_id, job_dir, text, tmux, claude, now)
+        grouped[group].append((since or now, job_id, detail))
+
+    if argv == ["--summary"]:
+        print(" · ".join(f"{len(grouped[key])} {word}" for key, word in
+                         (("waiting", "waiting"), ("merge", "merge"), ("attention", "attention"), ("running", "running"))))
+        return
+    for key, title in GROUPS:
+        print(f"{title} ({len(grouped[key])})")
+        for since, job_id, detail in sorted(grouped[key]):
+            print(f"  {age(since, now):>4}  {job_id}  {detail}")
+
+
+main(sys.argv[1:])

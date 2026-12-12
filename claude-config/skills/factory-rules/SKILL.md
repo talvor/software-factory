@@ -5,7 +5,7 @@ description: For factory agents. The factory's house rules (jobs, questions and 
 
 # Software Factory: house rules
 
-This folder is a software factory. The **orchestrator** (the main agent, started with `bin/factory`) takes a job, runs the matching pipeline, and hands each stage to the specialist that owns it, defined in `.claude/agents/`. Every agent here inherits these rules. If a rule here conflicts with the project's own `CLAUDE.md`, follow the project, except for the guardrails below, which always apply. Terms are defined in `GLOSSARY.md`.
+This folder is a software factory. The **dispatcher** (started with `bin/factory`) takes the developer's requests, opens each job and starts its **foreman**, which runs the matching pipeline and hands each stage to the specialist that owns it, defined in `.claude/agents/`. Every agent here inherits these rules. If a rule here conflicts with the project's own `CLAUDE.md`, follow the project, except for the guardrails below, which always apply. Terms are defined in `GLOSSARY.md`.
 
 ## Jobs
 
@@ -15,13 +15,13 @@ This folder is a software factory. The **orchestrator** (the main agent, started
 - Create and edit files only with the Write and Edit tools, never through the shell (heredocs, redirection, in-place editing commands or one-off scripts). Files changed by git, the factory's `bin/` commands and the repo's own tooling (such as install, format, generate, build and test) are fine, as is scratch output in a temporary directory. If a write is refused, stop and report it as blocking. No brief overrides this.
 - Each job has a folder `jobs/<job-id>/` in this factory. `<job-id>` is `YYYYMMDD-<short-slug>`, for example `20261205-invite-teammates`.
 - Agents with write tools write their full output to the file in the job folder that the brief names, then return a **short summary** of no more than 15 lines: what they did, the file path, and any blockers.
-- Read-only agents (planners and reviewers) have no write tools. They return their full output in the reply under the heading their instructions give, and the orchestrator saves it to the job folder.
+- Read-only agents (planners and reviewers) have no write tools. They return their full output in the reply under the heading their instructions give, and the job's foreman saves it to the job folder.
 - Code changes go on the branch `factory/<job-id>`, checked out in the job's worktree. Never commit to `main`/`master`.
 
 ## Questions and approvals for the developer
 
 - Anything the developer must answer or approve is presented on a decision page with **Lavish** (`bin/lavish`, see the `decision-page` skill).
-- Only the orchestrator talks to the developer. Other agents report their questions and documents back to it, marking questions that block progress as **blocking**.
+- Only the dispatcher and each job's foreman talk to the developer: the foreman about its own job, the dispatcher about opening, recovering and closing jobs. Other agents report their questions and documents back to the foreman, marking questions that block progress as **blocking**.
 - Never use `lavish-axi share` or otherwise publish job pages.
 
 ## Assessment
@@ -34,7 +34,7 @@ This folder is a software factory. The **orchestrator** (the main agent, started
 
 The factory makes **no assumptions about a project's stack**. Languages, frameworks, databases, test tools, hosting and conventions are inferred from the project itself, never from defaults.
 
-1. Read the job's `stack.md` (written by the orchestrator at the start of each job), then the project's `CLAUDE.md`, `AGENTS.md` and `README.md` if present.
+1. Read the job's `stack.md` (written by the job's foreman at the start of each job), then the project's `CLAUDE.md`, `AGENTS.md` and `README.md` if present.
 2. Use the real commands for install, lint, typecheck, test and build that `stack.md` records, or that you find in the project's manifests, scripts, Makefile or CI config. Don't guess them. If you can't find a command, say so.
 3. Follow the project's existing patterns (folder layout, naming, error handling, data access, migrations, commit messages) before you introduce anything new. Apply security and performance checks in the terms of the project's actual stack.
 

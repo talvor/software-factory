@@ -1,29 +1,85 @@
 #!/usr/bin/env bash
-# Start the software factory against a registered project (see bin/project).
-#   bin/factory my-web-app                                      # interactive session
-#   bin/factory my-web-app -p "/fix-bug Invite email link 404s"   # one-shot
+# Start the software factory: the dispatcher, in window 0 (named `dispatcher`) of the tmux session `factory`.
+#   bin/factory        no arguments: the developer names the project in each request to the dispatcher
+# Creates the session if it is missing. If the session has no live dispatcher, it opens one; if it has, it starts
+# none. Then it attaches (or switches the client, inside tmux). Foremen open their own windows in the same session
+# through bin/start-foreman.
+# A new dispatcher runs `claude --agent dispatcher` from the factory root with the factory settings, the
+# factory-rules skill (a main --agent session doesn't preload its skills:), a fresh session id and the name
+# factory-dispatcher, by which foremen nudge it. The id and name are recorded in jobs/_dispatcher/session before
+# it starts (its hooks refuse every tool call from any other session). The record is replaced only when the
+# recorded session is no longer alive. The status line shows `bin/jobs --summary`, refreshed every 30 seconds.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+session=factory
+name=factory-dispatcher
+record="$here/jobs/_dispatcher/session"
 
-if [ $# -lt 1 ]; then
-  echo "usage: factory <project-name|path> [extra claude args...]" >&2
-  exit 1
+die() { echo "factory: $*" >&2; exit 1; }
+[ $# -eq 0 ] || die "takes no arguments; start it with bin/factory and name the project in your request to the dispatcher"
+
+# Window id of the live dispatcher, if any. A dead one (its Claude exited, the pane kept by remain-on-exit) is closed.
+live=""
+if tmux has-session -t "=$session" 2>/dev/null; then
+  while IFS=$'\t' read -r id wname dead; do
+    [ "$wname" = dispatcher ] || continue
+    if [ "$dead" = 1 ]; then tmux kill-window -t "$id"; else live="$id"; fi
+  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{window_name}	#{pane_dead}')
 fi
 
-line="$("$here/bin/project" resolve "$1")" || exit 1
-repo="${line#*$'\t'}"; shift
+if [ -z "$live" ]; then
+  # The recorded dispatcher may still be alive outside its window (for example resumed by hand): never a second one.
+  recorded="$(sed -n 's/^session_id=//p' "$record" 2>/dev/null | head -n1)" || recorded=""
+  if [ -n "$recorded" ] && claude agents --json 2>/dev/null \
+      | python3 -I -c 'import json,sys; sys.exit(0 if any(isinstance(s, dict) and s.get("sessionId") == sys.argv[1] for s in json.load(sys.stdin)) else 1)' "$recorded" 2>/dev/null; then
+    die "the dispatcher recorded in jobs/_dispatcher/session ($recorded) is still running outside the window '$session:dispatcher'; use it, or /exit it and run bin/factory again"
+  fi
 
-if ! git -C "$repo" rev-parse --git-dir >/dev/null 2>&1; then
-  echo "factory: $repo is not a git repository" >&2
-  exit 1
+  # The environment is given in full: a tmux server keeps the environment it started with, and this script may run
+  # inside a Claude Code session. Its variables would make the dispatcher a nested session, and FACTORY_* ones would
+  # tie it to one job or project. The developer's own CLAUDE_CODE_* settings are kept.
+  env_args=(env -u FACTORY_PROJECT -u FACTORY_TARGET_REPO -u FACTORY_JOB)
+  for var in CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_CHILD_SESSION \
+      CLAUDE_CODE_CHILD_NOTES_DIR CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET \
+      CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_CODE_EXECPATH CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS CLAUDE_PID CLAUDE_EFFORT; do
+    env_args+=(-u "$var")
+  done
+  id="$(python3 -I -c 'import uuid; print(uuid.uuid4())')"
+  prompt="Start-up: show the index (bin/jobs) and do the catch-up."
+  cmd=("${env_args[@]}" claude --agent dispatcher --session-id "$id" --name "$name"
+       --settings .claude/factory-settings.json --append-system-prompt-file .claude/skills/factory-rules/SKILL.md
+       -- "$prompt")
+
+  # The window opens on a placeholder, gets remain-on-exit (so an exit or crash stays readable as a dead pane), and
+  # is respawned with the dispatcher only after the record is written, which the dispatcher's hooks read at once.
+  placeholder=(cat)
+  if tmux has-session -t "=$session" 2>/dev/null; then
+    live="$(tmux new-window -d -t "=$session:0" -n dispatcher -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}" 2>/dev/null)" \
+      || live="$(tmux new-window -d -t "=$session:" -n dispatcher -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}")"
+  else
+    live="$(tmux new-session -d -s "$session" -n dispatcher -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}")"
+    # Window 0, whatever the developer's base-index.
+    tmux move-window -s "$live" -t "=$session:0" 2>/dev/null || true
+  fi
+  tmux set-option -w -t "$live" remain-on-exit on
+
+  mkdir -p "$(dirname "$record")"
+  printf 'window=%s\nsession_id=%s\nname=%s\nstarted=%s\n' "$session:dispatcher" "$id" "$name" \
+    "$(date '+%Y-%m-%d %H:%M')" > "$record.tmp"
+  mv "$record.tmp" "$record"
+  tmux respawn-window -k -t "$live" -c "$here" -- "${cmd[@]}"
+  echo "factory: dispatcher started in tmux window $session:dispatcher, session $id"
 fi
 
-cd "$here"
-export FACTORY_PROJECT="$repo"
-export FACTORY_TARGET_REPO="$repo"  # old name, kept for now so nothing that still reads it breaks
-# The factory's hooks and house rules are passed here, not loaded from .claude/settings.json or CLAUDE.md,
-# so a plain `claude` session in this folder stays an ordinary session. A main session started with --agent
-# doesn't preload the agent's `skills:`, so the factory-rules skill is appended to the system prompt.
-exec claude --agent orchestrator --settings .claude/factory-settings.json \
-  --append-system-prompt-file .claude/skills/factory-rules/SKILL.md --add-dir "$repo" "$@"
+# set-option takes a pane target, so the session is spelled "=factory:" (a bare "=factory" names no session).
+tmux set-option -t "=$session:" status-interval 30
+tmux set-option -t "=$session:" status-right-length 80
+tmux set-option -t "=$session:" status-right "#('$here/bin/jobs' --summary)"
+
+tmux select-window -t "$live"
+if [ -n "${TMUX:-}" ]; then
+  tmux switch-client -t "=$session"
+else
+  exec tmux attach-session -t "=$session"
+fi

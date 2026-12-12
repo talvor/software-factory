@@ -9,7 +9,8 @@
 # skill (a main --agent session doesn't preload its skills:), FACTORY_JOB=<job-id>, and, unless the job is an
 # improvement (no project), FACTORY_PROJECT and --add-dir set to the job's project. No permission flags are
 # passed, so it runs in the same permission mode and with the same ask and deny lists as any factory session.
-# Writes jobs/<job-id>/foreman.session: window, session_id, started (YYYY-MM-DD HH:MM) and mode.
+# The session is named by the job id (--name), the address the dispatcher nudges it by.
+# Writes jobs/<job-id>/foreman.session: window, session_id, name, started (YYYY-MM-DD HH:MM) and mode.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -84,7 +85,7 @@ case "$mode" in
     prompt="Recovery of job $job: you are a fresh foreman replacing one that stopped. Read jobs/$job/job.md, jobs/$job/foreman.state and jobs/$job/instructions.md. Write a job.md Log row with Stage recovery saying what happened and what was chosen. Then continue after the last stage in the Log, checking the worktree's commits for half-done work first." ;;
 esac
 
-cmd=("${env_args[@]}" claude --agent foreman "${id_args[@]}" --settings .claude/factory-settings.json
+cmd=("${env_args[@]}" claude --agent foreman "${id_args[@]}" --name "$job" --settings .claude/factory-settings.json
      --append-system-prompt-file .claude/skills/factory-rules/SKILL.md "${dir_args[@]}" -- "$prompt")
 # `--` ends the options: --add-dir takes several values and would otherwise swallow the prompt.
 
@@ -99,7 +100,7 @@ fi
 tmux set-option -w -t "$wid" remain-on-exit on
 tmux respawn-window -k -t "$wid" -c "$here" -- "${cmd[@]}"
 
-printf 'window=%s\nsession_id=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$(date '+%Y-%m-%d %H:%M')" "$mode" \
+printf 'window=%s\nsession_id=%s\nname=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$job" "$(date '+%Y-%m-%d %H:%M')" "$mode" \
   > "$record.tmp"
 mv "$record.tmp" "$record"
 echo "start-foreman: $job: foreman ($mode) in tmux window $window, session $id. Watch it with: tmux attach -t $session"

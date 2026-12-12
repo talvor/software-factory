@@ -101,8 +101,8 @@ if status in ("", "new"):
 elif status not in STATUSES:
     report("WARN", "status", f"'{status}' is not a known status")
 # stack.md is written before any specialist runs: the first Log row naming it in its Output cell must come
-# before the first row whose Agent is not the orchestrator, the dispatcher, the foreman or the developer
-# (rows with no Agent are skipped).
+# before the first row whose Agent is not the dispatcher, the foreman or the developer (rows with no Agent are
+# skipped). `orchestrator` stays in the list for jobs recorded before it was retired.
 NOT_SPECIALISTS = ("orchestrator", "dispatcher", "foreman", "developer")
 if kind in ("feature", "bug"):
     first_agent = next((i for i, row in enumerate(rows) if row[2] and row[2].lower() not in NOT_SPECIALISTS), None)
@@ -202,12 +202,14 @@ else:
                         key_values(session_text).get("session_id", "").strip()):
         report("FAIL", "foreman-session", "foreman.session names no session id (session_id=<uuid>)")
     # 2. One writer: no dispatcher row from the foreman's first row until Assessment (an assessment stage row, or
-    # an evaluator or observer row), or the end of the Log when there is none yet.
+    # an evaluator or observer row). With no Assessment, until the dispatcher's first `handover` row (it took the
+    # job over because even stopping the foreman failed), or the end of the Log when there is neither yet.
     first = next((i for i, row in enumerate(rows) if "foreman" in agents_of(row)), None)
     if first is not None:
         assessed = [i for i, row in enumerate(rows) if i > first and (row[1].strip().lower() == "assessment"
                     or {"evaluator", "observer"} & set(agents_of(row)))]
-        end = assessed[-1] if assessed else len(rows)
+        handover = [i for i, row in enumerate(rows) if i > first and row[1].strip().lower() == "handover"]
+        end = assessed[-1] if assessed else handover[0] if handover else len(rows)
         for i in range(first + 1, end):
             if "dispatcher" in agents_of(rows[i]):
                 report("FAIL", "foreman-owner", f"the dispatcher wrote Log row {i + 1} while the foreman owned job.md")

@@ -3,14 +3,24 @@
 usage: path-guard-test        exit 1 if any case fails
 
 Feeds claude-config/hooks/path-guard.sh the JSON a PreToolUse hook receives, with CLAUDE_PROJECT_DIR set to a
-made-up factory root, and checks the exit code (0 allows, 2 blocks). The made-up root has no bin/, so a block
-logs nothing. Writes nothing."""
-import json, os, subprocess, sys
+throwaway factory root, and checks the exit code (0 allows, 2 blocks). The root has no bin/, so a block logs
+nothing. It holds a few job folders in each foreman state, for the dispatcher's job.md rule. Writes only to a
+temporary directory."""
+import json, os, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 GUARD = os.path.join(root, "claude-config", "hooks", "path-guard.sh")
-F = "/nonexistent/factory"
+F = os.path.realpath(tempfile.mkdtemp(prefix="path-guard-test-"))
 J, K = "20261211-mine", "20261211-other"
+# Jobs as the dispatcher sees them: no foreman yet, a running foreman, a finished one, and one whose foreman was
+# started but has written no state yet.
+NEW, RUNNING, FINISHED, STARTED = "20261211-new", "20261211-running", "20261211-finished", "20261211-started"
+FOLDERS = {
+    NEW: {},
+    RUNNING: {"foreman.session": "session_id=x\n", "foreman.state": "stage=build\nwaiting=\nwaiting_since=\nfinished=\n"},
+    FINISHED: {"foreman.session": "session_id=x\n", "foreman.state": "stage=gate\nwaiting=\nwaiting_since=\nfinished=gate-answered\n"},
+    STARTED: {"foreman.session": "session_id=x\n"},
+}
 WT = f"{F}/worktrees/proj/{J}"
 UNSET = object()  # no agent_type field in the payload
 
@@ -45,23 +55,48 @@ CASES = [
     ("foreman writes a path ending in '/.'", "factory", "foreman", J, f"{F}/jobs/{J}/.", 2),
     ("implementer writes foreman.state through a '.' segment", "code", "implementer", J, f"{F}/jobs/{J}/./foreman.state", 2),
     ("implementer writes instructions.md through '//'", "code", "implementer", J, f"{F}/jobs/{J}//instructions.md", 2),
-    ("orchestrator writes a job folder through '//'", "factory", "orchestrator", None, f"{F}/jobs//{K}/job.md", 2),
+    ("dispatcher writes a job.md through '//'", "factory", "dispatcher", None, f"{F}/jobs//{NEW}/job.md", 2),
     ("a dot file is not a '.' segment", "factory", "foreman", J, f"{F}/jobs/{J}/.notes.md", 0),
     # A missing agent_type is restricted: a foreman's resumed session reports none.
     ("no agent_type, FACTORY_JOB set, own job folder", "factory", UNSET, J, f"{F}/jobs/{J}/stack.md", 0),
     ("no agent_type, FACTORY_JOB set, instructions.md", "factory", UNSET, J, f"{F}/jobs/{J}/instructions.md", 2),
     ("no agent_type, FACTORY_JOB set, another job", "factory", UNSET, J, f"{F}/jobs/{K}/stack.md", 2),
     ("empty agent_type, FACTORY_JOB set, foreman.state", "factory", "", J, f"{F}/jobs/{J}/foreman.state", 2),
+    # With no FACTORY_JOB, a missing agent_type gets the dispatcher's rule, the narrowest one without a job.
     ("no agent_type, no FACTORY_JOB, worktree code", "factory", UNSET, None, f"{WT}/src/app.py", 2),
-    ("no agent_type, no FACTORY_JOB, a job folder", "factory", UNSET, None, f"{F}/jobs/{K}/job.md", 0),
-    ("no agent_type, no FACTORY_JOB, metrics/", "factory", UNSET, None, f"{F}/metrics/x.csv", 0),
-    # The orchestrator's rule is unchanged: jobs/ and metrics/.
-    ("orchestrator writes any job folder", "factory", "orchestrator", None, f"{F}/jobs/{K}/job.md", 0),
-    ("orchestrator writes metrics/", "factory", "orchestrator", None, f"{F}/metrics/x.csv", 0),
-    ("orchestrator writes worktree code", "factory", "orchestrator", None, f"{WT}/src/app.py", 2),
-    # The dispatcher is a restricted caller. Its write rules come with the dispatcher, so until then it writes nothing.
-    ("dispatcher writes a job folder", "factory", "dispatcher", None, f"{F}/jobs/{J}/job.md", 2),
+    ("no agent_type, no FACTORY_JOB, a job's stage output", "factory", UNSET, None, f"{F}/jobs/{NEW}/spec.md", 2),
+    ("no agent_type, no FACTORY_JOB, metrics/", "factory", UNSET, None, f"{F}/metrics/x.csv", 2),
+    ("no agent_type, no FACTORY_JOB, instructions.md", "factory", UNSET, None, f"{F}/jobs/{RUNNING}/instructions.md", 0),
+    ("no agent_type, no FACTORY_JOB, a running job's job.md", "factory", UNSET, None, f"{F}/jobs/{RUNNING}/job.md", 2),
+    # The orchestrator is retired: an agent still calling itself that writes nothing.
+    ("retired orchestrator writes a job folder", "factory", "orchestrator", None, f"{F}/jobs/{K}/job.md", 2),
+    ("retired orchestrator writes metrics/", "factory", "orchestrator", None, f"{F}/metrics/x.csv", 2),
+    # The dispatcher writes jobs/_intake/, any job's instructions.md, and job.md only while no foreman owns it.
+    ("dispatcher writes a decision page in jobs/_intake/", "factory", "dispatcher", None, f"{F}/jobs/_intake/q.html", 0),
+    ("dispatcher writes in a folder under jobs/_intake/", "factory", "dispatcher", None, f"{F}/jobs/_intake/x/01.html", 0),
+    ("dispatcher writes instructions.md of a running job", "factory", "dispatcher", None, f"{F}/jobs/{RUNNING}/instructions.md", 0),
+    ("dispatcher writes instructions.md by a relative path", "factory", "dispatcher", None, f"jobs/{RUNNING}/instructions.md", 0),
+    ("dispatcher writes job.md before a foreman starts", "factory", "dispatcher", None, f"{F}/jobs/{NEW}/job.md", 0),
+    ("dispatcher writes job.md after the foreman finished", "factory", "dispatcher", None, f"{F}/jobs/{FINISHED}/job.md", 0),
+    ("dispatcher writes job.md while the foreman runs", "factory", "dispatcher", None, f"{F}/jobs/{RUNNING}/job.md", 2),
+    ("dispatcher writes job.md of a foreman with no state yet", "factory", "dispatcher", None, f"{F}/jobs/{STARTED}/job.md", 2),
+    ("dispatcher writes job.md of a running job by a relative path", "factory", "dispatcher", None, f"jobs/{RUNNING}/job.md", 2),
+    # Job folders are made by bin/new-job and bin/improve start, never by the dispatcher's Write.
+    ("dispatcher creates job.md of a job with no folder", "factory", "dispatcher", None, f"{F}/jobs/20261211-nojob/job.md", 2),
+    ("dispatcher creates instructions.md of a job with no folder", "factory", "dispatcher", None,
+     f"{F}/jobs/20261211-nojob/instructions.md", 2),
+    ("dispatcher writes a stage output", "factory", "dispatcher", None, f"{F}/jobs/{NEW}/spec.md", 2),
+    ("dispatcher writes follow-up.md", "factory", "dispatcher", None, f"{F}/jobs/{FINISHED}/follow-up.md", 2),
+    ("dispatcher writes foreman.state", "factory", "dispatcher", None, f"{F}/jobs/{FINISHED}/foreman.state", 2),
+    ("dispatcher writes foreman.session", "factory", "dispatcher", None, f"{F}/jobs/{NEW}/foreman.session", 2),
+    ("dispatcher writes a decision page in a job folder", "factory", "dispatcher", None, f"{F}/jobs/{NEW}/review/01.html", 2),
+    ("dispatcher writes its own session record", "factory", "dispatcher", None, f"{F}/jobs/_dispatcher/session", 2),
+    ("dispatcher writes the job template", "factory", "dispatcher", None, f"{F}/jobs/_template/job.md", 2),
+    ("dispatcher writes metrics/", "factory", "dispatcher", None, f"{F}/metrics/x.csv", 2),
     ("dispatcher writes worktree code", "factory", "dispatcher", None, f"{WT}/src/app.py", 2),
+    ("dispatcher writes the factory's instructions", "factory", "dispatcher", None, f"{F}/claude-config/agents/x.md", 2),
+    ("dispatcher writes a job.md outside the factory", "factory", "dispatcher", None, f"/elsewhere/jobs/{NEW}/job.md", 2),
+    ("dispatcher with FACTORY_JOB set keeps its own rule", "factory", "dispatcher", J, f"{F}/jobs/{J}/stack.md", 2),
     # Any other agent_type is a specialist, left to its own hook.
     ("specialist under the foreman's factory hook", "factory", "implementer", J, f"{WT}/src/app.py", 0),
     ("specialist named like nothing known", "factory", "probe", J, f"{F}/anything", 0),
@@ -95,10 +130,18 @@ def exit_code(mode, agent, job, path):
 
 if not os.path.isfile(GUARD):
     sys.exit(f"path-guard-test: {GUARD} does not exist")
-for name, mode, agent, job, path, want in CASES:
-    got = exit_code(mode, agent, job, path)
-    ok = got == want
-    failed += not ok
-    print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {name}" + ("" if ok else f" (exit {got})"))
+try:
+    for job_id, files in FOLDERS.items():
+        os.makedirs(os.path.join(F, "jobs", job_id))
+        for name, text in {"job.md": "# Job\n", **files}.items():
+            with open(os.path.join(F, "jobs", job_id, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+    for name, mode, agent, job, path, want in CASES:
+        got = exit_code(mode, agent, job, path)
+        ok = got == want
+        failed += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {name}" + ("" if ok else f" (exit {got})"))
+finally:
+    shutil.rmtree(F, ignore_errors=True)
 print(f"path-guard-test: {'FAILED' if failed else 'OK'} ({len(CASES)} cases)")
 sys.exit(1 if failed else 0)
