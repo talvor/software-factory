@@ -5,7 +5,7 @@ usage: improve-test        exit 1 if any case fails
 Each case opens an improvement job in a temporary git repo, makes one change, commits it and
 runs `improve check`. Proposals that widen an agent's inputs (skill list, vendored skill) must be
 rejected; ordinary instruction edits must pass. Writes only to a temporary directory."""
-import os, re, shutil, subprocess, sys, tempfile
+import datetime, os, pty, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENT = "---\nname: helper\ndescription: Helps.\ntools: Read\nmodel: inherit\n{extra}---\n\nYou help.\n"
@@ -21,6 +21,12 @@ DISPATCHER = ("---\nname: dispatcher\ndescription: Opens jobs.\ntools: Read\nmod
               "## Hard rules\n\nYou never push.\n")
 
 # Environment for `improve apply` runs: a git identity, so the merge works on a machine with none configured.
+AWAITING = "- **Status:** awaiting-human-merge"
+APPLIED = "improvement merged"
+DISCARDED = "improvement discarded; worktree and branch removed"
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+INSTALL_OK = "#!/bin/sh\nexit 0\n"
+INSTALL_FAIL = "#!/bin/sh\nexit 1\n"
 APPLY_ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
              "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 
@@ -117,7 +123,6 @@ for name, change, code, expect in cases:
 def apply_case(unfinished, answers):
     """Run `improve apply` on a pty (it refuses without a terminal) with `answers` typed in, in a copy of the
     factory holding foreman folders for `unfinished` job ids. Returns (exit code, terminal output)."""
-    import pty
     repo = build()
     try:
         shutil.copy(os.path.join(root, "bin", "slots"), os.path.join(repo, "bin", "slots"))
@@ -179,12 +184,6 @@ for name, unfinished, answers, merged, expect in [
         shutil.rmtree(repo, ignore_errors=True)
 
 # --- status and Log row after apply and discard (#65). Criterion numbers refer to the spec. ---
-import datetime, pty
-
-GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
-INSTALL_OK = "#!/bin/sh\nexit 0\n"
-INSTALL_FAIL = "#!/bin/sh\nexit 1\n"
-
 def opened(install=INSTALL_OK, unfinished=()):
     """A temporary factory with one improvement job whose proposal (one agent edit) is committed.
     Returns (repo, job id, worktree). jobs/ is ignored by git, as in the real factory."""
@@ -278,12 +277,7 @@ def report(name, problem):
     failed += bool(problem)
     print(f"{'ok  ' if not problem else 'FAIL'} {name}" + (f": {problem}" if problem else ""))
 
-AWAITING = "- **Status:** awaiting-human-merge"
-APPLIED = "improvement applied; worktree and branch removed"
-DISCARDED = "improvement discarded; worktree and branch removed"
-
 def scenario(name, body):
-    repo = None
     try:
         problem = body()
     except Exception as error:  # a broken case is a failed case
@@ -291,7 +285,7 @@ def scenario(name, body):
     report(name, problem)
 
 def apply_confirmed():
-    repo, job, tree = opened()
+    repo, job, _tree = opened()
     try:
         before = read_bytes(repo, job)
         if AWAITING.encode() not in before:
@@ -367,7 +361,7 @@ refused("end of input at the merge prompt", [None])
 refused("end of input at the foremen prompt", [None], unfinished=["20261201-run"])
 refused("merge fails (conflict)", ["y"], prep=conflict)
 
-def discard_case(name, mutate, status_check, expect_warn=None, create_missing=False):
+def discard_case(name, mutate, status_check, expect_warn=None):
     def body():
         repo, job, tree = opened()
         try:
@@ -382,7 +376,7 @@ def discard_case(name, mutate, status_check, expect_warn=None, create_missing=Fa
                 return f"no 'Discarded <id>' message: {out}"
             if os.path.exists(tree):
                 return "worktree still exists"
-            if run(repo, "git", "branch", "--list", f"improve/*").stdout.strip():
+            if run(repo, "git", "branch", "--list", "improve/*").stdout.strip():
                 return "branch still exists"
             if expect_warn and expect_warn not in err:
                 return f"expected a warning on stderr containing {expect_warn!r}: {err!r}"
@@ -407,13 +401,17 @@ def rewrite(fn):
 discard_case("status discarded, one Log row, worktree and branch removed (4, 7, 9)", noop, standard)
 discard_case("status with extra text is replaced whole",
              rewrite(lambda t: t.replace(AWAITING, AWAITING + " (PR #12)")), standard)
-discard_case("log without a trailing newline: row lands on its own line",
-             rewrite(lambda t: t.rstrip("\n")), lambda r, j, b, n: changed_only(b + b"\n", read_bytes(r, j).rstrip(b"\n") + b"\n", "discarded", DISCARDED, n))
-discard_case("log with trailing blank lines: row lands right after the last table row",
-             rewrite(lambda t: t.rstrip("\n") + "\n\n\n"),
-             lambda r, j, b, n: changed_only(b.rstrip(b"\n") + b"\n", read_bytes(r, j).rstrip(b"\n") + b"\n", "discarded", DISCARDED, n))
+def newline_normalised(repo, job, before, now):
+    """Compare ignoring trailing newlines: both sides are given exactly one."""
+    after = read_bytes(repo, job)
+    return changed_only(before.rstrip(b"\n") + b"\n", after.rstrip(b"\n") + b"\n", "discarded", DISCARDED, now)
 
-def no_log_section(repo, job, before, now):
+discard_case("log without a trailing newline: row lands on its own line",
+             rewrite(lambda t: t.rstrip("\n")), newline_normalised)
+discard_case("log with trailing blank lines: row lands right after the last table row",
+             rewrite(lambda t: t.rstrip("\n") + "\n\n\n"), newline_normalised)
+
+def no_log_section(repo, job, _before, now):
     text = read_bytes(repo, job).decode()
     lines = text.rstrip("\n").split("\n")
     if "- **Status:** discarded" not in lines:
@@ -465,6 +463,27 @@ def discard_fails():
     finally:
         shutil.rmtree(repo, ignore_errors=True)
 scenario("discard fails before removing anything: job.md unchanged, non-zero exit (8)", discard_fails)
+
+def discard_applied():
+    """A2: discard must not overwrite `applied`; it refuses before removing anything."""
+    repo, job, tree = opened()
+    try:
+        text = read_bytes(repo, job).decode().replace(AWAITING, "- **Status:** applied")
+        write(repo, f"jobs/{job}/job.md", text)
+        before = read_bytes(repo, job)
+        code, out, err = improve(repo, "discard", job)
+        if code == 0:
+            return f"wanted a non-zero exit: {out}{err}"
+        if not (out + err).strip():
+            return "wanted a message saying why"
+        if not os.path.exists(tree):
+            return "worktree was removed"
+        if not run(repo, "git", "branch", "--list", "improve/*").stdout.strip():
+            return "branch was removed"
+        return None if read_bytes(repo, job) == before else "job.md changed"
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+scenario("discard refuses a job whose status is applied: nothing removed, job.md unchanged (A2)", discard_applied)
 
 print("improve-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)
