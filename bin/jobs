@@ -10,7 +10,10 @@ Groups, in order:
   NEEDS ATTENTION      escalated; dead (its tmux window is gone, or the Claude process in it exited); stalled (its
                        session is idle per `claude agents --json` and foreman.state names no page); a job whose
                        foreman finished at an unexpected status; a job with no foreman that waits on nothing above
-  RUNNING              the rest: type, project and current stage
+  RUNNING              the rest: type, project and current stage; plus queued jobs (opened, waiting for a free
+                       slot: see bin/slots), marked "queued"
+A job whose foreman has not finished and whose `Factory version` in job.md differs from the installed one
+(.claude/VERSION) is marked "[factory changed: <its version> -> <current>]", in whatever group it is.
 Closed jobs (merged, applied, done, discarded, abandoned) are left out, and so are jobs/_* folders. Each line
 starts with its age: how long it has waited on its page, otherwise the time since the job's last Log row (or
 since it opened). An improvement shows (factory) as its project. Reads job.md, foreman.session and foreman.state,
@@ -128,6 +131,8 @@ def classify(job_id, job_dir, text, tmux, claude, now):
             return "merge", last, f"{who}  {where_to_merge()}"
         if status == "awaiting-human-approval":
             return "merge", last, f"{who}  approve and deploy"
+        if record is None and status == "queued":  # opened, waiting for a free slot (bin/slots); the dispatcher starts it
+            return "running", last, f"{who}  queued"
         if record is None:
             return "attention", last, f"{who}  no foreman, status {status or 'unknown'}"
         return "attention", last, f"{who}  foreman finished ({finished}), status {status or 'unknown'}"
@@ -157,6 +162,7 @@ def main(argv):
     now = datetime.datetime.now()
     jobs_dir = os.path.join(root, "jobs")
     tmux, claude = windows(), sessions()
+    current = (read(os.path.join(root, ".claude", "VERSION")) or "").strip()  # the installed factory version
     grouped = {key: [] for key, _ in GROUPS}
     for job_id in sorted(os.listdir(jobs_dir)) if os.path.isdir(jobs_dir) else []:
         job_dir = os.path.join(jobs_dir, job_id)
@@ -166,6 +172,11 @@ def main(argv):
         if (field(text, "Status").split() or [""])[0] in CLOSED:
             continue
         group, since, detail = classify(job_id, job_dir, text, tmux, claude, now)
+        started_on = field(text, "Factory version")
+        unfinished = os.path.isfile(os.path.join(job_dir, "foreman.session")) and not key_values(
+            read(os.path.join(job_dir, "foreman.state"))).get("finished", "").strip()
+        if unfinished and current and started_on and started_on != current:
+            detail += f"  [factory changed: {started_on} -> {current}]"
         grouped[group].append((since or now, job_id, detail))
 
     if argv == ["--summary"]:

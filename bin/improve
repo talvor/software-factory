@@ -57,7 +57,7 @@ def project_terms():
         rows = [l.rstrip("\n").split("\t") for l in open(os.path.join(root, "projects.tsv"))]
     except OSError:
         return []
-    return [t for row in rows for t in row if t]
+    return [t for row in rows for t in row[:2] if t]  # name and path; the third column is a flag, not a project term
 
 def problems(job_id):
     tree, branch = paths(job_id)
@@ -129,11 +129,24 @@ def start(slug):
         print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
     print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
 
+def running_foremen():
+    """Ids of jobs with an unfinished foreman, from `bin/slots running` (the one place that knows)."""
+    done = subprocess.run([os.path.join(root, "bin", "slots"), "running"], capture_output=True, text=True)
+    if done.returncode:
+        die("can't tell which foremen are running (bin/slots failed)")
+    return done.stdout.split()
+
 def apply(job_id):
     if not sys.stdin.isatty():
         die("apply must be run by the developer in a terminal")
     verify(job_id)
     tree, branch = paths(job_id)
+    running = running_foremen()
+    if running:
+        print("These foremen are still running; a change merged now mixes old and new instructions in their jobs:")
+        print("".join(f"  {job}\n" for job in running), end="")
+        if input("Apply anyway? [y/N] ").strip().lower() != "y":
+            die("not applied")
     if git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):
         die("commit or stash your changes to the factory first")
     print(git(root, "diff", f"HEAD...{branch}"))
