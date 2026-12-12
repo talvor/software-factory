@@ -199,7 +199,7 @@ def apply(job_id):
     if ask(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ") != "y":
         die("not applied")
     git(root, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
-    record(job_id, "applied", "improvement merged; worktree and branch removed")
+    record(job_id, "applied", "improvement merged")
     subprocess.run(["bash", os.path.join(root, "bin", "install")], check=True)
     git(root, "worktree", "remove", tree)
     git(root, "branch", "-d", branch)
