@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Test `bin/project exclusive` and that the registry's third column does not leak into the other commands.
+usage: project-test        exit 1 if any case fails
+
+Registers throwaway git repositories in a throwaway copy of the factory. Writes only to a temporary directory."""
+import os, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+base = tempfile.mkdtemp(prefix="project-test-")
+env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_"))}
+env.update(HOME=base, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+factory = os.path.join(base, "factory")
+os.makedirs(os.path.join(factory, "bin"))
+shutil.copy(os.path.join(root, "bin", "project"), os.path.join(factory, "bin", "project"))
+
+
+def sh(*cmd, cwd=base):
+    return subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def project(*args):
+    done = sh("bash", os.path.join(factory, "bin", "project"), *args)
+    return done.returncode, done.stdout, done.stderr
+
+
+def repo(name):
+    path = os.path.join(base, name)
+    os.makedirs(path)
+    sh("git", "init", "-q", "-b", "main", cwd=path)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x", cwd=path)
+    return os.path.realpath(path)
+
+
+def registry():
+    return open(os.path.join(factory, "projects.tsv"), encoding="utf-8").read().splitlines()
+
+
+try:
+    shop, shop2 = repo("shop"), repo("shop2")
+    project("add", shop, "shop")
+    project("add", shop2, "shop2")
+    report(project("list")[1].splitlines() == [f"shop\t{shop}", f"shop2\t{shop2}"], "exclusive is off by default")
+    code, out, _ = project("exclusive", "shop")
+    report(code == 0 and out.strip() == "shop: not exclusive", "exclusive <name> shows the flag", out)
+    code, out, _ = project("exclusive", "shop", "on")
+    report(code == 0 and registry() == [f"shop\t{shop}\texclusive", f"shop2\t{shop2}"],
+           "exclusive on marks only that project (a name that is a prefix of another is exact)", registry())
+    report(project("exclusive", "shop")[1].strip() == "shop: exclusive", "exclusive <name> then reports it")
+    report(project("exclusive", "shop", "on")[0] == 0 and registry()[0].count("exclusive") == 1, "on twice is harmless")
+    report(project("resolve", "shop")[1] == f"shop\t{shop}\n", "resolve still prints name and path only")
+    report(project("resolve", shop)[1] == f"shop\t{shop}\n", "resolve by path prints name and path only")
+    code, out, _ = project("exclusive", "shop", "off")
+    report(code == 0 and registry() == [f"shop\t{shop}", f"shop2\t{shop2}"], "exclusive off clears it", registry())
+    project("exclusive", "shop2", "on")
+    report(project("remove", "shop2")[0] == 0 and registry() == [f"shop\t{shop}"], "remove drops a marked project")
+    for label, args in (("unknown project", ["exclusive", "nope", "on"]), ("bad flag", ["exclusive", "shop", "maybe"]),
+                        ("a name with a glob or regex character", ["exclusive", "sh.p", "on"]),
+                        ("no name", ["exclusive"]), ("too many words", ["exclusive", "shop", "on", "x"])):
+        report(project(*args)[0] != 0 and registry() == [f"shop\t{shop}"], f"exclusive refuses {label}")
+    project("add", repo("again"), "again")
+    project("exclusive", "again", "on")
+    report(project("add", os.path.join(base, "again"), "other")[0] != 0, "a marked project's path is still found as registered")
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+
+print("project-test: " + ("FAILED" if failed else "OK"))
+sys.exit(1 if failed else 0)

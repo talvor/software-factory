@@ -4,6 +4,8 @@
 #   bin/project list
 #   bin/project remove <name>
 #   bin/project resolve <name|path>     # prints name<TAB>path, fails if not registered
+#   bin/project exclusive <name> [on|off]   # show or set the exclusive flag (off by default): an exclusive
+#                                       # project has at most one running foreman; a third column of projects.tsv
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -11,7 +13,7 @@ registry="$here/projects.tsv"
 tab=$'\t'
 
 die() { echo "project: $*" >&2; exit 1; }
-usage() { echo "usage: project add <path> [name] | list | remove <name> | resolve <name|path>" >&2; exit 1; }
+usage() { echo "usage: project add <path> [name] | list | remove <name> | resolve <name|path> | exclusive <name> [on|off]" >&2; exit 1; }
 
 # Prints the physical top-level directory of the git checkout containing $1.
 toplevel() {
@@ -21,8 +23,10 @@ toplevel() {
   (cd "$top" && pwd -P)
 }
 
-by_name() { [ -f "$registry" ] && awk -F'\t' -v k="$1" '$1 == k { print; f = 1; exit } END { exit !f }' "$registry"; }
-by_path() { [ -f "$registry" ] && K="$1" awk -F'\t' '$2 == ENVIRON["K"] { print; f = 1; exit } END { exit !f }' "$registry"; }
+# Both print name<TAB>path only; the optional third column (exclusive) is read with is_exclusive.
+by_name() { [ -f "$registry" ] && K="$1" awk -F'\t' '$1 == ENVIRON["K"] { print $1 "\t" $2; f = 1; exit } END { exit !f }' "$registry"; }
+by_path() { [ -f "$registry" ] && K="$1" awk -F'\t' '$2 == ENVIRON["K"] { print $1 "\t" $2; f = 1; exit } END { exit !f }' "$registry"; }
+is_exclusive() { K="$1" awk -F'\t' '$1 == ENVIRON["K"] && $3 == "exclusive" { f = 1 } END { exit !f }' "$registry"; }
 
 cmd="${1:-}"; [ $# -gt 0 ] && shift
 
@@ -45,10 +49,22 @@ case "$cmd" in
   list)
     if [ -s "$registry" ]; then cat "$registry"; else echo "No projects registered. Add one with: bin/project add <path>" >&2; fi
     ;;
+  exclusive)
+    [ $# -ge 1 ] && [ $# -le 2 ] || usage
+    by_name "$1" >/dev/null || die "no project named '$1'"
+    case "${2:-}" in
+      "") ;;
+      on|off)
+        K="$1" F="$2" awk -F'\t' 'BEGIN { OFS = "\t" } $1 == ENVIRON["K"] { if (ENVIRON["F"] == "on") print $1, $2, "exclusive"; else print $1, $2; next } { print }' "$registry" > "$registry.tmp"
+        mv "$registry.tmp" "$registry" ;;
+      *) usage ;;
+    esac
+    if is_exclusive "$1"; then echo "$1: exclusive"; else echo "$1: not exclusive"; fi
+    ;;
   remove)
     [ $# -eq 1 ] || usage
     by_name "$1" >/dev/null || die "no project named '$1'"
-    awk -F'\t' -v k="$1" '$1 != k' "$registry" > "$registry.tmp"
+    K="$1" awk -F'\t' '$1 != ENVIRON["K"]' "$registry" > "$registry.tmp"
     mv "$registry.tmp" "$registry"
     echo "Removed '$1' (the repository, its branches and worktrees are untouched)"
     ;;

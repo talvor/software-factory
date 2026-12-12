@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Test bin/slots, which decides how many foremen run at once and which queued jobs start next.
+usage: slots-test        exit 1 if any case fails
+
+Builds a throwaway factory root with job folders and a projects.tsv, and runs a copy of bin/slots in it.
+No tmux or Claude is involved. Writes only to a temporary directory."""
+import datetime, os, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+NOW = datetime.datetime.now()
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def stamp(minutes_ago):
+    return (NOW - datetime.timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M")
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+class Factory:
+    def __init__(self, projects="shop\t/p/shop\nplain\t/p/plain\nports\t/p/ports\texclusive\n"):
+        self.root = tempfile.mkdtemp(prefix="slots-test-")
+        os.makedirs(os.path.join(self.root, "bin"))
+        shutil.copy(os.path.join(root, "bin", "slots"), os.path.join(self.root, "bin", "slots"))
+        write(os.path.join(self.root, "projects.tsv"), projects)
+
+    def job(self, job_id, project="shop", status="build", opened=600, foreman=False, finished="", kind="feature"):
+        lines = [f"# Job: {job_id}", "", f"- **Type:** {kind}"]
+        if project:
+            lines.append(f"- **Project:** {project}")
+        lines += [f"- **Status:** {status}", f"- **Opened:** {stamp(opened)}", ""]
+        write(os.path.join(self.root, "jobs", job_id, "job.md"), "\n".join(lines))
+        if foreman:
+            write(os.path.join(self.root, "jobs", job_id, "foreman.session"), f"name={job_id}\n")
+            write(os.path.join(self.root, "jobs", job_id, "foreman.state"), f"stage=x\nfinished={finished}\n")
+
+    def slots(self, *args):
+        done = subprocess.run([os.path.join(self.root, "bin", "slots"), *args], cwd=self.root,
+                              capture_output=True, text=True)
+        return done.returncode, done.stdout.strip().splitlines()
+
+    def close(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def case(name, build, args, want, code=0):
+    f = Factory()
+    try:
+        build(f)
+        got_code, got = f.slots(*args)
+        report(got_code == code and got == want, name, f"exit {got_code}, got {got}, wanted {want}")
+    finally:
+        f.close()
+
+
+def running(f, n, project="shop", prefix="20261201-run"):
+    for i in range(n):
+        f.job(f"{prefix}{i}", project=project, foreman=True)
+
+
+case("the limit is 3", lambda f: None, ["limit"], ["3"])
+case("running lists unfinished foremen only, finished ones do not count",
+     lambda f: (f.job("20261201-a", foreman=True), f.job("20261201-b", foreman=True, finished="gate-answered"),
+                f.job("20261201-c", status="awaiting-human-merge", foreman=True, finished="gate-answered"),
+                f.job("20261201-d", foreman=True)),
+     ["running"], ["20261201-a", "20261201-d"])
+case("a dead foreman (record, nothing finished) keeps its slot", lambda f: running(f, 3), ["running"],
+     ["20261201-run0", "20261201-run1", "20261201-run2"])
+case("a job with no foreman and underscore folders do not count",
+     lambda f: (f.job("20261201-open", status="new"), f.job("_intake", foreman=True)), ["running"], [])
+case("under the limit a new job starts", lambda f: (running(f, 2), f.job("20261202-new", status="new")),
+     ["check", "20261202-new"], ["start"])
+case("at the limit a new job is queued", lambda f: (running(f, 3), f.job("20261202-new", status="new")),
+     ["check", "20261202-new"], ["queue: 3 of 3 foremen unfinished"])
+case("no limit per project: three on one project run",
+     lambda f: (running(f, 2, "plain"), f.job("20261202-new", project="plain", status="new")),
+     ["check", "20261202-new"], ["start"])
+case("an improvement (no project) counts against the one limit",
+     lambda f: (running(f, 2), f.job("20261201-imp", project="", kind="improve", foreman=True),
+                f.job("20261202-new", status="new")),
+     ["check", "20261202-new"], ["queue: 3 of 3 foremen unfinished"])
+case("a new job queues behind an older queued job even when a slot is free",
+     lambda f: (running(f, 2), f.job("20261201-old", status="queued", opened=900), f.job("20261202-new", status="new", opened=5)),
+     ["check", "20261202-new"], ["queue: 3 of 3 foremen unfinished"])
+case("exclusive project with a foreman running queues a second job",
+     lambda f: (f.job("20261201-a", project="ports", foreman=True), f.job("20261202-new", project="ports", status="new")),
+     ["check", "20261202-new"], ["queue: project ports is exclusive and has a foreman running"])
+case("exclusive project with only a finished foreman starts",
+     lambda f: (f.job("20261201-a", project="ports", foreman=True, finished="gate-answered"),
+                f.job("20261202-new", project="ports", status="new")),
+     ["check", "20261202-new"], ["start"])
+case("a non-exclusive project is not held back by an exclusive one",
+     lambda f: (f.job("20261201-a", project="ports", foreman=True), f.job("20261202-new", project="shop", status="new")),
+     ["check", "20261202-new"], ["start"])
+case("check on an id that is a prefix of another job id is exact",
+     lambda f: (running(f, 3), f.job("20261202-fix", status="new"), f.job("20261202-fix-more", status="queued")),
+     ["check", "20261202-fix"], ["queue: 3 of 3 foremen unfinished"])
+case("check refuses a job that already has a foreman",
+     lambda f: f.job("20261202-new", foreman=True), ["check", "20261202-new"], [], 1)
+case("check refuses an unknown or oddly spelled id",
+     lambda f: f.job("20261202-new", status="new"), ["check", "../20261202-new"], [], 1)
+case("next with no queued jobs prints nothing", lambda f: running(f, 1), ["next"], [])
+case("next starts queued jobs oldest first, up to the free slots",
+     lambda f: (running(f, 1), f.job("20261203-c", status="queued", opened=10), f.job("20261201-a", status="queued", opened=900),
+                f.job("20261202-b", status="queued", opened=300)),
+     ["next"], ["20261201-a", "20261202-b"])
+case("next starts nothing at the limit",
+     lambda f: (running(f, 3), f.job("20261201-a", status="queued")), ["next"], [])
+case("next skips a queued job on a busy exclusive project and starts a later one",
+     lambda f: (f.job("20261201-busy", project="ports", foreman=True),
+                f.job("20261201-a", project="ports", status="queued", opened=900),
+                f.job("20261202-b", project="shop", status="queued", opened=300)),
+     ["next"], ["20261202-b"])
+case("next starts only one queued job per exclusive project",
+     lambda f: (f.job("20261201-a", project="ports", status="queued", opened=900),
+                f.job("20261202-b", project="ports", status="queued", opened=300),
+                f.job("20261203-c", project="shop", status="queued", opened=100)),
+     ["next"], ["20261201-a", "20261203-c"])
+case("next ignores a queued job that already has a foreman and jobs that are not queued",
+     lambda f: (f.job("20261201-a", status="queued", foreman=True, finished="x"), f.job("20261202-b", status="new"),
+                f.job("20261203-c", status="queued-later")),
+     ["next"], [])
+case("opened ties are broken by job id",
+     lambda f: (f.job("20261202-b", status="queued", opened=60), f.job("20261202-a", status="queued", opened=60)),
+     ["next"], ["20261202-a", "20261202-b"])
+case("a project line with a trailing marker still resolves the path-independent name",
+     lambda f: (f.job("20261201-a", project="ports", foreman=True), f.job("20261202-new", project="ports", status="new")),
+     ["check", "20261202-new"], ["queue: project ports is exclusive and has a foreman running"])
+case("no projects.tsv: nothing is exclusive", lambda f: (os.remove(os.path.join(f.root, "projects.tsv")),
+                                                          f.job("20261201-a", project="ports", foreman=True),
+                                                          f.job("20261202-new", project="ports", status="new")),
+     ["check", "20261202-new"], ["start"])
+case("bad usage exits 2", lambda f: None, ["bogus"], [], 2)
+
+print("slots-test: " + ("FAILED" if failed else "OK"))
+sys.exit(1 if failed else 0)
