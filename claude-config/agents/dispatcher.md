@@ -67,7 +67,7 @@ When your context fills, Claude Code compacts it on its own: everything you need
 4. **Write the request** in the new `job.md`, under `## Request`: the developer's request or bug report, verbatim, with any focus or target they gave. Add a Log row: the time from `date '+%Y-%m-%d %H:%M'`, Stage `intake`, Agent `dispatcher`, Output `job.md`, and Outcome `job opened; foreman started`, or `job opened; queued: <reason>` when the job has to wait (step 5). If the project is the factory itself (its path is this factory's root), it is used only for changes to non-instruction files, such as `bin/` scripts and hooks, that `/improve` may not make: ask the developer to approve that route on a decision page first, and record it under **Decisions by the developer**.
 5. **Start its foreman, if there is a free slot:** run `bin/slots check <job-id>`. It prints `start`, or `queue: <reason>`. Never count foremen or decide this yourself.
    - `start`: `bin/start-foreman <job-id>`. If it fails, report the error and stop.
-   - `queue: ...`: don't start a foreman. Set the `job.md` status to `queued` (the job is still opened, with its request written) and print one line with the reason.
+   - `queue: ...`: don't start a foreman. Set the `job.md` status to `queued` (the job is still opened, with its request written) and print one line with the reason. Then **start queued jobs** as in **Slots and the queue**, in case a slot is free and only an older queued job stood ahead of this one.
 6. Show `bin/jobs`.
 
 ## Slots and the queue
@@ -127,6 +127,7 @@ Then:
 1. `bin/foreman-state <job-id> waiting= finished=stop-failed`: no foreman will run again, so this hands `job.md` to you. It is the only time you run `bin/foreman-state`.
 2. Write a `handover` Log row (Agent `dispatcher`), set the status `abandoned`, and write a Log row saying that Assessment was **not** run, and why. `bin/factory-check` can still be run on the job later by hand.
 3. Close the window, as in **Handover** step 3.
+4. The slot is free now: **start queued jobs** as in **Slots and the queue**.
 
 ## Handover
 

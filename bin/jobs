@@ -23,7 +23,7 @@ import datetime, json, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SESSION = "factory"
-CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # keep in step with CLOSED in bin/slots
 GROUPS = [("waiting", "WAITING ON YOU"), ("merge", "AWAITING YOUR MERGE"), ("attention", "NEEDS ATTENTION"),
           ("running", "RUNNING")]
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")

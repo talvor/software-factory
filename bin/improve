@@ -129,6 +129,14 @@ def start(slug):
         print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
     print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
 
+def ask(prompt):
+    """The developer's answer, lower-cased; end of input (a closed terminal, Ctrl-D) refuses cleanly."""
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        print()
+        die("not applied")
+
 def running_foremen():
     """Ids of jobs with an unfinished foreman, from `bin/slots running` (the one place that knows)."""
     done = subprocess.run([os.path.join(root, "bin", "slots"), "running"], capture_output=True, text=True)
@@ -145,12 +153,12 @@ def apply(job_id):
     if running:
         print("These foremen are still running; a change merged now mixes old and new instructions in their jobs:")
         print("".join(f"  {job}\n" for job in running), end="")
-        if input("Apply anyway? [y/N] ").strip().lower() != "y":
+        if ask("Apply anyway? [y/N] ") != "y":
             die("not applied")
     if git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):
         die("commit or stash your changes to the factory first")
     print(git(root, "diff", f"HEAD...{branch}"))
-    if input(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ").strip().lower() != "y":
+    if ask(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ") != "y":
         die("not applied")
     git(root, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
     subprocess.run(["bash", os.path.join(root, "bin", "install")], check=True)

@@ -133,9 +133,23 @@ case("next ignores a queued job that already has a foreman and jobs that are not
 case("opened ties are broken by job id",
      lambda f: (f.job("20261202-b", status="queued", opened=60), f.job("20261202-a", status="queued", opened=60)),
      ["next"], ["20261202-a", "20261202-b"])
-case("a project line with a trailing marker still resolves the path-independent name",
-     lambda f: (f.job("20261201-a", project="ports", foreman=True), f.job("20261202-new", project="ports", status="new")),
+case("a flag with trailing whitespace or CR still counts as exclusive",
+     lambda f: (write(os.path.join(f.root, "projects.tsv"), "ports\t/p/ports\texclusive \r\n"),
+                f.job("20261201-a", project="ports", foreman=True), f.job("20261202-new", project="ports", status="new")),
      ["check", "20261202-new"], ["queue: project ports is exclusive and has a foreman running"])
+case("a row with a blank name and the flag holds nobody back",
+     lambda f: (write(os.path.join(f.root, "projects.tsv"), "\t/p/x\texclusive\n"),
+                f.job("20261201-imp", project="", kind="improve", foreman=True),
+                f.job("20261202-imp", project="", kind="improve", status="new")),
+     ["check", "20261202-imp"], ["start"])
+for closed in ("merged", "applied", "done", "discarded", "abandoned"):
+    case(f"a {closed} job frees its slot even though its foreman never set finished",
+         lambda f, closed=closed: (running(f, 2), f.job("20261201-closed", status=closed, foreman=True),
+                                   f.job("20261202-new", status="new")),
+         ["check", "20261202-new"], ["start"])
+case("closed jobs are not listed as running", lambda f: (f.job("20261201-gone", status="discarded", foreman=True),
+                                                         f.job("20261201-live", foreman=True)),
+     ["running"], ["20261201-live"])
 case("no projects.tsv: nothing is exclusive", lambda f: (os.remove(os.path.join(f.root, "projects.tsv")),
                                                           f.job("20261201-a", project="ports", foreman=True),
                                                           f.job("20261202-new", project="ports", status="new")),

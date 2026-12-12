@@ -16,6 +16,7 @@ import os, re, sys
 LIMIT = 3  # the one setting: foremen that may be unfinished at once
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # same set as bin/jobs: a closed job holds no slot
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
@@ -35,8 +36,8 @@ def exclusive_projects():
     names = set()
     for line in read(os.path.join(root, "projects.tsv")).splitlines():
         columns = line.split("\t")
-        if len(columns) >= 3 and columns[2].strip() == "exclusive":
-            names.add(columns[0])
+        if len(columns) >= 3 and columns[2].strip() == "exclusive" and columns[0].strip():
+            names.add(columns[0].strip())
     return names
 
 
@@ -47,12 +48,13 @@ def jobs():
         text = read(os.path.join(base, job_id, "job.md"))
         if job_id.startswith(("_", ".")) or not text:
             continue
+        closed = (field(text, "Status").split() or [""])[0] in CLOSED
         has_foreman = os.path.isfile(os.path.join(base, job_id, "foreman.session"))
         state = dict(line.split("=", 1) for line in read(os.path.join(base, job_id, "foreman.state")).splitlines()
                      if "=" in line)
         found.append({"id": job_id, "project": field(text, "Project") if field(text, "Type") != "improve" else "",
                       "status": field(text, "Status"), "opened": field(text, "Opened"), "foreman": has_foreman,
-                      "unfinished": has_foreman and not state.get("finished", "").strip()})
+                      "unfinished": has_foreman and not closed and not state.get("finished", "").strip()})
     return found
 
 

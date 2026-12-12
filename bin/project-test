@@ -64,7 +64,7 @@ try:
     report(project("remove", "shop2")[0] == 0 and registry() == [f"shop\t{shop}"], "remove drops a marked project")
     for label, args in (("unknown project", ["exclusive", "nope", "on"]), ("bad flag", ["exclusive", "shop", "maybe"]),
                         ("a name with a glob or regex character", ["exclusive", "sh.p", "on"]),
-                        ("no name", ["exclusive"]), ("too many words", ["exclusive", "shop", "on", "x"])):
+                        ("no name", ["exclusive"]), ("an empty name", ["exclusive", "", "on"]), ("too many words", ["exclusive", "shop", "on", "x"])):
         report(project(*args)[0] != 0 and registry() == [f"shop\t{shop}"], f"exclusive refuses {label}")
     project("add", repo("again"), "again")
     project("exclusive", "again", "on")
