@@ -57,7 +57,7 @@ Files in the job folder are the record. A `SendMessage` is only a nudge to rerea
 1. spec-writer → `spec.md`. If it lists **blocking** open questions, stop and ask the developer before you continue.
 2. architect → `design.md` (plus an ADR in the project if it's warranted). If the work touches APIs or the database, run api-designer → `api.md` as well.
 3. task-planner → `plan.md`.
-4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code or from how it is to be built. If the plan includes schema changes, implementer does those tasks first.
+4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan, and its brief names `<job folder>/build-notes.md` as its output file; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code or from how it is to be built. If the plan includes schema changes, implementer does those tasks first.
 
    If no test can be written before the build exists (for example, there is no test runner), run test-writer after implementer instead. Its brief doesn't change.
 
