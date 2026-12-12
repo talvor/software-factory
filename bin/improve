@@ -32,6 +32,32 @@ def paths(job_id):
         die("invalid improvement id")
     return os.path.join(root, "worktrees", ".factory", job_id), f"improve/{job_id}"
 
+def record(job_id, status, outcome):
+    """Set the job's Status and append a Log row in jobs/<id>/job.md. Never raises or exits: warns on stderr instead."""
+    path = os.path.join(root, "jobs", job_id, "job.md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError as error:
+        print(f"improve: warning: can't record status in {path}: {error}", file=sys.stderr)
+        return
+    text, found = re.subn(r"^(- \*\*Status:\*\*).*$", lambda m: f"{m.group(1)} {status}", text, count=1, flags=re.M)
+    if not found:
+        print(f"improve: warning: no Status line in {path}", file=sys.stderr)
+    text = text.rstrip("\n")
+    header = "| Time | Stage | Agent | Outcome | Output |\n|---|---|---|---|---|"
+    log = re.search(r"^## Log[ \t]*$", text, re.M)
+    if not log:
+        text += f"\n\n## Log\n\n{header}"
+    elif not re.search(r"^\|", text[log.end():], re.M):
+        text += f"\n\n{header}"
+    row = f"| {datetime.datetime.now():%Y-%m-%d %H:%M} | cleanup | developer | {outcome} | job.md |"
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n" + row + "\n")
+    except OSError as error:
+        print(f"improve: warning: can't record status in {path}: {error}", file=sys.stderr)
+
 def section(text, title):
     found = re.search(rf"^## {re.escape(title)}\n.*?(?=^## |\Z)", text, re.M | re.S)
     return found.group(0).rstrip() if found else None
@@ -161,6 +187,7 @@ def apply(job_id):
     if ask(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ") != "y":
         die("not applied")
     git(root, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
+    record(job_id, "applied", "improvement applied; worktree and branch removed")
     subprocess.run(["bash", os.path.join(root, "bin", "install")], check=True)
     git(root, "worktree", "remove", tree)
     git(root, "branch", "-d", branch)
@@ -168,8 +195,16 @@ def apply(job_id):
 
 def discard(job_id):
     tree, branch = paths(job_id)
-    git(root, "worktree", "remove", "--force", tree)
-    git(root, "branch", "-D", branch)
+    had_tree = os.path.isdir(tree)
+    if had_tree:
+        git(root, "worktree", "remove", "--force", tree)
+    git(root, "worktree", "prune")
+    had_branch = bool(git(root, "branch", "--list", branch).strip())
+    if had_branch:
+        git(root, "branch", "-D", branch)
+    if not (had_tree or had_branch):
+        die(f"nothing to discard for {job_id}")
+    record(job_id, "discarded", "improvement discarded; worktree and branch removed")
     print(f"Discarded {job_id}")
 
 commands = {"start": start, "check": verify, "diff": None, "apply": apply, "discard": discard}
