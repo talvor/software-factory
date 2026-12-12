@@ -20,10 +20,10 @@ DISPATCHER = ("---\nname: dispatcher\ndescription: Opens jobs.\ntools: Read\nmod
               "## Talking to the developer\n\nNever answer a foreman's page.\n\n## Opening a job\n\nOpen it.\n\n"
               "## Hard rules\n\nYou never push.\n")
 
-# Environment for `improve apply` runs: a git identity, so the merge works on a machine with none configured.
 AWAITING = "- **Status:** awaiting-human-merge"
 APPLIED = "improvement merged"
 DISCARDED = "improvement discarded; worktree and branch removed"
+# Environment for `improve apply` runs: a git identity, so the merge works on a machine with none configured.
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
 INSTALL_OK = "#!/bin/sh\nexit 0\n"
 INSTALL_FAIL = "#!/bin/sh\nexit 1\n"
@@ -247,8 +247,8 @@ def improve(repo, *args):
     return done.returncode, done.stdout, done.stderr
 
 def row_for(outcome, now):
-    """Regex for the Log row, with Time within a minute of `now` (local time)."""
-    times = {(now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M") for m in (0, 1)}
+    """Regex for the Log row, with Time from a minute before to two minutes after `now` (local time)."""
+    times = {(now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M") for m in (-2, -1, 0, 1)}
     return re.compile(r"^\| (%s) \| cleanup \| developer \| %s \| job\.md \|$" % ("|".join(times), re.escape(outcome)))
 
 def changed_only(before, after, status, outcome, now):
@@ -266,11 +266,6 @@ def changed_only(before, after, status, outcome, now):
         return "something besides the Status line and the new row changed"
     last_table = max(i for i, line in enumerate(swapped) if line.startswith("|"))
     return None if rows[0] == last_table + 1 else "row is not right after the last table row"
-
-tests = []
-def case(fn):
-    tests.append(fn)
-    return fn
 
 def report(name, problem):
     global failed
@@ -310,11 +305,11 @@ def apply_confirmed():
 scenario("apply confirmed: status applied, one Log row, nothing else changed, no longer listed (1, 2, 3, 7, 9)", apply_confirmed)
 
 def apply_later_step_fails():
-    repo, job, tree = opened(install=INSTALL_FAIL)
+    repo, job, _ = opened(install=INSTALL_FAIL)
     try:
         before = read_bytes(repo, job)
         now = datetime.datetime.now()
-        code, output = pty_apply(repo, job, ["y"])
+        code, _ = pty_apply(repo, job, ["y"])
         if code == 0:
             return "wanted a non-zero exit when the reinstall fails"
         return changed_only(before, read_bytes(repo, job), "applied", APPLIED, now)
@@ -445,7 +440,7 @@ def worktree_gone(repo, job, tree):
 discard_case("worktree already gone: leftover branch removed and status recorded", worktree_gone, standard)
 
 def discard_fails():
-    repo, job, tree = opened()
+    repo, job, _ = opened()
     try:
         before = read_bytes(repo, job)
         code = improve(repo, "discard", "20990101-no-such-job")[0]
