@@ -114,11 +114,11 @@ JOB2 = """# Job: {id}
 
 ## Request
 
-A request.
+{request}
 
 ## Decisions by the developer
 
-- {opened} go ahead
+{decisions}
 
 ## Log
 
@@ -501,7 +501,8 @@ def run_job(job_id, job):
     put(os.path.join(folder, "job.md"), JOB2.format(
         id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
         status=job.get("status", "awaiting-human-merge"), opened=past,
-        log=fill(log_text(job.get("log", FINISHED_LOG)), ids), project_path=project_path))
+        log=fill(log_text(job.get("log", FINISHED_LOG)), ids), project_path=project_path,
+        request=job.get("request", "A request."), decisions=job.get("decisions", f"- {past} go ahead")))
     if "ci" in job:
         put(os.path.join(folder, "ci.md"), job["ci"])
     for key, name in (("session", "foreman.session"), ("state", "foreman.state"), ("instructions", "instructions.md")):
@@ -511,6 +512,8 @@ def run_job(job_id, job):
         for output in ["stack.md", *OUTPUTS[kind]]:
             if output not in job.get("omit", []):
                 put(os.path.join(folder, output), "content\n")
+    if "summary" in job:  # the text of summary.md, written last (no file when absent; "" gives an empty file)
+        put(os.path.join(folder, "summary.md"), job["summary"])
     env = dict(GIT_ENV, PATH=no_git_path) if job.get("nogit") else GIT_ENV
     return subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
                           capture_output=True, text=True, cwd=factory, env=env)
@@ -591,6 +594,103 @@ try:
     # AC 5: a job whose check passes still passes, with RESULT: OK and exit 0
     with_and_without("AC 5: a passing self-job keeps RESULT: OK and exit 0", "{ROOT}", passes_with_self_line,
                      worktree="real", outputs=True)
+
+    # -----------------------------------------------------------------------------------------------------
+    # 2f. The closing line for a named issue (spec of job 20261212-factory-check-closes-trailer). "criterion N"
+    # is its acceptance criterion N and "edge" one of its edge cases. request is the text under ## Request,
+    # summary the text of summary.md (no file when absent), decisions the Decisions section. Cases count the
+    # `closes` lines of the check by prefix; finished (the default status) is awaiting-human-merge.
+    CLOSES = "FAIL closes"
+    LINE_NO_CLOSES = "FAIL closes: summary.md has no 'Closes #<n>' line (or Fixes/Resolves) for issue(s) {nums}"
+    REQ68 = "Implement https://github.com/o/r/issues/68 please"
+    NO_CLOSES = [count(CLOSES, 0), matching(r"^\w+ closes\b", 0)]
+    CASES3 = [
+        # criterion 1
+        case("criterion 1: finished feature job, issue named, summary has no closing line",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#68")), count(CLOSES, 1), ("last", "RESULT: FAILED"), ("exit", 1)],
+             request="Fix #68 now", summary="All done.\n"),
+        case("criterion 1: all numbers are listed, in order, separated by ', '",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#70, #68, #9")), count(CLOSES, 1), ("last", "RESULT: FAILED"),
+              ("exit", 1)],
+             request="See PR #70, then fix #68 and #9.", summary="All done.\n"),
+        case("edge: duplicate numbers are listed once",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#68, #70"))],
+             request="Fix #68, see #70, and again #68", summary="x\n"),
+        case("edge: an issue URL and #68 in the same Request give 68 once",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#68"))],
+             request="Do https://github.com/o/r/issues/68 (also #68)", summary="x\n"),
+        case("criterion 1: an issue URL alone names the issue",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#68"))], request=REQ68, summary="x\n"),
+        case("criterion 1: a bug job fails the same way", [line(LINE_NO_CLOSES.replace("{nums}", "#68"))],
+             kind="bug", request="Fix #68", summary="x\n"),
+        *[case(f"criterion 1: finished status '{status}' is checked", [count(CLOSES, 1)],
+               status=status, request="Fix #68", summary="x\n")
+          for status in ["awaiting-human-approval", "done", "merged"]],
+
+        # criterion 2: closing line forms
+        *[case(f"criterion 2: '{text.strip()}' counts as a closing line", NO_CLOSES, request="Fix #68", summary=text)
+          for text in ["Closes #68\n", "closes #68\n", "FIXES #68.\n", "Resolves #68\n", "Fixes #68",
+                       "Closes #68\r\nmore\r\n"]],
+        *[case(f"criterion 2: '{text.strip()}' does not count", [count(CLOSES, 1)], request="Fix #68", summary=text)
+          for text in ["Closes #680\n", "Closes #6\n", "- Closes #68\n", " Closes #68\n", "\tCloses #68\n",
+                       "See Closes #68\n"]],
+        case("edge: the closing line in the middle of the summary passes", NO_CLOSES, request="Fix #68",
+             summary="Summary\n\nCloses #68\n\nMore text\nand more\n"),
+        case("edge: a Windows-line-ending summary still matches", NO_CLOSES, request="Fix #68",
+             summary="Summary\r\nCloses #68\r\n"),
+
+        # criterion 3
+        case("criterion 3: several numbers, a closing line for one of them passes", NO_CLOSES,
+             request="Based on PR #70, fix issue #68", summary="Closes #68\n"),
+        case("criterion 3: several numbers, a closing line for the first passes", NO_CLOSES,
+             request="Based on PR #70, fix issue #68", summary="Closes #70\n"),
+        case("criterion 3: several numbers, a closing line for none fails", [count(CLOSES, 1)],
+             request="Based on PR #70, fix issue #68", summary="Closes #71\n"),
+
+        # criterion 4
+        case("criterion 4: a Request with no number gets no closes line", NO_CLOSES, request="Add a button",
+             summary="Done\n"),
+        case("criterion 4: a '#' with no digits after it is not a number", NO_CLOSES,
+             request="# Heading text\n\nAdd a button, in C# and #tags", summary="Done\n"),
+
+        # criterion 5
+        case("criterion 5: a number only in Decisions, Log and header fields is ignored", NO_CLOSES,
+             request="Add a button", summary="Done\n", decisions="- {t} see #68 and issues/68",
+             worktree="/nonexistent/x#68", log=["- {t} orchestrator: stack.md, issue #68"]),
+        case("criterion 5: only the Request's numbers are listed",
+             [line(LINE_NO_CLOSES.replace("{nums}", "#70"))], request="Fix #70", summary="x\n",
+             decisions="- {t} also #68"),
+
+        # criterion 6
+        *[case(f"criterion 6: status '{status}' gets no closes line ({label})", NO_CLOSES, status=status,
+               request="Fix #68", **extra)
+          for status in ["spec", "build", "escalated", "abandoned"]
+          for label, extra in [("summary lacks a closing line", {"summary": "x\n"}), ("no summary.md", {})]],
+
+        # criterion 7
+        case("criterion 7: finished, summary.md missing: exactly one failure, from output",
+             [line("FAIL output: summary.md is missing or empty"), count(CLOSES, 0), count("FAIL output: summary.md", 1)],
+             request="Fix #68"),
+        case("criterion 7: finished, summary.md empty: exactly one failure, from output",
+             [line("FAIL output: summary.md is missing or empty"), count(CLOSES, 0), count("FAIL output: summary.md", 1)],
+             request="Fix #68", summary=""),
+
+        # criterion 8
+        case("criterion 8: a release job is not checked", NO_CLOSES, kind="release", status="awaiting-human-approval",
+             request="Release #68", summary="x\n", log=[STACK, ("release", "release-manager", "notes", "`release.md`")]),
+        case("criterion 8: an incident job is not checked", NO_CLOSES, kind="incident", status="done",
+             request="Incident #68", summary="x\n", log=[STACK, ("investigate", "incident-investigator", "found", "`incident.md`")]),
+
+        # criterion 9: a passing case gets no WARN or INFO from the check
+        case("criterion 9: a passing case adds no closes line of any kind", [matching(r"^\w+ closes\b", 0)],
+             request="Fix #68", summary="Closes #68\n", worktree="real", outputs=True),
+    ]
+    for number, (name, job, checks) in enumerate(CASES3):
+        job = dict(job, decisions=job.get("decisions", "- {t} go ahead").replace("{t}", past))
+        done = run_job(f"20260104-case{number}", job)
+        problems = [p for p in (problem((c[0], fill(c[1], ids) if isinstance(c[1], str) else c[1], *c[2:]),
+                                        done.stdout, done.returncode) for c in checks) if p]
+        verdict(name, problems, done.stdout + done.stderr)
 finally:
     shutil.rmtree(temp, ignore_errors=True)
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")
