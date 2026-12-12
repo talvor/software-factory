@@ -174,5 +174,293 @@ for name, unfinished, answers, merged, expect in [
     finally:
         shutil.rmtree(repo, ignore_errors=True)
 
+# --- status and Log row after apply and discard (#65). Criterion numbers refer to the spec. ---
+import datetime, pty
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+INSTALL_OK = "#!/bin/sh\nexit 0\n"
+INSTALL_FAIL = "#!/bin/sh\nexit 1\n"
+
+def opened(install=INSTALL_OK, unfinished=()):
+    """A temporary factory with one improvement job whose proposal (one agent edit) is committed.
+    Returns (repo, job id, worktree). jobs/ is ignored by git, as in the real factory."""
+    repo = build()
+    write(repo, ".gitignore", "jobs/*\nworktrees/\n")
+    write(repo, "bin/install", install)
+    os.chmod(os.path.join(repo, "bin", "install"), 0o755)
+    shutil.copy(os.path.join(root, "bin", "slots"), os.path.join(repo, "bin", "slots"))
+    shutil.copy(os.path.join(root, "bin", "jobs"), os.path.join(repo, "bin", "jobs"))
+    run(repo, *GIT, "add", "-A")
+    run(repo, *GIT, "commit", "-q", "-m", "tools")
+    for name in unfinished:
+        write(repo, f"jobs/{name}/job.md", f"# Job: {name}\n\n- **Type:** feature\n- **Project:** shop\n- **Status:** build\n")
+        write(repo, f"jobs/{name}/foreman.session", f"name={name}\n")
+    started = run(repo, "python3", "-I", "-B", "bin/improve", "start", "case").stdout
+    job = re.search(r"job_id=(\S+)", started).group(1)
+    tree = re.search(r"worktree=(\S+)", started).group(1)
+    edit(helper, "You help.", "You help, briefly.")(tree)
+    run(tree, "git", "add", "-A")
+    run(tree, *GIT, "commit", "-q", "-m", "proposal")
+    with open(job_md(repo, job), encoding="utf-8") as handle:
+        text = handle.read()
+    text = re.sub(r"^- \*\*Status:\*\*.*$", AWAITING, text, flags=re.M)
+    text = text.rstrip("\n") + ("\n\n| Time | Stage | Agent | Outcome | Output |\n|---|---|---|---|---|\n"
+                                "| 2026-12-01 09:00 | improve | improver | proposal committed | diff |\n")
+    write(repo, f"jobs/{job}/job.md", text)
+    return repo, job, tree
+
+def job_md(repo, job):
+    return os.path.join(repo, "jobs", job, "job.md")
+
+def read_bytes(repo, job):
+    with open(job_md(repo, job), "rb") as handle:
+        return handle.read()
+
+def pty_apply(repo, job, answers):
+    """Run `improve apply` on a pty. Each answer is typed at a [y/N] prompt; None sends end of input.
+    Returns (exit code, output)."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(repo)
+        os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    output = b""
+    try:
+        for answer in answers:
+            while not output.rstrip().endswith(b"[y/N]"):
+                output += os.read(fd, 4096)
+            output = output.rstrip() + b"\n"  # the prompt is answered: wait for the next one
+            os.write(fd, b"\x04" if answer is None else answer.encode() + b"\n")
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            output += chunk
+    except OSError:
+        pass
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace")
+
+def improve(repo, *args):
+    done = run(repo, "python3", "-I", "-B", "bin/improve", *args, check=False)
+    return done.returncode, done.stdout, done.stderr
+
+def row_for(outcome, now):
+    """Regex for the Log row, with Time within a minute of `now` (local time)."""
+    times = {(now - datetime.timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M") for m in (0, 1)}
+    return re.compile(r"^\| (%s) \| cleanup \| developer \| %s \| job\.md \|$" % ("|".join(times), re.escape(outcome)))
+
+def changed_only(before, after, status, outcome, now):
+    """Criteria 3, 7: after == before with the Status value replaced and one Log row right after the last
+    table row. Returns an error string or None."""
+    old, new = before.decode().split("\n"), after.decode().split("\n")
+    if sum(1 for line in new if line.startswith("- **Status:**")) != 1 or f"- **Status:** {status}" not in new:
+        return f"Status line is not '{status}'"
+    swapped = [f"- **Status:** {status}" if line.startswith("- **Status:**") else line for line in old]
+    rows = [i for i, line in enumerate(new) if row_for(outcome, now).match(line)]
+    if len(rows) != 1:
+        return f"expected one Log row, found {len(rows)}"
+    rest = new[:rows[0]] + new[rows[0] + 1:]
+    if rest != swapped:
+        return "something besides the Status line and the new row changed"
+    last_table = max(i for i, line in enumerate(swapped) if line.startswith("|"))
+    return None if rows[0] == last_table + 1 else "row is not right after the last table row"
+
+tests = []
+def case(fn):
+    tests.append(fn)
+    return fn
+
+def report(name, problem):
+    global failed
+    failed += bool(problem)
+    print(f"{'ok  ' if not problem else 'FAIL'} {name}" + (f": {problem}" if problem else ""))
+
+AWAITING = "- **Status:** awaiting-human-merge"
+APPLIED = "improvement applied; worktree and branch removed"
+DISCARDED = "improvement discarded; worktree and branch removed"
+
+def scenario(name, body):
+    repo = None
+    try:
+        problem = body()
+    except Exception as error:  # a broken case is a failed case
+        problem = f"{type(error).__name__}: {error}"
+    report(name, problem)
+
+def apply_confirmed():
+    repo, job, tree = opened()
+    try:
+        before = read_bytes(repo, job)
+        if AWAITING.encode() not in before:
+            return "fixture: job.md does not start awaiting-human-merge"
+        listed = run(repo, "python3", "-I", "-B", "bin/jobs").stdout
+        now = datetime.datetime.now()
+        code, output = pty_apply(repo, job, ["y"])
+        if code != 0:
+            return f"exit {code}\n{output}"
+        if "Applied." not in output:  # criterion 9
+            return f"no 'Applied.' message\n{output}"
+        problem = changed_only(before, read_bytes(repo, job), "applied", APPLIED, now)  # criteria 1, 3, 7
+        if problem:
+            return problem
+        after_list = run(repo, "python3", "-I", "-B", "bin/jobs").stdout
+        if job not in listed:
+            return "fixture: job not listed before apply"
+        return None if job not in after_list else f"criterion 2: still listed\n{after_list}"
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+
+scenario("apply confirmed: status applied, one Log row, nothing else changed, no longer listed (1, 2, 3, 7, 9)", apply_confirmed)
+
+def apply_later_step_fails():
+    repo, job, tree = opened(install=INSTALL_FAIL)
+    try:
+        before = read_bytes(repo, job)
+        now = datetime.datetime.now()
+        code, output = pty_apply(repo, job, ["y"])
+        if code == 0:
+            return "wanted a non-zero exit when the reinstall fails"
+        return changed_only(before, read_bytes(repo, job), "applied", APPLIED, now)
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+
+scenario("apply: reinstall fails after the merge, status is still applied and exit is non-zero (6)", apply_later_step_fails)
+
+def refused(name, answers=None, plain=False, unfinished=(), prep=None, bad_proposal=False):
+    def body():
+        repo, job, tree = opened(unfinished=unfinished)
+        try:
+            if bad_proposal:
+                edit(other, "model: inherit\n", "model: inherit\nskills:\n  - factory-vocab\n")(tree)
+                run(tree, "git", "add", "-A")
+                run(tree, *GIT, "commit", "-q", "-m", "widen")
+            if prep:
+                prep(repo, job)
+            before = read_bytes(repo, job)
+            if plain:
+                code = improve(repo, "apply", job)[0]
+            else:
+                code, output = pty_apply(repo, job, answers)
+            if code == 0:
+                return "wanted a non-zero exit"
+            return None if read_bytes(repo, job) == before else "job.md changed"
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+    scenario(f"apply refused, job.md byte-for-byte unchanged: {name} (5)", body)
+
+def dirty(repo, job):
+    write(repo, "CLAUDE.md", "# Rules\n\nEdited and not committed.\n")
+
+def conflict(repo, job):
+    write(repo, helper, AGENT.format(extra="skills:\n  - factory-vocab\n").replace("You help.", "You help differently."))
+    run(repo, *GIT, "commit", "-q", "-am", "main moves")
+
+refused("no terminal", plain=True)
+refused("failed check", ["y"], bad_proposal=True)
+refused("running-foremen prompt declined", ["n"], unfinished=["20261201-run"])
+refused("uncommitted changes", ["y"], prep=dirty)
+refused("merge prompt declined", ["n"])
+refused("end of input at the merge prompt", [None])
+refused("end of input at the foremen prompt", [None], unfinished=["20261201-run"])
+refused("merge fails (conflict)", ["y"], prep=conflict)
+
+def discard_case(name, mutate, status_check, expect_warn=None, create_missing=False):
+    def body():
+        repo, job, tree = opened()
+        try:
+            mutate(repo, job, tree)
+            existed = os.path.exists(job_md(repo, job))
+            before = read_bytes(repo, job) if existed else b""
+            now = datetime.datetime.now()
+            code, out, err = improve(repo, "discard", job)
+            if code != 0:
+                return f"exit {code}: {out}{err}"
+            if f"Discarded {job}" not in out:  # criterion 9
+                return f"no 'Discarded <id>' message: {out}"
+            if os.path.exists(tree):
+                return "worktree still exists"
+            if run(repo, "git", "branch", "--list", f"improve/*").stdout.strip():
+                return "branch still exists"
+            if expect_warn and expect_warn not in err:
+                return f"expected a warning on stderr containing {expect_warn!r}: {err!r}"
+            return status_check(repo, job, before, now)
+        finally:
+            shutil.rmtree(repo, ignore_errors=True)
+    scenario(f"discard: {name}", body)
+
+def standard(repo, job, before, now):
+    return changed_only(before, read_bytes(repo, job), "discarded", DISCARDED, now)
+
+def noop(repo, job, tree):
+    pass
+
+def rewrite(fn):
+    def mutate(repo, job, tree):
+        with open(job_md(repo, job), encoding="utf-8") as handle:
+            text = handle.read()
+        write(repo, f"jobs/{job}/job.md", fn(text))
+    return mutate
+
+discard_case("status discarded, one Log row, worktree and branch removed (4, 7, 9)", noop, standard)
+discard_case("status with extra text is replaced whole",
+             rewrite(lambda t: t.replace(AWAITING, AWAITING + " (PR #12)")), standard)
+discard_case("log without a trailing newline: row lands on its own line",
+             rewrite(lambda t: t.rstrip("\n")), lambda r, j, b, n: changed_only(b + b"\n", read_bytes(r, j).rstrip(b"\n") + b"\n", "discarded", DISCARDED, n))
+discard_case("log with trailing blank lines: row lands right after the last table row",
+             rewrite(lambda t: t.rstrip("\n") + "\n\n\n"),
+             lambda r, j, b, n: changed_only(b.rstrip(b"\n") + b"\n", read_bytes(r, j).rstrip(b"\n") + b"\n", "discarded", DISCARDED, n))
+
+def no_log_section(repo, job, before, now):
+    text = read_bytes(repo, job).decode()
+    lines = text.rstrip("\n").split("\n")
+    if "- **Status:** discarded" not in lines:
+        return "status not discarded"
+    if "## Log" not in lines:
+        return "no ## Log section added"
+    tail = lines[lines.index("## Log"):]
+    table = [l for l in tail if l.startswith("|")]
+    if len(table) != 3 or not table[0].startswith("| Time |") or not row_for(DISCARDED, now).match(table[2]):
+        return f"unexpected Log section: {tail}"
+    return None
+discard_case("Log section missing: added at the end with header and row",
+             rewrite(lambda t: t[:t.index("## Log")].rstrip("\n") + "\n"), no_log_section)
+
+def no_status_line(repo, job, before, now):
+    after = read_bytes(repo, job).decode()
+    if "Status:" in after:
+        return "a Status line was invented"
+    rows = [l for l in after.split("\n") if row_for(DISCARDED, now).match(l)]
+    return None if len(rows) == 1 else f"expected one Log row, found {len(rows)}"
+discard_case("Status line missing: warns, invents none, still logs",
+             rewrite(lambda t: re.sub(r"- \*\*Status:\*\*.*\n", "", t)), no_status_line, expect_warn="Status")
+
+def job_md_missing(repo, job, before, now):
+    return None if not os.path.exists(job_md(repo, job)) else "job.md was created"
+discard_case("job.md missing: warns, exits 0, creates nothing",
+             lambda repo, job, tree: os.remove(job_md(repo, job)), job_md_missing, expect_warn="job.md")
+
+def worktree_gone(repo, job, tree):
+    run(repo, "git", "worktree", "remove", "--force", tree)
+discard_case("worktree already gone: leftover branch removed and status recorded", worktree_gone, standard)
+
+def discard_fails():
+    repo, job, tree = opened()
+    try:
+        before = read_bytes(repo, job)
+        code = improve(repo, "discard", "20990101-no-such-job")[0]
+        if code == 0:
+            return "invalid id: wanted a non-zero exit"
+        if read_bytes(repo, job) != before:
+            return "invalid id: job.md changed"
+        first = improve(repo, "discard", job)[0]
+        if first != 0:
+            return f"first discard failed ({first})"
+        settled = read_bytes(repo, job)
+        if improve(repo, "discard", job)[0] == 0:
+            return "second discard (nothing left): wanted a non-zero exit"
+        return None if read_bytes(repo, job) == settled else "second discard changed job.md (extra Log row?)"
+    finally:
+        shutil.rmtree(repo, ignore_errors=True)
+scenario("discard fails before removing anything: job.md unchanged, non-zero exit (8)", discard_fails)
+
 print("improve-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)
