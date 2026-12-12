@@ -31,7 +31,10 @@ Jobs run only against registered projects. The registry is `projects.tsv`, which
 bin/project add <path-to-repo> [name]
 bin/project list
 bin/project remove <name>
+bin/project exclusive <name> [on|off]   # off by default
 ```
+
+**Jobs at once.** At most 3 foremen may be unfinished at once (one setting: `LIMIT` in `bin/slots`). A foreman counts until it finishes, so jobs awaiting your merge don't count, and a crashed foreman keeps its slot until you resume, restart or stop it. Over the limit, the dispatcher still opens a job and marks it `queued` (`bin/jobs` lists it under running, marked "queued"); it starts the oldest queued job when a slot frees. Mark a project `exclusive` when its jobs can't share a fixed port or a local database: it then has at most one running foreman, and a second job on it queues. The stack survey notes in `stack.md` when a project looks like it needs this. There is no warning when two jobs are open on one project; conflicts surface at merge. `bin/improve apply` lists the running foremen and asks you to confirm, and `bin/jobs` marks a running job whose factory version differs from the installed one.
 
 The dispatcher opens every job with `bin/new-job` (an improvement with `bin/improve start`), which refuses unregistered projects and creates a new worktree at `worktrees/<project>/<job-id>/`. Feature and bug jobs get the branch `factory/<job-id>`; release and incident jobs get a detached worktree. Both start from the local default branch (nothing is fetched), so the project's main checkout is never switched and its uncommitted changes are not included.
 

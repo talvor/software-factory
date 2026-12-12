@@ -10,7 +10,7 @@ EXPECTED = {
     "release": ["release.md", "review-security.md"],
     "incident": ["incident.md"],
 }
-STATUSES = ("new", "spec", "design", "plan", "build", "review", "docs", "awaiting-human-merge",
+STATUSES = ("new", "queued", "spec", "design", "plan", "build", "review", "docs", "awaiting-human-merge",
             "awaiting-human-approval", "escalated", "done", "merged", "abandoned")
 VERDICTS = ("CI: GREEN", "CI: NO CI", "CI: PENDING", "CI: ESCALATED", "NO PR:")
 TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|specs?|e2e|testing)/|[._-](test|spec)s?\.\w+$|(^|/)test_[^/]*$|(Test|Tests|Spec)\.\w+$")

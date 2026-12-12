@@ -18,6 +18,10 @@ _Avoid_: the repo
 A git repository registered with the factory, meaning its main checkout, which the factory never changes directly.
 _Avoid_: target repo, repo
 
+**Exclusive project**:
+A project the developer has marked `exclusive` with `bin/project` (off by default) because its jobs can't share something, such as a fixed dev-server port or a local database. It has at most one running foreman: a second job on it is opened and queued until the first foreman finishes.
+_Avoid_: locked project, single-job project
+
 **Worktree**:
 A job's own checkout of its project, where all of the job's work happens.
 _Avoid_: target repo, checkout, working copy
@@ -27,6 +31,10 @@ _Avoid_: target repo, checkout, working copy
 **Job**:
 One run of work for one request on one project.
 _Avoid_: ticket, run, workflow
+
+**Queued** (a job status):
+A job that is open and has its request written but whose foreman has not started, because three foremen are already unfinished (the one limit, set in `bin/slots`) or its project is an exclusive project with a foreman running. The dispatcher starts queued jobs oldest first when a slot frees, and `bin/jobs` shows them under running, marked "queued". A foreman counts against the limit until it sets `finished`.
+_Avoid_: pending, waiting (a job *waits* on a decision page)
 
 **Task**:
 One ordered item in a job's plan.
