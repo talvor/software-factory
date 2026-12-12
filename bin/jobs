@@ -10,8 +10,8 @@ Groups, in order:
   NEEDS ATTENTION      escalated; dead (its tmux window is gone, or the Claude process in it exited); stalled (its
                        session is idle per `claude agents --json` and foreman.state names no page); a job whose
                        foreman finished at an unexpected status; a job with no foreman that waits on nothing above
-  RUNNING              the rest: type, project and current stage; plus queued jobs (opened, waiting for a free
-                       slot: see bin/slots), marked "queued"
+  RUNNING              the rest: type, project, last finished stage; plus queued jobs (opened, waiting for a free
+                       slot: see bin/slots), marked "queued"; the stage shows as "after <stage>"
 A job whose foreman has not finished and whose `Factory version` in job.md differs from the installed one
 (.claude/VERSION) is marked "[factory changed: <its version> -> <current>]", in whatever group it is.
 Closed jobs (merged, applied, done, discarded, abandoned) are left out, and so are jobs/_* folders. Each line
@@ -153,7 +153,8 @@ def classify(job_id, job_dir, text, tmux, claude, now):
         return "attention", last, f"{who}  stalled: idle with no page waiting"
     if status == "escalated":
         return "attention", last, f"{who}  escalated"
-    return "running", last, f"{who}  {state.get('stage', '').strip() or status or 'starting'}"
+    stage = state.get("stage", "").strip()
+    return "running", last, f"{who}  after {stage}" if stage else f"{who}  {status or 'starting'}"
 
 
 def main(argv):
