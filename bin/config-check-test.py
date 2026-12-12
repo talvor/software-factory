@@ -426,6 +426,24 @@ scenario("33 gate-layout: the decision-page skill does not point to 'Gate page l
 scenario("33 gate-layout: the foreman's gate steps no longer point to 'Gate page layout' (heading untouched)",
          lambda tmp: edit(tmp, FOREMAN, replace_outside_heading("Gate page layout", "the page layout")),
          kinds={"gate-layout"}, where="foreman", mention="gate steps")
+def drop_gate_pointer(prefix):
+    """On the one **Gate:** step line that starts with prefix, replace every 'Gate page layout' (section heading untouched)."""
+    def go(text):
+        out, hit = [], False
+        for line in text.split("\n"):
+            if line.startswith(prefix):
+                line, hit = line.replace("Gate page layout", "the page layout"), True
+            out.append(line)
+        if not hit:
+            raise OSError(f"no foreman step line starting {prefix!r}")
+        return "\n".join(out)
+    return lambda tmp: edit(tmp, FOREMAN, go)
+
+
+for _name, _prefix in (("feature step 11", "11. **Gate:**"), ("bug step 6", "6. **Gate:**"),
+                       ("improvement step 5", "5. **Gate:**")):
+    scenario(f"3 33 gate-layout: only the {_name} Gate: line loses its 'Gate page layout' pointer",
+             drop_gate_pointer(_prefix), kinds={"gate-layout"}, where="foreman", mention="gate steps")
 scenario("33 follow-up-fields: the dispatcher's follow-up.md field list lacks `items`",
          drop_items_field(DISPATCHER), kinds={"follow-up-fields"}, where="dispatcher")
 scenario("33 follow-up-fields: the foreman's follow-up.md field list lacks `items`",
