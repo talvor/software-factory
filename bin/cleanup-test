@@ -736,6 +736,88 @@ def odd_ids(f):
 case("odd ids", odd_ids)
 
 
+# --- follow-up findings F1-F5 (job 20261214-fix-cleanup-findings-2) ---------------------------------------
+# Interface chosen for F1: `cleanup --yes <job-id>... [--force <job-id>]...`. --yes names the approved ids (the
+# ids on the decision page); only those are removed, and only if they are still closed and not kept. A forced id
+# counts as approved. --yes with no id is a usage error (exit 2) and removes nothing.
+
+def yes_removes_only_approved(f):
+    a = f.job("20261201-approved", status="merged", worktree=False, branch=False)
+    f.run()  # the listing the developer saw: only a
+    late = f.job("20261201-late", status="merged", worktree=False, branch=False)  # closes after the decision page
+    code, out, _ = f.run("--yes", "20261201-approved")
+    check("[F1] --yes <id> removes the approved job", not os.path.exists(a["folder"]), out)
+    check("[F1] a job that closed after the decision page survives --yes <id>", os.path.isdir(late["folder"]), out)
+    code, out, _ = f.run("--yes")
+    check("[F1] --yes with no job id is a usage error (exit 2)", code == 2, f"{code} {out}")
+    check("[F1] --yes with no job id removes nothing", os.path.isdir(late["folder"]), out)
+
+
+case("yes removes only approved ids", yes_removes_only_approved)
+
+
+def yes_approved_but_kept(f):
+    dirty = f.job("20261201-dirty2", status="merged", dirty="tracked")
+    other = f.job("20261201-other", status="merged", worktree=False, branch=False)
+    code, out, _ = f.run("--yes", "20261201-dirty2")
+    check("[F1] an approved id that is kept (uncommitted changes) is still kept", os.path.isdir(dirty["tree"]), out)
+    check("[F1] an id not named is not removed even when others are", os.path.isdir(other["folder"]), out)
+    code, out, _ = f.run("--yes", "--force", "20261201-dirty2")
+    check("[F1] --force <id> counts as approval for that id", f.gone(dirty), out)
+    check("[F1] --force <id> does not approve other jobs", os.path.isdir(other["folder"]), out)
+
+
+case("approved but kept", yes_approved_but_kept)
+
+
+def live_window_without_repo(f):
+    f.project("gone")
+    job = f.job("20261201-orphan", status="merged", project="gone", worktree=False, branch=False)
+    f.unregister("gone")
+    f.tmux(("20261201-orphan", "claude"))
+    code, out, _ = f.run()
+    check("[F2] dry run keeps a closed job with a live foreman window even without worktree or registered project",
+          any("20261201-orphan" in l and "foreman window still live" in l for l in out.splitlines()), out)
+    f.run("--yes", "20261201-orphan")
+    check("[F2] --yes keeps its folder and leaves its window", os.path.isdir(job["folder"]) and f.windows() == ["20261201-orphan"],
+          f"{f.windows()}")
+
+
+case("live window, no repo", live_window_without_repo)
+
+
+def dry_run_states_trusted_branches(f):
+    f.job("20261201-sq", status="merged", commits=2)
+    code, out, _ = f.run()
+    check("[F4] dry run says branches of merged/applied jobs are deleted without a git check",
+          any(re.search(r"(?i)branch", l) and re.search(r"(?i)merged", l) and re.search(r"(?i)applied", l)
+              and re.search(r"(?i)without|not checked|no git", l) for l in out.splitlines()), out)
+
+
+case("dry run states trusted branches", dry_run_states_trusted_branches)
+
+
+def text_notes():
+    """F3 and F5 are wording in files that other tests do not read."""
+    agent = os.path.join(root, "claude-config", "agents", "dispatcher.md")
+    if os.path.isfile(agent):  # the install directory has no claude-config/: source-only check
+        with open(agent, encoding="utf-8") as handle:
+            text = handle.read()
+        section = text.split("## Cleaning up closed jobs", 1)[1].split("\n## ", 1)[0]
+        step = next((l for l in section.splitlines() if l.startswith("2.")), "")
+        condition = re.split(r"[,:]", step, maxsplit=1)[0]
+        check("[F3] dispatcher.md asks on the page whenever something is removable or forceable", re.search(r"(?i)forc", condition), condition)
+    else:
+        print("skip [F3] dispatcher.md not present (run from the install directory)")
+    for name in ("jobs", "slots"):
+        with open(os.path.join(root, "bin", name), encoding="utf-8") as handle:
+            line = next((l for l in handle if l.startswith("CLOSED =")), "")
+        check(f"[F5] the CLOSED note in bin/{name} names bin/cleanup", "bin/cleanup" in line, line.strip())
+
+
+text_notes()
+
+
 if failed:
     print(f"{failed} case(s) failed")
     sys.exit(1)
