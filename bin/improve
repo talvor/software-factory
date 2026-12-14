@@ -27,6 +27,30 @@ def git(repo, *args, check=True):
         die(done.stderr.strip() or f"git {args[0]} failed")
     return done.stdout
 
+_source = None
+
+def source_repo():
+    """The git repository improvements apply to: the install's `source` file, else root when run in place from a checkout."""
+    global _source
+    if _source:
+        return _source
+    named = os.path.join(root, "source")
+    fix = f"no usable 'source' file in {root}: run bin/install from the source repository"
+    if os.path.isfile(named):
+        try:
+            with open(named, encoding="utf-8") as f:
+                path = f.readline().rstrip("\n")
+        except (OSError, UnicodeDecodeError):
+            die(fix)
+        if not path or not os.path.isdir(path) or subprocess.run(["git", "-C", path, "rev-parse", "--git-dir"], capture_output=True).returncode:
+            die(f"'source' in {root} names {path!r}, which is not a git repository: run bin/install from the source repository")
+        _source = path
+    elif os.path.exists(os.path.join(root, ".git")):
+        _source = root
+    else:
+        die(fix)
+    return _source
+
 def paths(job_id):
     if not re.fullmatch(r"\d{8}-improve-[a-z0-9-]+", job_id):
         die("invalid improvement id")
@@ -99,6 +123,7 @@ def project_terms():
 
 def problems(job_id):
     tree, branch = paths(job_id)
+    source = source_repo()
     if not os.path.isdir(tree):
         die(f"no worktree for {job_id}")
     found = []
@@ -106,8 +131,8 @@ def problems(job_id):
         found.append(f"worktree is not on {branch}")
     if git(tree, "status", "--porcelain"):
         found.append("worktree has uncommitted changes")
-    base = git(root, "merge-base", "HEAD", branch).strip()
-    raw = git(root, "diff", "--raw", "--no-renames", base, branch).splitlines()
+    base = git(source, "merge-base", "HEAD", branch).strip()
+    raw = git(source, "diff", "--raw", "--no-renames", base, branch).splitlines()
     if not raw:
         found.append("nothing was changed")
     for line in raw:
@@ -124,7 +149,7 @@ def problems(job_id):
         if match.group(1) in LOCKED_AGENTS:
             found.append(f"{path}: the factory's judges and improver are locked")
             continue
-        old, new = git(root, "show", f"{base}:{path}"), git(root, "show", f"{branch}:{path}")
+        old, new = git(source, "show", f"{base}:{path}"), git(source, "show", f"{branch}:{path}")
         if skill_list(old) != skill_list(new):
             found.append(f"{path}: an agent's skill list is locked, so the factory cannot widen what its agents read")
         if frontmatter(old) != frontmatter(new):
@@ -132,7 +157,7 @@ def problems(job_id):
         for title in LOCKED_SECTIONS.get(path, []):
             if section(old, title) != section(new, title) or new.count(f"## {title}\n") != old.count(f"## {title}\n"):
                 found.append(f"{path}: section '{title}' is locked")
-        added = [l[1:] for l in git(root, "diff", "-U0", base, branch, "--", path).splitlines()
+        added = [l[1:] for l in git(source, "diff", "-U0", base, branch, "--", path).splitlines()
                  if l.startswith("+") and not l.startswith("+++")]
         for text in added:
             if "!`" in text or text.lstrip().startswith("```!"):
@@ -155,15 +180,16 @@ def start(slug):
         die("slug must be lowercase words joined by hyphens")
     job_id = f"{datetime.date.today():%Y%m%d}-improve-{slug}"
     tree, branch = paths(job_id)
+    source = source_repo()
     job_dir = os.path.join(root, "jobs", job_id)
     if os.path.exists(job_dir) or os.path.exists(tree):
         die(f"{job_id} already exists")
-    git(root, "worktree", "add", "-q", "-b", branch, tree, "HEAD")
+    git(source, "worktree", "add", "-q", "-b", branch, tree, "HEAD")
     os.makedirs(job_dir)
     with open(os.path.join(job_dir, "job.md"), "w") as f:
         f.write(f"# Job: {job_id}\n\n- **Type:** improve\n- **Worktree:** {tree}\n- **Branch:** {branch}\n"
                 f"- **Status:** new\n- **Opened:** {datetime.datetime.now():%Y-%m-%d %H:%M}\n\n## Decisions by the developer\n\n## Log\n")
-    if git(root, "status", "--porcelain", "--", "CLAUDE.md", "claude-config"):
+    if git(source, "status", "--porcelain", "--", "CLAUDE.md", "claude-config"):
         print("improve: note: uncommitted instruction changes are not in the worktree", file=sys.stderr)
     print(f"job_id={job_id}\njob_dir={job_dir}\nworktree={tree}\nbranch={branch}")
 
@@ -187,35 +213,37 @@ def apply(job_id):
         die("apply must be run by the developer in a terminal")
     verify(job_id)
     tree, branch = paths(job_id)
+    source = source_repo()
     running = running_foremen()
     if running:
         print("These foremen are still running; a change merged now mixes old and new instructions in their jobs:")
         print("".join(f"  {job}\n" for job in running), end="")
         if ask("Apply anyway? [y/N] ") != "y":
             die("not applied")
-    if git(root, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):
+    if git(source, "status", "--porcelain", "--untracked-files=no", "--", ".", ":!metrics"):
         die("commit or stash your changes to the factory first")
-    print(git(root, "diff", f"HEAD...{branch}"))
-    if ask(f"Merge {branch} into {git(root, 'branch', '--show-current').strip()}? [y/N] ") != "y":
+    print(git(source, "diff", f"HEAD...{branch}"))
+    if ask(f"Merge {branch} into {git(source, 'branch', '--show-current').strip()}? [y/N] ") != "y":
         die("not applied")
-    git(root, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
+    git(source, "merge", "--no-ff", "-m", f"Apply factory improvement {job_id}", branch)
     record(job_id, "applied", "improvement merged")
-    subprocess.run(["bash", os.path.join(root, "bin", "install")], check=True)
-    git(root, "worktree", "remove", tree)
-    git(root, "branch", "-d", branch)
-    print("Applied. Restart running factory sessions to pick it up. Undo with: git revert -m 1 HEAD && bash bin/install")
+    subprocess.run(["bash", os.path.join(source, "bin", "install")], check=True)
+    git(source, "worktree", "remove", tree)
+    git(source, "branch", "-d", branch)
+    print(f"Applied. Restart running factory sessions to pick it up. Undo with: git -C {source} revert -m 1 HEAD && bash {source}/bin/install")
 
 def discard(job_id):
     tree, branch = paths(job_id)
+    source = source_repo()
     if job_status(job_id) == "applied":
         die(f"{job_id} is already applied; its changes are merged, so there is nothing to discard (undo with git revert -m 1 <merge commit>)")
     had_tree = os.path.isdir(tree)
     if had_tree:
-        git(root, "worktree", "remove", "--force", tree)
-    git(root, "worktree", "prune")
-    had_branch = bool(git(root, "branch", "--list", branch).strip())
+        git(source, "worktree", "remove", "--force", tree)
+    git(source, "worktree", "prune")
+    had_branch = bool(git(source, "branch", "--list", branch).strip())
     if had_branch:
-        git(root, "branch", "-D", branch)
+        git(source, "branch", "-D", branch)
     if not (had_tree or had_branch):
         die(f"nothing to discard for {job_id}")
     record(job_id, "discarded", "improvement discarded; worktree and branch removed")
@@ -225,6 +253,6 @@ commands = {"start": start, "check": verify, "diff": None, "apply": apply, "disc
 if len(sys.argv) != 3 or sys.argv[1] not in commands:
     sys.exit(__doc__)
 if sys.argv[1] == "diff":
-    print(git(root, "diff", f"HEAD...{paths(sys.argv[2])[1]}"))
+    print(git(source_repo(), "diff", f"HEAD...{paths(sys.argv[2])[1]}"))
 else:
     commands[sys.argv[1]](sys.argv[2])
