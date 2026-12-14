@@ -417,15 +417,18 @@ CASES2 = [
          state="stage=build\n", instructions="continue please\n", log=[FSTACK, IMPL]),
     case("foreman.state's stage matching the last Log row passes", [count("WARN foreman-state", 0)], session=SESSION,
          state="stage=Build\nwaiting=\n", log=[FSTACK, IMPL]),
-    case("foreman.state's stage not matching the last Log row warns",
-         [line("WARN foreman-state: foreman.state says stage 'review' but the last Log row's stage is 'build'")],
-         session=SESSION, state="stage=review\n", log=[FSTACK, IMPL]),
+    case("foreman.state's stage ahead of the last Log row (stage handed over, not yet logged) does not warn",
+         [count("WARN foreman-state", 0)], session=SESSION, state="stage=review\nwaiting=\n", log=[FSTACK, IMPL]),
+    case("an empty stage while the foreman runs and Log rows exist warns",
+         [count("WARN foreman-state", 1)], session=SESSION, state="stage=\nwaiting=\n", log=[FSTACK, IMPL]),
+    case("a foreman.state with no stage key while the foreman runs warns",
+         [count("WARN foreman-state", 1)], session=SESSION, state="waiting=\n", log=[FSTACK, IMPL]),
     case("a missing foreman.state warns", [count("WARN foreman-state", 1)], session=SESSION, log=[FSTACK, IMPL]),
     case("a finished foreman's stage is not compared (the dispatcher logs after it)", [count("WARN foreman-state", 0)],
          session=SESSION, state="stage=assessment\nwaiting=\nwaiting_since=\nfinished=gate-answered\n",
          log=[FSTACK, IMPL, ASSESS, DISPATCH_CLEANUP]),
     case("an empty finished is not finished", [count("WARN foreman-state", 1)], session=SESSION,
-         state="stage=review\nfinished=\n", log=[FSTACK, IMPL]),
+         state="stage=\nfinished=\n", log=[FSTACK, IMPL]),
 ]
 
 

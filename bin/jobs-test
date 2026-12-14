@@ -212,13 +212,20 @@ def test_index(base):
           name="a finished improvement waits for bin/improve apply, not under needs attention")
     where("20261211-invite", "NEEDS ATTENTION", "window gone",
           name="a job whose id is a prefix of a live job's window is still dead: window gone")
-    where("20261211-invite-teammates", "RUNNING", "after build", name="the longer job id keeps its own live window")
-    where("20261211-building", "RUNNING", "feature shop  after build",
-          name="a busy foreman is running, with its type, project and the last finished stage (criteria 1, 10, 11)")
+    _, teammates_line = line_of(found, "20261211-invite-teammates")
+    report(line_of(found, "20261211-invite-teammates")[0] == "RUNNING"
+           and re.search(r"\sbuild\s*$", teammates_line or "") is not None and "after" not in (teammates_line or ""),
+           "the longer job id keeps its own live window and shows its running stage plainly", str(teammates_line))
+    _, building_line = line_of(found, "20261211-building")
+    report(line_of(found, "20261211-building")[0] == "RUNNING"
+           and re.search(r"feature shop  build\s*$", building_line or "") is not None,
+           "a busy foreman is running, with its type, project and the running stage, no 'after' prefix",
+           str(building_line))
     where("20261211-rules", "RUNNING", "(factory)", name="an improvement shows (factory) as its project")
     _, rules_line = line_of(found, "20261211-rules")
-    report(re.search(r"\(factory\)\s+after improve(\s|$)", rules_line or "") is not None,
-           "an improvement's detail is 'after <stage>' (criterion 4)", str(rules_line))
+    report(re.search(r"\(factory\)\s+improve(\s|$)", rules_line or "") is not None
+           and "after" not in (rules_line or ""),
+           "an improvement's detail is the plain running stage", str(rules_line))
     where("20261211-no-state", "RUNNING", "feature", name="a live foreman with no foreman.state yet is running")
     _, no_state_line = line_of(found, "20261211-no-state")
     report(no_state_line is not None and "after" not in no_state_line and "feature shop  build" in no_state_line,
@@ -318,10 +325,10 @@ def test_stage_label(base):
     f = Factory(base)
     live = dict(session=True, window=0)
     write(os.path.join(f.root, ".claude", "VERSION"), "v2\n")
-    cases = {"20261212-s-build": ("build", "after build"), "20261212-s-recovery": ("recovery", "after recovery"),
-             "20261212-s-instruction": ("instruction", "after instruction"),
-             "20261212-s-padded": ("  review  ", "after review"), "20261212-s-spaces": ("two words", "after two words"),
-             "20261212-s-odd": ("a/b-c_d.1", "after a/b-c_d.1")}
+    cases = {"20261212-s-build": ("build", "build"), "20261212-s-recovery": ("recovery", "recovery"),
+             "20261212-s-instruction": ("instruction", "instruction"),
+             "20261212-s-padded": ("  review  ", "review"), "20261212-s-spaces": ("two words", "two words"),
+             "20261212-s-odd": ("a/b-c_d.1", "a/b-c_d.1")}
     for job_id, (stage, _) in cases.items():
         f.job(job_id, state={"stage": stage}, agent=("busy", None), **live)
     f.job("20261212-e-empty", status="spec", state={"stage": ""}, agent=("busy", None), **live)
@@ -358,16 +365,16 @@ def test_stage_label(base):
                and "after" not in (line or ""),
                f"{job_id}: no stage gives the unprefixed fallback '{text}' (criterion 3, edge case)", f"{title}: {line}")
     title, line = detail("20261212-i-improve")
-    report(title == "RUNNING" and re.search(r"\(factory\)\s+after plan\s*$", line or "") is not None,
-           "an improvement job shows (factory) then 'after <stage>' (criterion 4)", f"{title}: {line}")
+    report(title == "RUNNING" and re.search(r"\(factory\)\s+plan\s*$", line or "") is not None,
+           "an improvement job shows (factory) then the plain running stage", f"{title}: {line}")
     title, line = detail("20261212-i-empty")
     report(title == "RUNNING" and re.search(r"\(factory\)\s+build\s*$", line or "") is not None
            and "after" not in (line or ""),
            "an improvement with no stage shows its Status unprefixed (criteria 3, 4)", f"{title}: {line}")
     title, line = detail("20261212-m-marked")
-    report(title == "RUNNING" and "after build" in line and "[factory changed: v1 -> v2]" in line
-           and line.index("after build") < line.index("[factory changed: v1 -> v2]"),
-           "the factory-changed marker follows the stage label (criterion 7)", f"{title}: {line}")
+    report(title == "RUNNING" and re.search(r"feature shop  build  \[factory changed: v1 -> v2\]", line or "") is not None
+           and "after" not in line,
+           "the factory-changed marker follows the plain stage (criterion 7)", f"{title}: {line}")
     title, line = detail("20261212-q-queued")
     report(title == "RUNNING" and "queued" in line and "after" not in line,
            "a queued job prints queued and no 'after' (criterion 5)", f"{title}: {line}")
@@ -388,9 +395,20 @@ def test_header_comment(base):
     with open(os.path.join(root, "bin", "jobs"), encoding="utf-8") as handle:
         text = handle.read()
     header = text.split("\nimport ", 1)[0].lower()
-    report("current stage" not in header and "last finished stage" in header,
-           "the bin/jobs header calls the stage the last finished stage, not the current stage (criterion 9)",
+    report("last finished stage" not in header and "running stage" in header,
+           "the bin/jobs header calls the stage the running stage, not the last finished stage",
            header)
+
+
+def test_foreman_sets_stage_on_handoff(base):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print("SKIP the foreman sets stage on hand-off: needs the source repository (claude-config/); not present in an install")
+        return
+    with open(os.path.join(root, "claude-config", "agents", "foreman.md"), encoding="utf-8") as handle:
+        text = " ".join(handle.read().lower().split())
+    report(re.search(r"hand(s|ing)? (a|the|each|that) stage to[^.]*`stage=|`stage=[^.]*(when|as) you hand", text)
+           is not None and "names the last log stage" not in text,
+           "the foreman sets stage=<stage> when it hands a stage to a specialist, not after the Log row")
 
 
 def test_empty(base):
@@ -410,7 +428,7 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="jobs-test-"))
 try:
     for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents),
                        ("queue", test_queue_and_version), ("stage", test_stage_label),
-                       ("header", test_header_comment), ("empty", test_empty)]:
+                       ("header", test_header_comment), ("foreman", test_foreman_sets_stage_on_handoff), ("empty", test_empty)]:
         os.makedirs(os.path.join(base, name))
         test(os.path.join(base, name))
 except (OSError, ValueError, KeyError, StopIteration) as error:
