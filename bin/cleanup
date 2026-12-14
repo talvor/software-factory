@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Remove the leftovers of closed jobs: worktree, branch, foreman window and job folder. The dispatcher runs it; it never deletes by hand.
+usage: cleanup                          dry run: list what would be removed and what is kept; deletes nothing
+       cleanup --yes                    remove every selected job that is not kept
+       cleanup --yes --force <job-id>   also remove the named job despite uncommitted changes or unmerged commits
+                                        (repeatable; each id must be a closed job)
+
+Selected: a job whose job.md Status (first word) is merged, applied, done, discarded or abandoned. Folders starting
+with _ or ., symlinks, names that are not job ids and folders with no readable job.md are never touched.
+Paths and branch names are worked out from the job id and project (worktrees/<project>/<id>, worktrees/.factory/<id>,
+factory/<id>, improve/<id>), never read from job.md. Kept, with the reason shown:
+  uncommitted changes     the worktree has tracked changes or untracked files (forceable)
+  unmerged commits        status done, discarded or abandoned, and its branch is not merged into the project's default
+                          branch (an improvement: the factory's current branch) (forceable). A recorded `merged` or
+                          `applied` status is trusted: such a branch is deleted without the git check (the project
+                          squash-merges, so git cannot show it merged)
+  foreman window still live   a tmux window named by the job id has a live process (never forceable)
+  project not registered or checkout missing, can't tell if merged, unusable job.md
+A job with no worktree and no reachable repository has nothing to protect: only its folder is removed.
+Removal order, per job: worktree (then prune), branch, window (bin/close-foreman), job folder last, so a failure
+leaves the job listed and retryable. A part that is already gone is skipped. One failure does not stop the others.
+Exit 0 when every selected job was removed or kept on purpose, 1 when a removal failed, 2 on a usage error.
+Reads jobs/*/job.md, projects.tsv, git state and `tmux list-windows -t =factory`. Never touches metrics/, projects.tsv,
+the projects' main checkouts, remotes or open jobs."""
+import os, re, shutil, subprocess, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SESSION = "factory"
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # keep in step with CLOSED in bin/jobs and bin/slots
+TRUSTED = {"merged", "applied"}  # recorded as merged: no git merge check (squash-merged)
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+USAGE = "usage: cleanup [--yes [--force <job-id>]...]"
+
+
+def read(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+
+
+def field(text, name):
+    found = re.search(rf"^- \*\*{re.escape(name)}:\*\* ?(.*)$", text, re.M)
+    return found.group(1).strip() if found else ""
+
+
+def git(repo, *args):
+    """CompletedProcess of `git -C repo ...`; never raises on a non-zero exit."""
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+
+def windows():
+    """{window name: pane dead (bool)} for the tmux session `factory`, or {} when there is none."""
+    try:
+        done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F", "#{window_name}\t#{pane_dead}"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if done.returncode:
+        return {}
+    found = {}
+    for line in done.stdout.splitlines():
+        name, _, dead = line.partition("\t")
+        # A window counts as live if any window of that name is live.
+        found[name] = found.get(name, True) and dead.strip() == "1"
+    return found
+
+
+def valid_id(name):
+    return bool(ID.fullmatch(name)) and ".." not in name
+
+
+def select():
+    """[{id, dir, type, project, status}] for every closed job, sorted by id."""
+    base, found = os.path.join(root, "jobs"), []
+    for name in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        path = os.path.join(base, name)
+        if name.startswith(("_", ".")) or os.path.islink(path) or not os.path.isdir(path) or not valid_id(name):
+            continue
+        text = read(os.path.join(path, "job.md"))
+        if text is None:
+            continue
+        status = field(text, "Status")
+        if (status.split() or [""])[0] not in CLOSED:
+            continue
+        kind = field(text, "Type")
+        found.append({"id": name, "dir": path, "type": kind, "status": status,
+                      "project": "" if kind == "improve" else field(text, "Project")})
+    return found
+
+
+def registered(project):
+    for line in (read(os.path.join(root, "projects.tsv")) or "").splitlines():
+        columns = line.split("\t")
+        if len(columns) >= 2 and columns[0].strip() == project:
+            return columns[1].strip()
+    return None
+
+
+def source_repo():
+    """The factory's source repository (as bin/improve finds it), or None."""
+    named = os.path.join(root, "source")
+    if os.path.isfile(named):
+        path = (read(named) or "").split("\n", 1)[0]
+        return path or None
+    return root if os.path.exists(os.path.join(root, ".git")) else None
+
+
+def locate(job):
+    """Fill job with repo, worktree, branch (computed, not read from job.md). Returns an unusable-reason or None."""
+    kind, name = job["type"], job["id"]
+    if kind == "improve":
+        job["worktree"] = os.path.join(root, "worktrees", ".factory", name)
+        job["branch"] = f"improve/{name}"
+        repo = source_repo()
+    elif kind in ("feature", "bug", "release", "incident") and valid_id(job["project"]):
+        job["worktree"] = os.path.join(root, "worktrees", job["project"], name)
+        job["branch"] = f"factory/{name}" if kind in ("feature", "bug") else None
+        repo = registered(job["project"])
+    else:
+        return "unusable job.md"
+    job["repo"] = repo if repo and os.path.isdir(repo) and git(repo, "rev-parse", "--git-dir").returncode == 0 else None
+    job["has_tree"] = os.path.isdir(job["worktree"])
+    job["has_branch"] = bool(job["repo"] and job["branch"] and
+                             git(job["repo"], "show-ref", "--verify", "-q", f"refs/heads/{job['branch']}").returncode == 0)
+    return None
+
+
+def base_branch(job):
+    repo = job["repo"]
+    if job["type"] == "improve":
+        return git(repo, "branch", "--show-current").stdout.strip() or None
+    head = git(repo, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD").stdout.strip()
+    for candidate in (head[len("origin/"):] if head.startswith("origin/") else head, "main", "master"):
+        if candidate and git(repo, "show-ref", "--verify", "-q", f"refs/heads/{candidate}").returncode == 0:
+            return candidate
+    return None
+
+
+def judge(job, live, forced):
+    """(reason, forceable) why the job is kept, or (None, False) when it can go."""
+    problem = locate(job)
+    if problem:
+        return problem, False
+    if not job["repo"]:
+        if job["has_tree"]:
+            return "project not registered or checkout missing", False
+        return None, False  # nothing left to protect: folder only
+    if job["id"] in live:
+        return "foreman window still live", False
+    if forced:
+        return None, False
+    if job["has_tree"] and git(job["worktree"], "status", "--porcelain").stdout.strip():
+        return "uncommitted changes", True
+    if job["branch"] and not job["has_branch"] and job["has_tree"] and (job["status"].split() or [""])[0] not in TRUSTED:
+        return "branch missing, can't tell if merged", False
+    if job["has_branch"] and (job["status"].split() or [""])[0] not in TRUSTED:
+        base = base_branch(job)
+        if not base:
+            return "can't tell if merged", False
+        if git(job["repo"], "merge-base", "--is-ancestor", job["branch"], base).returncode:
+            return "unmerged commits", True
+    return None, False
+
+
+def first_line(text):
+    return (text or "").strip().splitlines()[0] if (text or "").strip() else "failed"
+
+
+def remove(job, force, windows_now):
+    """Remove the job's parts in order. Returns an error line, or None. Raises nothing."""
+    try:
+        repo = job["repo"]
+        if repo:
+            if job["has_tree"]:
+                args = ["worktree", "remove"] + (["--force"] if force else []) + [job["worktree"]]
+                done = git(repo, *args)
+                if done.returncode:
+                    return first_line(done.stderr)
+            git(repo, "worktree", "prune")
+            if job["has_branch"]:
+                done = git(repo, "branch", "-D", job["branch"])
+                if done.returncode:
+                    return first_line(done.stderr)
+        if job["id"] in windows_now:
+            closer = subprocess.run([os.path.join(root, "bin", "close-foreman"), job["id"]], capture_output=True, text=True)
+            if closer.returncode:
+                print(f"cleanup: warning: {job['id']}: close-foreman failed: {first_line(closer.stderr)}", file=sys.stderr)
+        shutil.rmtree(job["dir"])
+        if job["type"] != "improve":
+            try:
+                os.rmdir(os.path.join(root, "worktrees", job["project"]))  # only when empty
+            except OSError:
+                pass
+    except (OSError, subprocess.SubprocessError) as error:
+        return first_line(str(error))
+    return None
+
+
+def heading(job):
+    return f"{job['id']}  {job['type'] or '?'} {job['project'] or '(factory)'}  {job['status']}"
+
+
+def usage(message):
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
+def main(argv):
+    yes, force, rest = False, [], list(argv)
+    while rest:
+        arg = rest.pop(0)
+        if arg == "--yes":
+            yes = True
+        elif arg == "--force" and rest and not rest[0].startswith("-"):
+            force.append(rest.pop(0))
+        else:
+            usage(USAGE)
+    if force and not yes:
+        usage(USAGE)
+
+    jobs = select()
+    for name in force:
+        if name not in {j["id"] for j in jobs}:
+            usage(f"cleanup: --force {name}: not a closed job\n{USAGE}")
+
+    live_now = {n for n, dead in windows().items() if not dead}
+    all_windows = windows()
+    going, kept = [], []
+    for job in jobs:
+        reason, forceable = judge(job, live_now, job["id"] in force)
+        (kept if reason else going).append((job, reason, forceable))
+
+    if not jobs:
+        print("cleanup: nothing to clean up")
+        return 0
+
+    failed = []
+    if yes:
+        done = []
+        for job, _, _ in going:
+            error = remove(job, job["id"] in force, all_windows)
+            (failed if error else done).append((job, error))
+        going_report = done
+    else:
+        going_report = [(job, None) for job, _, _ in going]
+
+    if going_report:
+        print(f"{'REMOVED' if yes else 'WOULD REMOVE'} ({len(going_report)})")
+        for job, _ in going_report:
+            print(f"  {heading(job)}")
+            if job.get("has_tree"):
+                print(f"        worktree  {job['worktree']}")
+            if job.get("has_branch"):
+                print(f"        branch    {job['branch']}")
+            print(f"        folder    {job['dir']}")
+    if failed:
+        print(f"FAILED ({len(failed)})")
+        for job, error in failed:
+            print(f"  {heading(job)}  {error}")
+    if kept:
+        print(f"KEPT ({len(kept)})")
+        for job, reason, forceable in kept:
+            print(f"  {heading(job)}  {reason}" + ("  (can be forced: --force " + job["id"] + ")" if forceable else ""))
+    if yes:
+        for job, _ in going_report:
+            print(f"removed {job['id']}")
+        print(f"cleanup: removed {len(going_report)}, kept {len(kept)}, failed {len(failed)}")
+    else:
+        if going:
+            print("cleanup: dry run, nothing deleted. Remove with: bin/cleanup --yes [--force <job-id>]")
+        else:
+            print("cleanup: nothing to clean up (all closed jobs are kept)" if kept else "cleanup: nothing to clean up")
+        print(f"cleanup: would remove {len(going)}, kept {len(kept)}")
+    return 1 if failed else 0
+
+
+sys.exit(main(sys.argv[1:]))
