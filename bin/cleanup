@@ -152,6 +152,8 @@ def judge(job, live, forced):
         return None, False
     if job["has_tree"] and git(job["worktree"], "status", "--porcelain").stdout.strip():
         return "uncommitted changes", True
+    if job["branch"] and not job["has_branch"] and job["has_tree"] and (job["status"].split() or [""])[0] not in TRUSTED:
+        return "branch missing, can't tell if merged", False
     if job["has_branch"] and (job["status"].split() or [""])[0] not in TRUSTED:
         base = base_branch(job)
         if not base:
