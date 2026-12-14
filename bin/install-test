@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Test bin/install, which sets up the install directory ($XDG_DATA_HOME/ai-factory) the factory runs from.
+usage: install-test        exit 1 if any case fails
+
+Builds a throwaway source repository (a main git checkout holding a copy of this factory's bin/, claude-config/,
+CLAUDE.md, GLOSSARY.md and jobs/_template/), runs its bin/install with XDG_DATA_HOME and HOME pointed at
+throwaway directories, and checks the install directory it leaves. Then drives bin/project, bin/new-job and
+bin/jobs from that install. The real XDG directory is never written; the test also fails if the real install
+directory's tree changed during the run. Criterion numbers refer to the spec of job 20261214-xdg-data-home-install.
+Run from an installed copy (no claude-config/, no git history) it skips with a message. Writes only to temporary
+directories."""
+import os, re, shutil, stat, subprocess, sys, tempfile, threading
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+if not (os.path.isdir(os.path.join(root, "claude-config")) and os.path.exists(os.path.join(root, ".git"))):
+    print("install-test: SKIPPED (run from the source repository: this tree has no claude-config/ or git history)")
+    sys.exit(0)
+
+REAL_XDG = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+REAL_INSTALL = os.path.join(REAL_XDG, "ai-factory")
+BASE_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_", "XDG_"))}
+BASE_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1")
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+
+
+def tree(path):
+    """{relative path: file bytes, or ('link', target), or 'dir'} for everything under path (path may be missing)."""
+    out = {}
+    if not os.path.lexists(path):
+        return out
+    for here, dirs, files in os.walk(path, followlinks=False):
+        for name in dirs + files:
+            full = os.path.join(here, name)
+            rel = os.path.relpath(full, path)
+            if os.path.islink(full):
+                out[rel] = ("link", os.readlink(full))
+            elif os.path.isdir(full):
+                out[rel] = "dir"
+            else:
+                with open(full, "rb") as handle:
+                    out[rel] = handle.read()
+    return out
+
+
+def under(snapshot, prefix):
+    return {k: v for k, v in snapshot.items() if k == prefix or k.startswith(prefix + os.sep)}
+
+
+CODE = ("bin", ".claude", "CLAUDE.md", "GLOSSARY.md", os.path.join("jobs", "_template"))
+
+
+def code_of(path):
+    full = tree(path)
+    out = {}
+    for item in CODE:
+        out.update(under(full, item))
+    return out
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+def sh(*cmd, cwd=None, env=None):
+    return subprocess.run(cmd, cwd=cwd, env=env or BASE_ENV, capture_output=True, text=True)
+
+
+def make_source(path, git=True):
+    """A main git checkout at path: this factory's code, committed."""
+    os.makedirs(path)
+    shutil.copytree(os.path.join(root, "bin"), os.path.join(path, "bin"),
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(os.path.join(root, "claude-config"), os.path.join(path, "claude-config"))
+    shutil.copytree(os.path.join(root, "jobs", "_template"), os.path.join(path, "jobs", "_template"))
+    for name in ("CLAUDE.md", "GLOSSARY.md", ".gitignore"):
+        if os.path.exists(os.path.join(root, name)):
+            shutil.copy(os.path.join(root, name), os.path.join(path, name))
+    if git:
+        sh("git", "init", "-q", "-b", "main", cwd=path)
+        sh(*GIT, "add", "-A", cwd=path)
+        sh(*GIT, "commit", "-q", "-m", "base", cwd=path)
+    return os.path.realpath(path)
+
+
+def commit(src, message="change"):
+    sh(*GIT, "add", "-A", cwd=src)
+    sh(*GIT, "commit", "-q", "-m", message, cwd=src)
+
+
+def env_for(xdg, home, **extra):
+    env = dict(BASE_ENV, HOME=home)
+    if xdg is not None:
+        env["XDG_DATA_HOME"] = xdg
+    env.update(extra)
+    return env
+
+
+def install(src, xdg, home, cwd=None, script=None, **extra):
+    return subprocess.run(["bash", script or os.path.join(src, "bin", "install")], cwd=cwd or src,
+                          env=env_for(xdg, home, **extra), capture_output=True, text=True)
+
+
+def plant_state(inst):
+    """State an install holds after use. Returns {relative path: text}."""
+    files = {
+        "projects.tsv": "shop\t/somewhere/shop\texclusive\nother\t/somewhere/other\n",
+        "jobs/20261201-one/job.md": "# Job: 20261201-one\n\n- **Status:** build\n",
+        "jobs/20261201-one/foreman.session": "name=one\n",
+        "jobs/20261201-one/notes.md": "notes\n",
+        "jobs/_dispatcher/session": "session_id=abc\nname=factory-dispatcher\n",
+        "jobs/_intake/page.html": "<p>intake</p>\n",
+        "worktrees/shop/20261201-one/src/app.py": "print('x')\n",
+        "metrics/events.csv": "a,b\n1,2\n",
+        "metrics/evaluations.csv": "c\n3\n",
+    }
+    for rel, text in files.items():
+        write(os.path.join(inst, rel), text)
+    return files
+
+
+STATE = ("projects.tsv", "jobs", "worktrees", "metrics")
+
+
+def state_of(inst):
+    full = tree(inst)
+    out = {k: v for k, v in full.items() if k == "projects.tsv" or any(k == s or k.startswith(s + os.sep) for s in STATE[1:])}
+    return {k: v for k, v in out.items() if k != os.path.join("jobs", "_template")
+            and not k.startswith(os.path.join("jobs", "_template") + os.sep)}
+
+
+def nothing_written(*dirs):
+    return all(not os.listdir(d) for d in dirs)
+
+
+real_before = tree(REAL_INSTALL)
+base = os.path.realpath(tempfile.mkdtemp(prefix="install-test-"))
+counter = [0]
+
+
+def case():
+    """A fresh working area: (src, xdg, home, inst)."""
+    counter[0] += 1
+    area = os.path.join(base, f"c{counter[0]}")
+    os.makedirs(area)
+    src = make_source(os.path.join(area, "src"))
+    xdg, home = os.path.join(area, "xdg"), os.path.join(area, "home")
+    os.makedirs(home)
+    return src, xdg, home, os.path.join(xdg, "ai-factory")
+
+
+def agent_files(src):
+    return sorted(os.listdir(os.path.join(src, "claude-config", "agents")))
+
+
+try:
+    # --- 1, 4, 11: what an install holds ---
+    src, xdg, home, inst = case()
+    done = install(src, xdg, home)
+    report(done.returncode == 0, "1: bin/install exits 0 with XDG_DATA_HOME set", done.stderr)
+    want_bin = sorted(os.listdir(os.path.join(src, "bin")))
+    have_bin = sorted(os.listdir(os.path.join(inst, "bin"))) if os.path.isdir(os.path.join(inst, "bin")) else []
+    report(have_bin == want_bin, "1: bin/ holds every script of the source", f"missing {set(want_bin) - set(have_bin)}")
+    report(all(os.path.isfile(os.path.join(inst, ".claude", p)) for p in
+               ("factory-settings.json", "settings.json", "VERSION", "skills/factory-rules/SKILL.md")),
+           "1: .claude/ holds the settings, VERSION and the skills")
+    report(sorted(os.listdir(os.path.join(inst, ".claude", "agents"))) == agent_files(src)
+           if os.path.isdir(os.path.join(inst, ".claude", "agents")) else False, "1: .claude/agents holds the source's agents")
+    report(all(os.path.isfile(os.path.join(inst, ".claude", "hooks", h)) for h in os.listdir(os.path.join(src, "claude-config", "hooks"))),
+           "1: .claude/hooks holds the hooks")
+    report(all(os.path.isfile(os.path.join(inst, p)) for p in ("CLAUDE.md", "GLOSSARY.md", "jobs/_template/job.md")),
+           "1: CLAUDE.md, GLOSSARY.md and jobs/_template/job.md are there")
+    same = all(tree(os.path.join(src, "claude-config", d)) == tree(os.path.join(inst, ".claude", d)) for d in ("agents", "skills", "hooks"))
+    report(same, "4: .claude/agents, skills and hooks are the claude-config copies")
+    exe_ok = all(os.access(os.path.join(inst, "bin", n), os.X_OK) for n in want_bin if os.access(os.path.join(src, "bin", n), os.X_OK))
+    report(exe_ok, "4: every script that is executable in the source is executable in the install")
+    report(all(os.access(os.path.join(inst, ".claude", "hooks", h), os.X_OK) for h in ("path-guard.sh", "dispatcher-guard.sh")),
+           "4: the hooks the settings run are executable")
+    report(os.path.isdir(os.path.join(inst, "bin")) and not any(os.path.exists(os.path.join(inst, p)) for p in ("claude-config", "README.md", "docs")),
+           "Q6: README.md, docs/ and claude-config/ are not copied")
+    first = code_of(inst)
+    again = install(src, xdg, home)
+    report(again.returncode == 0 and code_of(inst) == first, "11: a second install with no change exits 0 and leaves the code identical",
+           again.stderr)
+    out = again.stdout + again.stderr
+    report("restart" in out.lower(), "edge: the install says running sessions need a restart", out)
+
+    # --- 2: the fallback ---
+    for label, extra in (("unset", None), ("empty", "")):
+        src, xdg, home, inst = case()
+        done = install(src, extra, home)
+        want = os.path.join(home, ".local", "share", "ai-factory")
+        report(done.returncode == 0 and os.path.isfile(os.path.join(want, "CLAUDE.md")),
+               f"2: XDG_DATA_HOME {label} installs into $HOME/.local/share/ai-factory", done.stderr)
+
+    # --- 3: a relative XDG_DATA_HOME ---
+    src, xdg, home, inst = case()
+    work = os.path.join(base, "relwork")
+    os.makedirs(work)
+    done = install(src, "rel/data", home, cwd=work)
+    report(done.returncode != 0 and done.stderr.strip() != "", "3: a relative XDG_DATA_HOME is refused with a message", done.stdout + done.stderr)
+    report(nothing_written(work, home), "3: and nothing is written")
+
+    # --- 4: removed things do not linger; changed things update (10) ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    plant_state(inst)
+    state = state_of(inst)
+    victim = os.path.join(src, "bin", "slots")
+    os.remove(victim)
+    agent = os.path.join(src, "claude-config", "agents", agent_files(src)[0])
+    gone_agent = os.path.join(src, "claude-config", "agents", agent_files(src)[1])
+    os.remove(gone_agent)
+    with open(agent, "a", encoding="utf-8") as handle:
+        handle.write("\nA changed line.\n")
+    write(os.path.join(src, "jobs", "_template", "job.md"), "# Changed template\n")
+    write(os.path.join(inst, "jobs", "_template", "stale.md"), "stale\n")
+    write(os.path.join(inst, "bin", "leftover"), "stale\n")
+    commit(src)
+    done = install(src, xdg, home)
+    report(done.returncode == 0, "10: a reinstall after source changes exits 0", done.stderr)
+    report(not os.path.exists(os.path.join(inst, "bin", "slots")) and not os.path.exists(os.path.join(inst, "bin", "leftover")),
+           "10: a script deleted from the source's bin/ is gone from the install")
+    report("A changed line." in open(os.path.join(inst, ".claude", "agents", os.path.basename(agent)), encoding="utf-8").read(),
+           "10: a changed claude-config file is updated")
+    report(not os.path.exists(os.path.join(inst, ".claude", "agents", os.path.basename(gone_agent))),
+           "4: an agent removed from claude-config does not linger")
+    report(open(os.path.join(inst, "jobs", "_template", "job.md"), encoding="utf-8").read() == "# Changed template\n"
+           and not os.path.exists(os.path.join(inst, "jobs", "_template", "stale.md")),
+           "10: jobs/_template/ is replaced from the source")
+    report(state_of(inst) == state, "10: job folders and the rest of the state are not touched")
+
+    # --- 5: VERSION ---
+    src, xdg, home, inst = case()
+    short = sh("git", "rev-parse", "--short", "HEAD", cwd=src).stdout.strip()
+    install(src, xdg, home)
+    version = open(os.path.join(inst, ".claude", "VERSION"), encoding="utf-8").read().strip()
+    report(short and version == short, "5: VERSION holds the source's short commit", f"{version!r} vs {short!r}")
+    with open(os.path.join(src, "claude-config", "agents", agent_files(src)[0]), "a", encoding="utf-8") as handle:
+        handle.write("\nuncommitted\n")
+    install(src, xdg, home)
+    version = open(os.path.join(inst, ".claude", "VERSION"), encoding="utf-8").read().strip()
+    report(version == short + "-dirty", "5: VERSION ends in -dirty when instruction files are uncommitted", version)
+    src2, xdg2, home2, inst2 = case()
+    shutil.rmtree(os.path.join(src2, ".git"))
+    done = install(src2, xdg2, home2)
+    version = open(os.path.join(inst2, ".claude", "VERSION"), encoding="utf-8").read().strip() if done.returncode == 0 else done.stderr
+    report(version == "unknown", "5: VERSION holds 'unknown' when the source is not a git checkout", version)
+
+    # --- 6: source file; symlinks (edge) ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    report(open(os.path.join(inst, "source"), encoding="utf-8").read() == src + "\n", "6: source holds the source's absolute physical path on one line")
+    link = os.path.join(base, "srclink")
+    os.symlink(src, link)
+    src_b, xdg_b, home_b, inst_b = case()
+    link_b = os.path.join(base, "srclink-b")
+    os.symlink(src_b, link_b)
+    done = install(link_b, xdg_b, home_b, script=os.path.join(link_b, "bin", "install"))
+    got = open(os.path.join(inst_b, "source"), encoding="utf-8").read() if os.path.exists(os.path.join(inst_b, "source")) else done.stderr
+    report(got == src_b + "\n", "6: run through a symlink to the source, source holds the physical path", got)
+
+    # --- 7, 8: projects.tsv seeding ---
+    src, xdg, home, inst = case()
+    seed = b"shop\t/p/shop\texclusive\nother\t/p/other\n"
+    with open(os.path.join(src, "projects.tsv"), "wb") as handle:
+        handle.write(seed)
+    done = install(src, xdg, home)
+    report(open(os.path.join(inst, "projects.tsv"), "rb").read() == seed, "7: projects.tsv is seeded from the source, exclusive column included")
+    note = (done.stdout + done.stderr).lower()
+    report("source repository" in note and "jobs" in note and "worktrees" in note,
+           "7(Q7): seeding prints the note that old jobs and worktrees stay in the source repository", done.stdout)
+    src, xdg, home, inst = case()
+    done = install(src, xdg, home)
+    listed = sh(os.path.join(inst, "bin", "project"), "list", env=env_for(xdg, home), cwd=inst)
+    report(done.returncode == 0 and listed.returncode == 0 and "No projects registered" in listed.stdout + listed.stderr,
+           "7: with no projects.tsv anywhere, bin/project list says 'No projects registered'", listed.stdout + listed.stderr)
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    mine = b"mine\t/p/mine\n"
+    with open(os.path.join(inst, "projects.tsv"), "wb") as handle:
+        handle.write(mine)
+    with open(os.path.join(src, "projects.tsv"), "wb") as handle:
+        handle.write(b"theirs\t/p/theirs\n")
+    install(src, xdg, home)
+    report(open(os.path.join(inst, "projects.tsv"), "rb").read() == mine, "8: an existing projects.tsv is left byte for byte, even if the source's differs")
+    for label, text in (("empty", b""), ("malformed", b"no tabs here\n\n\t\t\n")):
+        src, xdg, home, inst = case()
+        with open(os.path.join(src, "projects.tsv"), "wb") as handle:
+            handle.write(text)
+        done = install(src, xdg, home)
+        got = open(os.path.join(inst, "projects.tsv"), "rb").read() if os.path.exists(os.path.join(inst, "projects.tsv")) else None
+        report(done.returncode == 0 and got == text, f"edge: a {label} source projects.tsv is copied as is", f"{done.stderr} {got!r}")
+
+    # --- 9: state survives; old state in the source is neither read nor touched ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    plant_state(inst)
+    before = state_of(inst)
+    write(os.path.join(src, "jobs", "20250101-old", "job.md"), "# old\n")
+    write(os.path.join(src, "worktrees", "p", "x", "f.txt"), "x\n")
+    write(os.path.join(src, "metrics", "events.csv"), "old\n")
+    write(os.path.join(src, ".env"), "SECRET=1\n")
+    write(os.path.join(src, ".claude", "settings.local.json"), "{}\n")
+    src_state = {p: tree(os.path.join(src, p)) for p in ("jobs/20250101-old", "worktrees", "metrics")}
+    done = install(src, xdg, home)
+    report(done.returncode == 0 and state_of(inst) == before,
+           "9: projects.tsv, jobs/ (incl. _dispatcher/session, _intake/, foreman.session), worktrees/ and metrics/ are unchanged by a reinstall", done.stderr)
+    report(not os.path.exists(os.path.join(inst, "jobs", "20250101-old")) and all(not os.path.exists(os.path.join(inst, p)) for p in (".env", ".claude/settings.local.json")),
+           "edge: old source jobs and metrics are not read in; .env and settings.local.json are never copied")
+    report(src_state == {p: tree(os.path.join(src, p)) for p in ("jobs/20250101-old", "worktrees", "metrics")},
+           "edge: the source's old jobs, worktrees and metrics are not moved or deleted")
+
+    # --- 21 is in improve-test; 22: nothing outside the install ---
+    src, xdg, home, inst = case()
+    write(os.path.join(home, ".bashrc"), "# rc\n")
+    write(os.path.join(home, ".profile"), "# profile\n")
+    write(os.path.join(xdg, "neighbour", "f"), "n\n")
+    home_before, xdg_before = tree(home), under(tree(xdg), "neighbour")
+    src_before = tree(src)
+    done = install(src, xdg, home)
+    report(done.returncode == 0 and tree(home) == home_before and under(tree(xdg), "neighbour") == xdg_before,
+           "22: no change under HOME (.bashrc, .profile) or beside the install directory", done.stderr)
+    report(tree(src) == src_before and sh("git", "status", "--porcelain", cwd=src).stdout == "",
+           "22: the source repository is not changed (tracked or untracked)")
+    report(sorted(os.listdir(xdg)) == ["ai-factory", "neighbour"], "22: only the install directory is added under XDG_DATA_HOME", str(os.listdir(xdg)))
+    src, xdg, home, inst = case()
+    done = install(src, None, home)
+    report(sorted(os.listdir(home)) == [".local"] and os.listdir(os.path.join(home, ".local")) == ["share"],
+           "22: with the fallback, only .local/share/ai-factory is created under HOME", str(tree(home).keys())[:200])
+
+    # --- 23: closing lines ---
+    src, xdg, home, inst = case()
+    done = install(src, xdg, home)
+    out = done.stdout
+    tail = "\n".join(out.strip().splitlines()[-12:])
+    report(inst in tail and f"{inst}/bin/factory" in tail and f"{inst}/bin/project add" in tail,
+           "23: the last lines give the install path, <install dir>/bin/factory and <install dir>/bin/project add", tail)
+    bare = [m for m in re.finditer(r"bin/(factory|project)", out) if out[max(0, m.start() - 1 - len(inst)):m.start() - 1] != inst]
+    report(not bare, "23: no relative bin/factory or bin/project command is left in the output", out)
+
+    # --- edge: special characters ---
+    for label, folder in (("spaces", "sp ace"), ("quotes", "q'u\"ote"), ("a dollar and a backtick", "d$HOME`x`")):
+        area = os.path.join(base, f"special-{label.split()[0]}")
+        src = make_source(os.path.join(area, f"src {folder}"))
+        xdg, home = os.path.join(area, f"xdg {folder}"), os.path.join(area, f"home {folder}")
+        os.makedirs(home)
+        inst = os.path.join(xdg, "ai-factory")
+        done = install(src, xdg, home)
+        ok = done.returncode == 0 and os.path.isfile(os.path.join(inst, "CLAUDE.md"))
+        report(ok, f"edge: install works with {label} in XDG_DATA_HOME, HOME and the source path", done.stderr)
+        if ok:
+            report(open(os.path.join(inst, "source"), encoding="utf-8").read() == src + "\n", f"edge: source carries the exact path with {label}")
+            listed = sh(os.path.join(inst, "bin", "project"), "list", cwd=inst, env=env_for(xdg, home))
+            report(listed.returncode == 0, f"edge: bin/project runs from an install path with {label}", listed.stderr)
+            report(inst in done.stdout, f"edge: the printed install path is exact with {label}", done.stdout)
+    for label, where in (("install", "xdg"), ("source", "src")):
+        area = os.path.join(base, f"tab-{where}")
+        os.makedirs(area)
+        src = make_source(os.path.join(area, "src\tx" if where == "src" else "src"))
+        xdg = os.path.join(area, "xdg\tx" if where == "xdg" else "xdg")
+        home = os.path.join(area, "home")
+        os.makedirs(home)
+        done = install(src, xdg, home)
+        report(done.returncode != 0 and done.stderr.strip() != "" and not os.path.exists(os.path.join(xdg, "ai-factory")),
+               f"edge: a tab in the {label} path is refused with a message and nothing written", done.stdout + done.stderr)
+    area = os.path.join(base, "nl")
+    os.makedirs(area)
+    src = make_source(os.path.join(area, "src"))
+    xdg, home = os.path.join(area, "xdg\nx"), os.path.join(area, "home")
+    os.makedirs(home)
+    done = install(src, xdg, home)
+    report(done.returncode != 0 and done.stderr.strip() != "" and not os.path.exists(os.path.join(xdg, "ai-factory")),
+           "edge: a newline in the install path is refused with a message and nothing written", done.stdout + done.stderr)
+
+    # --- edge: missing parents, file in the way, unwritable ---
+    src, xdg, home, inst = case()
+    deep = os.path.join(base, "deep", "er", "xdg")
+    done = install(src, deep, home)
+    report(done.returncode == 0 and os.path.isfile(os.path.join(deep, "ai-factory", "CLAUDE.md")), "edge: missing parent directories of the install path are created", done.stderr)
+    src, xdg, home, inst = case()
+    write(inst, "i am a file\n")
+    done = install(src, xdg, home)
+    report(done.returncode != 0 and done.stderr.strip() != "" and open(inst, encoding="utf-8").read() == "i am a file\n",
+           "edge: an install path that is a file fails with a message and the file is left", done.stderr)
+    if os.geteuid() != 0:
+        src, xdg, home, inst = case()
+        os.makedirs(xdg)
+        os.chmod(xdg, 0o555)
+        try:
+            done = install(src, xdg, home)
+            report(done.returncode != 0 and done.stderr.strip() != "" and os.listdir(xdg) == [],
+                   "edge: an unwritable XDG_DATA_HOME fails with a message and writes nothing", done.stderr)
+        finally:
+            os.chmod(xdg, 0o755)
+    else:
+        print("skip an unwritable XDG_DATA_HOME: running as root")
+
+    # --- edge: concurrent installs ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    plant_state(inst)
+    before = state_of(inst)
+    results = []
+    threads = [threading.Thread(target=lambda: results.append(install(src, xdg, home))) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    report(any(r.returncode == 0 for r in results), "edge: of two installs at once at least one succeeds", str([r.returncode for r in results]))
+    after = install(src, xdg, home)
+    ref_src, ref_xdg, ref_home, ref_inst = case()
+    install(src, ref_xdg, ref_home)
+    ref = code_of(ref_inst)
+    ref.pop(os.path.join(".claude", "VERSION"), None)
+    got = code_of(inst)
+    got.pop(os.path.join(".claude", "VERSION"), None)
+    report(after.returncode == 0 and got == ref and state_of(inst) == before,
+           "edge: after two installs at once the code is complete and the state intact", after.stderr)
+
+    # --- edge: a failed copy leaves code and state intact ---
+    if os.geteuid() != 0:
+        src, xdg, home, inst = case()
+        install(src, xdg, home)
+        plant_state(inst)
+        before, code_before = state_of(inst), code_of(inst)
+        unreadable = os.path.join(src, "claude-config", "agents", agent_files(src)[0])
+        os.chmod(unreadable, 0)
+        try:
+            done = install(src, xdg, home)
+        finally:
+            os.chmod(unreadable, 0o644)
+        report(done.returncode != 0 and state_of(inst) == before, "edge: a failed copy exits non-zero and the state is intact", done.stderr)
+        report(code_of(inst) == code_before or (os.path.isfile(os.path.join(inst, "bin", "factory")) and os.path.isdir(os.path.join(inst, ".claude"))),
+               "edge: a failed copy does not leave the install without code")
+    else:
+        print("skip a failed copy: running as root")
+
+    # --- edge: symlinks, and a target inside or around the source ---
+    src, xdg, home, inst = case()
+    inside = os.path.join(src, "data")
+    os.makedirs(inside)
+    link = os.path.join(base, "xdglink")
+    os.symlink(inside, link)
+    before = tree(src)
+    done = install(src, link, home)
+    report(done.returncode != 0 and done.stderr.strip() != "" and tree(src) == before,
+           "edge: an XDG_DATA_HOME symlink into the source is refused (physical path compared), source untouched", done.stderr)
+    src, xdg, home, inst = case()
+    before = tree(src)
+    done = install(src, src, home)
+    report(done.returncode != 0 and done.stderr.strip() != "" and tree(src) == before,
+           "edge: an install target inside the source repository is refused", done.stderr)
+    area = os.path.join(base, "around")
+    os.makedirs(os.path.join(area, "xdg", "ai-factory"))
+    src = make_source(os.path.join(area, "xdg", "ai-factory", "src"))
+    home = os.path.join(area, "home")
+    os.makedirs(home)
+    before = tree(src)
+    done = install(src, os.path.join(area, "xdg"), home)
+    report(done.returncode != 0 and done.stderr.strip() != "" and tree(src) == before,
+           "edge: a source repository inside the install target is refused and left intact", done.stderr)
+    src, xdg, home, inst = case()
+    real = os.path.join(base, "realdata")
+    os.makedirs(real)
+    link = os.path.join(base, "datalink")
+    os.symlink(real, link)
+    done = install(src, link, home)
+    report(done.returncode == 0 and os.path.isfile(os.path.join(real, "ai-factory", "CLAUDE.md")),
+           "edge: an XDG_DATA_HOME that is a symlink to a directory installs into the real directory", done.stderr)
+
+    # --- edge: from the installed copy, and from a linked worktree (Q1) ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    before = tree(inst)
+    done = install(src, xdg, home, cwd=inst, script=os.path.join(inst, "bin", "install"))
+    report(done.returncode != 0 and "source repository" in done.stderr and tree(inst) == before,
+           "edge: bin/install run from the installed copy is refused with a message to use the source repository, install unchanged", done.stderr)
+    src, xdg, home, inst = case()
+    wt = os.path.join(base, f"linked{counter[0]}")
+    sh(*GIT, "worktree", "add", "-q", "-b", "other", wt, cwd=src)
+    done = install(wt, xdg, home)
+    report(done.returncode != 0 and "worktree" in done.stderr.lower() and not os.path.exists(inst),
+           "Q1: bin/install run from a linked git worktree is refused with a message and writes nothing", done.stderr)
+    done = install(src, xdg, home)
+    report(done.returncode == 0, "Q1: the main checkout of the same repository installs", done.stderr)
+
+    # --- edge: _template is code; bin/jobs ignores it; root resolved through a symlink ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    plant_state(inst)
+    listed = sh(os.path.join(inst, "bin", "jobs"), cwd=inst, env=env_for(xdg, home))
+    report(listed.returncode == 0 and "_template" not in listed.stdout and "_intake" not in listed.stdout and "_dispatcher" not in listed.stdout,
+           "edge: bin/jobs ignores _template, _intake and _dispatcher in an install", listed.stdout + listed.stderr)
+    shop = os.path.join(base, "shopdir")
+    os.makedirs(shop)
+    sh("git", "init", "-q", "-b", "main", cwd=shop)
+    sh(*GIT, "commit", "-q", "--allow-empty", "-m", "x", cwd=shop)
+    os.remove(os.path.join(inst, "projects.tsv"))
+    sh(os.path.join(inst, "bin", "project"), "add", shop, "shop", cwd=inst, env=env_for(xdg, home))
+    ln = os.path.join(base, "projlink")
+    os.symlink(os.path.join(inst, "bin", "project"), ln)
+    resolved = sh(ln, "resolve", "shop", cwd=base, env=env_for(xdg, home))
+    report(resolved.stdout == f"shop\t{os.path.realpath(shop)}\n", "edge: bin/project reached through a symlink uses the install's projects.tsv", resolved.stdout + resolved.stderr)
+    report(not os.path.exists(os.path.join(src, "projects.tsv")), "15: the source repository gets no projects.tsv from bin/project")
+
+    # --- 13-16 end to end: project add, new-job, jobs from the install ---
+    src, xdg, home, inst = case()
+    install(src, xdg, home)
+    env = env_for(xdg, home)
+    shop = os.path.join(base, "shop2")
+    os.makedirs(shop)
+    sh("git", "init", "-q", "-b", "main", cwd=shop)
+    sh(*GIT, "commit", "-q", "--allow-empty", "-m", "x", cwd=shop)
+    shop = os.path.realpath(shop)
+    src_before = tree(src)
+    added = sh(os.path.join(inst, "bin", "project"), "add", shop, "shop", cwd=inst, env=env)
+    report(added.returncode == 0 and open(os.path.join(inst, "projects.tsv"), encoding="utf-8").read() == f"shop\t{shop}\n",
+           "15: bin/project add writes the install's projects.tsv", added.stderr)
+    opened = sh(os.path.join(inst, "bin", "new-job"), "feature", "demo", "--project", "shop", cwd=inst, env=env)
+    report(opened.returncode == 0, "14: bin/new-job run from the install succeeds", opened.stdout + opened.stderr)
+    ids = sorted(d for d in os.listdir(os.path.join(inst, "jobs")) if d[:1].isdigit())
+    job = ids[0] if ids else "none"
+    report(len(ids) == 1 and os.path.isfile(os.path.join(inst, "jobs", job, "job.md")), "14: the job folder is under the install's jobs/", str(ids))
+    report(os.path.isdir(os.path.join(inst, "worktrees", "shop", job)), "14: the worktree is under the install's worktrees/<project>/<id>")
+    jobmd = open(os.path.join(inst, "jobs", job, "job.md"), encoding="utf-8").read() if ids else ""
+    report(re.search(r"^- \*\*Project path:\*\* " + re.escape(shop) + r"\s*$", jobmd, re.M) is not None,
+           "13: Project path in job.md is the project's path", jobmd[:300])
+    report(tree(src) == src_before, "14-16: the source repository is not written by project, new-job or jobs")
+    listing = sh(os.path.join(inst, "bin", "jobs"), cwd=inst, env=env)
+    report(listing.returncode == 0 and job in listing.stdout, "16: bin/jobs run from the install lists the install's job", listing.stdout + listing.stderr)
+    slots = sh(os.path.join(inst, "bin", "slots"), "limit", cwd=inst, env=env)
+    report(slots.returncode == 0, "16: bin/slots runs from the install", slots.stderr)
+    removed = sh(os.path.join(inst, "bin", "project"), "remove", "shop", cwd=inst, env=env)
+    report(removed.returncode == 0 and open(os.path.join(inst, "projects.tsv"), encoding="utf-8").read() == "", "15: bin/project remove updates only the install's register", removed.stderr)
+    state_after = state_of(inst)
+    reinstall = install(src, xdg, home)
+    report(reinstall.returncode == 0 and state_of(inst) == state_after, "9: a reinstall after real use keeps the job, its worktree and the register")
+
+    # --- 24, 25: bin/test and the real XDG directory ---
+    if os.environ.get("FACTORY_INSTALL_TEST_NESTED"):
+        print("skip 25: nested run (bin/test from the install, started by this test)")
+    else:
+        src, xdg, home, inst = case()
+        install(src, xdg, home)
+        env = env_for(xdg, home, FACTORY_INSTALL_TEST_NESTED="1")
+        done = subprocess.run(["bash", os.path.join(inst, "bin", "test")], cwd=base, env=env, capture_output=True, text=True)
+        report(done.returncode == 0, "25: bin/test run from the install directory passes (source-only tests skip with a message)",
+               "\n".join((done.stdout + done.stderr).splitlines()[-15:]))
+        report(not [l for l in done.stdout.splitlines() if "No such file" in l], "25: and does not fail for lack of source-only material")
+finally:
+    shutil.rmtree(base, ignore_errors=True)
+
+real_after = tree(REAL_INSTALL)
+report(real_after == real_before, "24: nothing under the real XDG install directory changed during this run", REAL_INSTALL)
+print(f"install-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
