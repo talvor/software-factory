@@ -8,7 +8,8 @@
 #                                       # project has at most one running foreman; a third column of projects.tsv
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+self="${BASH_SOURCE[0]}"; [ ! -L "$self" ] || self="$(readlink -f "$self")"  # a symlinked script finds its real root
+here="$(cd "$(dirname "$self")/.." && pwd -P)"
 registry="$here/projects.tsv"
 tab=$'\t'
 

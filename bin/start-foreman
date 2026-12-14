@@ -13,7 +13,8 @@
 # Writes jobs/<job-id>/foreman.session: window, session_id, name, started (YYYY-MM-DD HH:MM) and mode.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+self="${BASH_SOURCE[0]}"; [ ! -L "$self" ] || self="$(readlink -f "$self")"  # a symlinked script finds its real root
+here="$(cd "$(dirname "$self")/.." && pwd -P)"
 session=factory
 
 die() { echo "start-foreman: $*" >&2; exit 1; }

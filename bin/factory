@@ -11,7 +11,8 @@
 # recorded session is no longer alive. The status line shows `bin/jobs --summary`, refreshed every 30 seconds.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+self="${BASH_SOURCE[0]}"; [ ! -L "$self" ] || self="$(readlink -f "$self")"  # a symlinked script finds its real root
+here="$(cd "$(dirname "$self")/.." && pwd -P)"
 session=factory
 name=factory-dispatcher
 record="$here/jobs/_dispatcher/session"
