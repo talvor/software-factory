@@ -191,6 +191,12 @@ class Factory:
                               capture_output=True, text=True, env=env)
         return done.returncode, done.stdout + done.stderr, done.stderr
 
+    def yes(self, *args, cwd=None):
+        """The developer approves everything on disk: --yes with every entry of jobs/ as an approved id, so what is
+        removed is still decided by cleanup (closed, not kept, valid id), as it was before --yes took ids."""
+        ids = sorted(os.listdir(os.path.join(self.root, "jobs"))) if os.path.isdir(os.path.join(self.root, "jobs")) else []
+        return self.run("--yes", *ids, *args, cwd=cwd)
+
     def tool(self, name, *args):
         env = {**os.environ, "PATH": self.stub + os.pathsep + os.environ.get("PATH", ""),
                "STUB_TMUX_STATE": self.state, "STUB_TMUX_CALLS": self.calls}
@@ -245,7 +251,7 @@ def selection(f):
     code, out, _ = f.run()
     check("[1] dry run mentions each closed job", all(f"20261201-{s}" in out for s in CLOSED) and "20261201-wordy" in out, out)
     check("[1] dry run never mentions an open job", not any(f"20261201-o-{s}" in out for s in OPEN), out)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[1] --yes removes jobs of every closed status (first word of the status)",
           all(not os.path.exists(j["folder"]) for j in [*closed.values(), wordy]), out)
     check("[1] --yes leaves jobs of every other status", all(os.path.isdir(j["folder"]) for j in opened.values()), out)
@@ -259,7 +265,7 @@ def dead_foreman(f):
     job = f.job("20261201-dead", status="build", worktree=False, branch=False)
     write(os.path.join(job["folder"], "foreman.session"), "name=20261201-dead\n")
     write(os.path.join(job["folder"], "foreman.state"), "stage=build\nfinished=\n")
-    f.run("--yes")
+    f.yes()
     check("[1] an open job whose foreman is dead is never selected", os.path.isdir(job["folder"]))
 
 
@@ -276,7 +282,7 @@ def exclusions(f):
     before = {j["folder"]: digest(j["folder"]) for j in hidden}
     code, out, _ = f.run()
     check("[2] dry run lists no _*, .* or job.md-less folder", not any(x in out for x in ("_intake", ".hidden", "20261201-nomd", "20261201-empty")), out)
-    f.run("--yes")
+    f.yes()
     check("[2] --yes leaves _*, .* and job.md-less folders", all(digest(j["folder"]) == before[j["folder"]] for j in hidden)
           and os.path.isfile(os.path.join(f.root, "jobs", "20261201-nomd", "notes.txt"))
           and os.path.isdir(os.path.join(f.root, "jobs", "20261201-empty")))
@@ -292,7 +298,7 @@ def unreadable(f):
     try:
         if os.access(os.path.join(job["folder"], "job.md"), os.R_OK):
             return  # running as root: the file cannot be made unreadable
-        code, out, _ = f.run("--yes")
+        code, out, _ = f.yes()
         check("[2] a job whose job.md is unreadable is not deleted", os.path.isdir(job["folder"]), out)
     finally:
         os.chmod(os.path.join(job["folder"], "job.md"), 0o644)
@@ -344,7 +350,7 @@ def nothing(f):
     code, out, _ = f.run()
     check("[4] no closed jobs: 'nothing to clean up', exit 0", code == 0 and "nothing to clean up" in out.lower(), out)
     f.job("20261201-open", status="build", worktree=False, branch=False)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[4] only open jobs: 'nothing to clean up' also with --yes", code == 0 and "nothing to clean up" in out.lower(), out)
     shutil.rmtree(os.path.join(f.root, "jobs"))
     code, out, _ = f.run()
@@ -361,19 +367,19 @@ def recomputed(f):
     write(os.path.join(a["folder"], "job.md"), open(a["folder"] + "/job.md").read().replace("build", "merged"))  # a closes in between
     c = f.job("20261201-c", status="new", worktree=True, branch=True)  # a job opened after the listing
     cs = f.snapshot(c)
-    f.run("--yes")
-    check("[5] a job closed after the listing is removed at confirm time", not os.path.exists(a["folder"]))
+    f.run("--yes", "20261201-b")  # the developer approved the listing: only b
+    check("[5] a job closed after the listing is not removed (--yes takes the approved ids)", os.path.isdir(a["folder"]))
     check("[5] the job listed is removed", not os.path.exists(b["folder"]))
     check("[5] a job opened after the listing is untouched", f.snapshot(c) == cs)
 
 
-case("recomputed at confirm", recomputed)
+case("approved ids only at confirm", recomputed)
 
 
 def bad_args(f):
     job = f.job("20261201-x", status="merged")
     before = f.snapshot(job)
-    for args in (["--bogus"], ["--yes", "--bogus"], ["surprise"], ["--yes", "20261201-x"], ["--force"]):
+    for args in (["--bogus"], ["--yes", "--bogus"], ["surprise"], ["--yes"], ["--force"]):
         code, out, err = f.run(*args)
         check(f"[18] {args}: non-zero, usage on stderr, nothing deleted",
               code != 0 and "usage" in err.lower() and f.snapshot(job) == before, f"exit {code} err={err!r}")
@@ -384,12 +390,12 @@ case("unrecognised arguments", bad_args)
 
 def from_any_cwd(f):
     job = f.job("20261201-cwd", status="merged")
-    code, out, _ = f.run("--yes", cwd=f.base)
+    code, out, _ = f.yes(cwd=f.base)
     check("[17] works from an unrelated cwd against the factory root of the copy", code == 0 and f.gone(job), out)
     job = f.job("20261201-cwd2", status="merged")
     link = os.path.join(f.base, "link-cleanup")
     os.symlink(os.path.join(f.root, "bin", "cleanup"), link)
-    done = subprocess.run([link, "--yes"], cwd=f.elsewhere, capture_output=True, text=True,
+    done = subprocess.run([link, "--yes", "20261201-cwd2"], cwd=f.elsewhere, capture_output=True, text=True,
                           env={**os.environ, **GIT_ENV, "PATH": f.stub + os.pathsep + os.environ["PATH"],
                                "STUB_TMUX_STATE": f.state, "STUB_TMUX_CALLS": f.calls})
     check("[17] reached through a symlink it still uses its real factory root", done.returncode == 0 and f.gone(job), done.stdout + done.stderr)
@@ -404,7 +410,7 @@ def full_removal(f):
     job = f.job("20261201-full", status="merged", commits=1, merge=True)
     other = f.job("20261201-other", status="build")
     f.tmux(("20261201-full", "dead"), ("20261201-other", "claude"))
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[9] worktree, branch, folder and tmux window of the job are removed", code == 0 and f.gone(job) and f.windows() == ["20261201-other"], f"{out} {f.exists(job)} {f.windows()}")
     check("[9] git no longer lists the worktree (removed and pruned)", job["tree"] not in git(job["repo"], "worktree", "list", "--porcelain"))
     check("[9] the open job's worktree and branch stay", f.exists(other) == {"folder": True, "tree": True, "branch": True})
@@ -416,7 +422,7 @@ case("full removal", full_removal)
 def improvement(f):
     job = f.job("20261201-improve-foo", status="applied", kind="improve", commits=1, merge=True)
     check("[10] fixture: improvement worktree is under worktrees/.factory", ".factory" in job["tree"])
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[10] improvement: worktrees/.factory/<id>, improve/<id> and folder are removed", code == 0 and f.gone(job), f"{out} {f.exists(job)}")
 
 
@@ -425,7 +431,7 @@ case("improvement job", improvement)
 
 def detached(f):
     jobs = [f.job("20261201-rel", status="done", kind="release"), f.job("20261201-inc", status="done", kind="incident")]
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[10] release and incident jobs (detached, no branch) are removed without failing",
           code == 0 and all(f.gone(j) for j in jobs), f"{code} {out}")
 
@@ -441,7 +447,7 @@ def exact_names(f):
     git(job["repo"], "branch", "feature/other", "main")
     f.tmux(("20261201-name", "dead"), ("20261201-name-teammates", "claude"), ("20261201-name2", "claude"), ("x20261201-name", "bash"))
     before = f.snapshot(sibling)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[11] only the job's own branch is deleted", f.gone(job) and {"factory/20261201-name-x", "feature/other", "factory/20261201-name2", "factory/20261201-name-teammates"} <= set(f.branches(job["repo"])), f.branches(job["repo"]))
     check("[11] tmux windows are matched by exact name", f.windows() == ["20261201-name-teammates", "20261201-name2", "x20261201-name"], f.windows())
     check("[11] a job with a similar id is untouched", f.snapshot(sibling) == before)
@@ -456,11 +462,11 @@ def already_missing(f):
     no_branch = f.job("20261201-nobranch", status="merged", branch=False)
     only_branch = f.job("20261201-onlybranch", status="merged", worktree=False, commits=0)
     only_folder = f.job("20261201-onlyfolder", status="merged", worktree=False, branch=False)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[12] worktree deleted by hand: pruned, branch and folder removed", code == 0 and f.gone(no_tree_dir) and no_tree_dir["tree"] not in git(no_tree_dir["repo"], "worktree", "list", "--porcelain"), f"{out} {f.exists(no_tree_dir)}")
     check("[12] missing parts are skipped, the rest is removed", code == 0 and all(f.gone(j) for j in (no_branch, only_branch, only_folder)), f"{out}")
     check("[12] missing parts are skipped silently (no failure reported)", code == 0 and "fail" not in out.lower().replace("failed 0", "").replace("failed: 0", "").replace("0 failed", ""), out)
-    again, out2, _ = f.run("--yes")
+    again, out2, _ = f.yes()
     check("[12] the second run reports nothing to clean up and exits 0", again == 0 and "nothing to clean up" in out2.lower(), out2)
 
 
@@ -470,9 +476,9 @@ case("already missing parts", already_missing)
 def idempotent(f):
     job = f.job("20261201-twice", status="merged")
     keep = f.job("20261201-keep", status="abandoned", commits=1)
-    f.run("--yes")
+    f.yes()
     snap = f.snapshot(keep)
-    f.run("--yes")
+    f.yes()
     check("[12] running twice gives the same end state", f.gone(job) and f.snapshot(keep) == snap)
 
 
@@ -485,7 +491,7 @@ def empty_parents(f):
     gone = f.job("20261201-lone", status="merged", project="lone")
     busy_done = f.job("20261201-bdone", status="merged", project="busy")
     busy_open = f.job("20261201-bopen", status="build", project="busy")
-    f.run("--yes")
+    f.yes()
     check("[14] a non-empty worktrees/<project>/ keeps its open job", f.exists(busy_open) == {"folder": True, "tree": True, "branch": True} and f.gone(busy_done))
     check("[14] after removal an empty worktrees/<project>/ holds nothing of the job",
           not os.path.exists(gone["tree"]) and (not os.path.isdir(os.path.dirname(gone["tree"])) or os.listdir(os.path.dirname(gone["tree"])) == []))
@@ -501,7 +507,7 @@ def uncommitted(f):
         for status in ("merged", "done"):
             job = f.job(f"20261201-{kind}-{status}", status=status, dirty=kind)
             snap = f.snapshot(job)
-            code, out, _ = f.run("--yes")
+            code, out, _ = f.yes()
             check(f"[6] {status} job with {kind} changes is kept, nothing of it deleted",
                   f.snapshot(job) == snap and "uncommitted changes" in out and job["folder"].split("/")[-1] in out, out)
             check(f"[6] {kind}/{status}: exit 0 for a deliberate keep", code == 0, code)
@@ -516,12 +522,12 @@ case("uncommitted changes", uncommitted)
 def forced(f):
     a = f.job("20261201-fa", status="merged", dirty="tracked")
     b = f.job("20261201-fb", status="merged", dirty="untracked")
-    code, out, _ = f.run("--yes", "--force", "20261201-fa")
+    code, out, _ = f.yes("--force", "20261201-fa")
     check("[6] --force <id> removes the named job despite uncommitted changes", f.gone(a) and code == 0, f"{out} {f.exists(a)}")
     check("[6] only the named job is forced", f.exists(b) == {"folder": True, "tree": True, "branch": True}, f.exists(b))
     c = f.job("20261201-fc", status="merged", dirty="untracked")
     d = f.job("20261201-fd", status="merged", dirty="tracked")
-    code, out, _ = f.run("--yes", "--force", "20261201-fb", "--force", "20261201-fc")
+    code, out, _ = f.yes("--force", "20261201-fb", "--force", "20261201-fc")
     check("[6] --force is repeatable", f.gone(b) and f.gone(c) and not f.gone(d), (f.exists(b), f.exists(c), f.exists(d)))
 
 
@@ -530,12 +536,12 @@ case("force uncommitted", forced)
 
 def unmerged(f):
     jobs = {s: f.job(f"20261201-u-{s}", status=s, commits=1) for s in ("abandoned", "discarded", "done")}
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     for s, job in jobs.items():
         check(f"[7] {s} with unmerged commits is kept, reason 'unmerged commits'",
               f.exists(job) == {"folder": True, "tree": True, "branch": True} and "unmerged commits" in out, f"{out} {f.exists(job)}")
     check("[7] exit 0 for deliberate keeps", code == 0, code)
-    code, out, _ = f.run("--yes", "--force", "20261201-u-abandoned")
+    code, out, _ = f.yes("--force", "20261201-u-abandoned")
     check("[7] --force removes the named unmerged job", f.gone(jobs["abandoned"]), out)
     check("[7] the other unmerged jobs stay", f.exists(jobs["discarded"])["branch"] and f.exists(jobs["done"])["branch"])
 
@@ -546,7 +552,7 @@ case("unmerged commits", unmerged)
 def merged_branches(f):
     ok = {s: f.job(f"20261201-m-{s}", status=s, commits=1, merge=True) for s in ("abandoned", "discarded", "done")}
     nothing_new = f.job("20261201-m-fresh", status="abandoned", commits=0)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[7] abandoned/discarded/done jobs whose branch is merged are removed", all(f.gone(j) for j in ok.values()), out)
     check("[7] an abandoned job with no commits of its own is removed", f.gone(nothing_new), out)
 
@@ -557,7 +563,7 @@ case("merged branches", merged_branches)
 def trusted_status(f):
     # Developer decision Q8: merged and applied are trusted over git (squash merges), no git merge check.
     jobs = [f.job("20261201-sq-merged", status="merged", commits=2), f.job("20261201-sq-applied", status="applied", commits=2)]
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[7/Q8] merged and applied jobs are removed even if git does not show the branch merged",
           code == 0 and all(f.gone(j) for j in jobs), f"{out} {[f.exists(j) for j in jobs]}")
 
@@ -567,7 +573,7 @@ case("trusted status", trusted_status)
 
 def unmerged_improvement(f):
     job = f.job("20261201-improve-keep", status="discarded", kind="improve", commits=1)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[7] an unmerged improvement is kept against the factory's branch", f.exists(job)["branch"] and "unmerged commits" in out, out)
 
 
@@ -586,7 +592,7 @@ def merge_check_fails(f):
     git(no_branch["repo"], "worktree", "remove", "--force", no_branch["tree"])
     git(no_branch["repo"], "worktree", "add", "-q", "--detach", no_branch["tree"], "main")
     git(no_branch["repo"], "branch", "-D", no_branch["branch"])
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     for name, job in (("project no longer registered", unreg), ("project checkout missing", missing_repo)):
         check(f"[8] {name}: the job is kept with its reason", os.path.isdir(job["folder"]) and job["folder"].split("/")[-1] in out, out)
     check("[8] branch missing but worktree present: kept", os.path.isdir(no_branch["folder"]) and os.path.isdir(no_branch["tree"]), out)
@@ -600,11 +606,11 @@ def nothing_to_protect(f):
     f.project("gone")
     job = f.job("20261201-bare", status="abandoned", project="gone", worktree=False, branch=False)
     f.unregister("gone")
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[8] no worktree and no branch: the folder is removed even if the project is unknown", code == 0 and not os.path.exists(job["folder"]), out)
     job2 = f.job("20261201-bare2", status="done", project="shop", worktree=False, branch=False)
     os.rename(f.projects["shop"], f.projects["shop"] + "-away")
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[8] same when the project checkout is missing", code == 0 and not os.path.exists(job2["folder"]), out)
 
 
@@ -616,12 +622,12 @@ case("nothing to protect", nothing_to_protect)
 def live_window(f):
     job = f.job("20261201-live", status="merged")
     f.tmux(("20261201-live", "claude"))
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[Q6] a window with a live Claude process: job kept and reported, window not closed",
           os.path.isdir(job["folder"]) and f.windows() == ["20261201-live"] and "20261201-live" in out, f"{out} {f.windows()}")
     check("[Q6] that keep is deliberate (exit 0)", code == 0, code)
     f.tmux(("20261201-live", "dead"))
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[edge] an idle window of a closed job is closed with the job", f.gone(job) and f.windows() == [], f"{out} {f.windows()}")
 
 
@@ -632,7 +638,7 @@ def no_tmux_session(f):
     job = f.job("20261201-nosess", status="merged")
     if os.path.exists(f.state):
         os.remove(f.state)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[12] no tmux session `factory` is not an error", code == 0 and f.gone(job), out)
 
 
@@ -645,14 +651,14 @@ def failing_job(f):
     bad = f.job("20261201-locked", status="merged")
     git(bad["repo"], "worktree", "lock", bad["tree"])
     good = f.job("20261201-good", status="merged")
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[15] a failed removal gives a non-zero exit", code != 0, code)
     check("[15] one job failing does not stop the others", f.gone(good), out)
     check("[9] a failed job keeps its folder (still listed, retryable) and its worktree",
           os.path.isfile(os.path.join(bad["folder"], "job.md")) and os.path.isdir(bad["tree"]), f.exists(bad))
     check("[15] the report names the failed job", "20261201-locked" in out, out)
     git(bad["repo"], "worktree", "unlock", bad["tree"])
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[9] after the cause is fixed a retry removes it", code == 0 and f.gone(bad), out)
 
 
@@ -664,7 +670,7 @@ def summary(f):
     f.job("20261201-s2", status="done")
     f.job("20261201-s3", status="abandoned", commits=1)
     f.job("20261201-s4", status="merged", dirty="tracked")
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     last = out.strip().splitlines()[-1].lower() if out.strip() else ""
     check("[15] the output ends with a summary naming removed, kept and failed counts",
           all(w in last for w in ("removed", "kept", "failed")) and "2" in last, out)
@@ -697,7 +703,7 @@ def isolation(f):
             for n in ("_intake", ".hid")]
     before = f.snapshot(*opened, *kept)
     branches = git(f.projects["shop"], "rev-parse", "other-work").strip()
-    code, out, _ = f.run("--yes", "--force", "20261201-iso-force")
+    code, out, _ = f.yes("--force", "20261201-iso-force")
     check("[13] open jobs, _*/.* folders, projects.tsv, checkouts and metrics are byte-identical after a run",
           f.snapshot(*opened, *kept) == before, out)
     check("[13] an unrelated branch of the project is untouched", git(f.projects["shop"], "rev-parse", "other-work").strip() == branches)
@@ -713,7 +719,7 @@ def symlinked_job(f):
     write(os.path.join(outside, "precious.txt"), "do not delete\n")
     os.symlink(outside, os.path.join(f.root, "jobs", "20261201-link"))
     before = digest(outside)
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[edge] a symlink in jobs/ is not followed out of the install directory", digest(outside) == before and os.path.isfile(os.path.join(outside, "precious.txt")), out)
 
 
@@ -727,13 +733,95 @@ def odd_ids(f):
                f.job("20261201-a", status="build", worktree=False, branch=False),
                f.job("20261201-b", status="build", worktree=False, branch=False)]
     f.tmux(("20261201-a*", "dead"), ("20261201-a", "claude"), ("20261201-ab", "claude"))
-    code, out, _ = f.run("--yes")
+    code, out, _ = f.yes()
     check("[edge] closed jobs with glob characters in the id do not fail the run", code == 0, out)
     check("[edge] ids are never expanded as globs: other jobs stay", all(os.path.isdir(v["folder"]) for v in victims), out)
     check("[edge] tmux windows are not matched as globs either", {"20261201-a", "20261201-ab"} <= set(f.windows()), f.windows())
 
 
 case("odd ids", odd_ids)
+
+
+# --- follow-up findings F1-F5 (job 20261214-fix-cleanup-findings-2) ---------------------------------------
+# Interface chosen for F1: `cleanup --yes <job-id>... [--force <job-id>]...`. --yes names the approved ids (the
+# ids on the decision page); only those are removed, and only if they are still closed and not kept. A forced id
+# counts as approved. --yes with no id is a usage error (exit 2) and removes nothing.
+
+def yes_removes_only_approved(f):
+    a = f.job("20261201-approved", status="merged", worktree=False, branch=False)
+    f.run()  # the listing the developer saw: only a
+    late = f.job("20261201-late", status="merged", worktree=False, branch=False)  # closes after the decision page
+    code, out, _ = f.run("--yes", "20261201-approved")
+    check("[F1] --yes <id> removes the approved job", not os.path.exists(a["folder"]), out)
+    check("[F1] a job that closed after the decision page survives --yes <id>", os.path.isdir(late["folder"]), out)
+    code, out, _ = f.run("--yes")
+    check("[F1] --yes with no job id is a usage error (exit 2)", code == 2, f"{code} {out}")
+    check("[F1] --yes with no job id removes nothing", os.path.isdir(late["folder"]), out)
+
+
+case("yes removes only approved ids", yes_removes_only_approved)
+
+
+def yes_approved_but_kept(f):
+    dirty = f.job("20261201-dirty2", status="merged", dirty="tracked")
+    other = f.job("20261201-other", status="merged", worktree=False, branch=False)
+    code, out, _ = f.run("--yes", "20261201-dirty2")
+    check("[F1] an approved id that is kept (uncommitted changes) is still kept", os.path.isdir(dirty["tree"]), out)
+    check("[F1] an id not named is not removed even when others are", os.path.isdir(other["folder"]), out)
+    code, out, _ = f.run("--yes", "--force", "20261201-dirty2")
+    check("[F1] --force <id> counts as approval for that id", f.gone(dirty), out)
+    check("[F1] --force <id> does not approve other jobs", os.path.isdir(other["folder"]), out)
+
+
+case("approved but kept", yes_approved_but_kept)
+
+
+def live_window_without_repo(f):
+    f.project("gone")
+    job = f.job("20261201-orphan", status="merged", project="gone", worktree=False, branch=False)
+    f.unregister("gone")
+    f.tmux(("20261201-orphan", "claude"))
+    code, out, _ = f.run()
+    check("[F2] dry run keeps a closed job with a live foreman window even without worktree or registered project",
+          any("20261201-orphan" in l and "foreman window still live" in l for l in out.splitlines()), out)
+    f.run("--yes", "20261201-orphan")
+    check("[F2] --yes keeps its folder and leaves its window", os.path.isdir(job["folder"]) and f.windows() == ["20261201-orphan"],
+          f"{f.windows()}")
+
+
+case("live window, no repo", live_window_without_repo)
+
+
+def dry_run_states_trusted_branches(f):
+    f.job("20261201-sq", status="merged", commits=2)
+    code, out, _ = f.run()
+    check("[F4] dry run says branches of merged/applied jobs are deleted without a git check",
+          any(re.search(r"(?i)branch", l) and re.search(r"(?i)merged", l) and re.search(r"(?i)applied", l)
+              and re.search(r"(?i)without|not checked|no git", l) for l in out.splitlines()), out)
+
+
+case("dry run states trusted branches", dry_run_states_trusted_branches)
+
+
+def text_notes():
+    """F3 and F5 are wording in files that other tests do not read."""
+    agent = os.path.join(root, "claude-config", "agents", "dispatcher.md")
+    if os.path.isfile(agent):  # the install directory has no claude-config/: source-only check
+        with open(agent, encoding="utf-8") as handle:
+            text = handle.read()
+        section = text.split("## Cleaning up closed jobs", 1)[1].split("\n## ", 1)[0]
+        step = next((l for l in section.splitlines() if l.startswith("2.")), "")
+        condition = re.split(r"[,:]", step, maxsplit=1)[0]
+        check("[F3] dispatcher.md asks on the page whenever something is removable or forceable", re.search(r"(?i)forc", condition), condition)
+    else:
+        print("skip [F3] dispatcher.md not present (run from the install directory)")
+    for name in ("jobs", "slots"):
+        with open(os.path.join(root, "bin", name), encoding="utf-8") as handle:
+            line = next((l for l in handle if l.startswith("CLOSED =")), "")
+        check(f"[F5] the CLOSED note in bin/{name} names bin/cleanup", "bin/cleanup" in line, line.strip())
+
+
+text_notes()
 
 
 if failed:

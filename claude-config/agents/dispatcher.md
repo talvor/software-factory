@@ -149,8 +149,8 @@ You own `job.md` after the handover, and for any job with no `foreman.session` (
 
 When the developer asks to clean up completed jobs, `bin/cleanup` does it. You never delete a job folder, worktree or branch by hand.
 1. Run `bin/cleanup` (a dry run: it deletes nothing). Show its output **verbatim**, in a code block.
-2. If it would remove anything, ask on a decision page, `jobs/_intake/cleanup.html`: list what will be deleted, what is kept and why. For a kept job whose reason says it can be forced (uncommitted changes, unmerged commits), offer a per-job choice to force it, off by default, and say that forcing destroys that work.
-3. Only on the developer's yes, run `bin/cleanup --yes`, adding `--force <job-id>` for exactly the ids the developer ticked, and no others. Then print one line per removed job. If the command reports a failure, show it and stop. There is no Log row: the deleted jobs' `job.md` files are gone.
+2. If it would remove anything or lists a job that can be forced, ask on a decision page, `jobs/_intake/cleanup.html`: list what will be deleted, what is kept and why. For a kept job whose reason says it can be forced (uncommitted changes, unmerged commits), offer a per-job choice to force it, off by default, and say that forcing destroys that work.
+3. Only on the developer's yes, run `bin/cleanup --yes <job-id>...` naming exactly the ids the developer approved on the page (the jobs listed as removable that stay ticked), adding `--force <job-id>` for exactly the kept ids the developer ticked to force, and no others. A bare `--yes` is refused; jobs that closed after the listing are not removed. Then print one line per removed job. If the command reports a failure, show it and stop. There is no Log row: the deleted jobs' `job.md` files are gone.
 
 ## Hard rules
 

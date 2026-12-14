@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Remove the leftovers of closed jobs: worktree, branch, foreman window and job folder. The dispatcher runs it; it never deletes by hand.
 usage: cleanup                          dry run: list what would be removed and what is kept; deletes nothing
-       cleanup --yes                    remove every selected job that is not kept
-       cleanup --yes --force <job-id>   also remove the named job despite uncommitted changes or unmerged commits
-                                        (repeatable; each id must be a closed job)
+       cleanup --yes <job-id>...        remove only the named (approved) jobs, and only if they are still closed and not kept
+       cleanup --yes <job-id>... --force <job-id>
+                                        also remove the forced job despite uncommitted changes or unmerged commits
+                                        (repeatable; each forced id must be a closed job and counts as approved)
+--yes with no job id is a usage error: the ids are the ones the developer approved on the decision page, so a job
+that closed after the listing is never removed unseen.
 
 Selected: a job whose job.md Status (first word) is merged, applied, done, discarded or abandoned. Folders starting
 with _ or ., symlinks, names that are not job ids and folders with no readable job.md are never touched.
@@ -29,7 +32,7 @@ SESSION = "factory"
 CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # keep in step with CLOSED in bin/jobs and bin/slots
 TRUSTED = {"merged", "applied"}  # recorded as merged: no git merge check (squash-merged)
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-USAGE = "usage: cleanup [--yes [--force <job-id>]...]"
+USAGE = "usage: cleanup [--yes <job-id>... [--force <job-id>]...]"
 
 
 def read(path):
@@ -142,12 +145,12 @@ def judge(job, live, forced):
     problem = locate(job)
     if problem:
         return problem, False
+    if job["id"] in live:
+        return "foreman window still live", False
     if not job["repo"]:
         if job["has_tree"]:
             return "project not registered or checkout missing", False
         return None, False  # nothing left to protect: folder only
-    if job["id"] in live:
-        return "foreman window still live", False
     if forced:
         return None, False
     if job["has_tree"] and git(job["worktree"], "status", "--porcelain").stdout.strip():
@@ -207,22 +210,30 @@ def usage(message):
 
 
 def main(argv):
-    yes, force, rest = False, [], list(argv)
+    yes, force, approved, rest = False, [], [], list(argv)
     while rest:
         arg = rest.pop(0)
         if arg == "--yes":
             yes = True
         elif arg == "--force" and rest and not rest[0].startswith("-"):
             force.append(rest.pop(0))
+        elif yes and not arg.startswith("-"):
+            approved.append(arg)
         else:
             usage(USAGE)
-    if force and not yes:
+    if (force or approved) and not yes or yes and not (approved or force):
         usage(USAGE)
 
     jobs = select()
     for name in force:
         if name not in {j["id"] for j in jobs}:
             usage(f"cleanup: --force {name}: not a closed job\n{USAGE}")
+    if yes:
+        approved = set(approved) | set(force)
+        skipped = sorted(approved - {j["id"] for j in jobs})
+        jobs = [j for j in jobs if j["id"] in approved]
+        if skipped:
+            print("cleanup: skipped, not a closed job: " + ", ".join(skipped))
 
     live_now = {n for n, dead in windows().items() if not dead}
     all_windows = windows()
@@ -267,8 +278,10 @@ def main(argv):
             print(f"removed {job['id']}")
         print(f"cleanup: removed {len(going_report)}, kept {len(kept)}, failed {len(failed)}")
     else:
+        if any(j.get("has_branch") and (j["status"].split() or [""])[0] in TRUSTED for j, _, _ in going):
+            print("note: the branch of a merged or applied job is deleted without a git check (status trusted, squash merges)")
         if going:
-            print("cleanup: dry run, nothing deleted. Remove with: bin/cleanup --yes [--force <job-id>]")
+            print("cleanup: dry run, nothing deleted. Remove with: bin/cleanup --yes <job-id>... [--force <job-id>]")
         else:
             print("cleanup: nothing to clean up (all closed jobs are kept)" if kept else "cleanup: nothing to clean up")
         print(f"cleanup: would remove {len(going)}, kept {len(kept)}")

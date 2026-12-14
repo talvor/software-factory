@@ -16,7 +16,7 @@ import os, re, sys
 LIMIT = 3  # the one setting: foremen that may be unfinished at once
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # same set as bin/jobs: a closed job holds no slot
+CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # same set as bin/jobs and bin/cleanup: a closed job holds no slot
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
