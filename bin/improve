@@ -252,6 +252,7 @@ def discard(job_id):
 commands = {"start": start, "check": verify, "diff": None, "apply": apply, "discard": discard}
 if len(sys.argv) != 3 or sys.argv[1] not in commands:
     sys.exit(__doc__)
+source_repo()  # every command works on the source repository: refuse first when it is missing or invalid
 if sys.argv[1] == "diff":
     print(git(source_repo(), "diff", f"HEAD...{paths(sys.argv[2])[1]}"))
 else:
