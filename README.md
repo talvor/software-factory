@@ -52,7 +52,7 @@ Every job is run by its own **foreman**, which the dispatcher starts with `bin/s
 
 A new worktree has no untracked files, so dependencies are installed per job, and any local config or secret files the project needs must be added by you.
 
-Worktrees stay until you remove them. To clear closed jobs (status merged, applied, done, discarded or abandoned), ask the dispatcher to clean up: it runs `bin/cleanup` (a dry run that deletes nothing) and shows you a decision page, and only after your approval runs `bin/cleanup --yes`. That removes each job's worktree, branch, foreman window and job folder. It keeps `metrics/`, `projects.tsv`, the projects' main checkouts and open jobs. A job with uncommitted changes or unmerged commits is kept unless you tick it for `--force <job-id>`, which destroys that work; a job whose foreman window is still live is never removed. To remove one by hand:
+Worktrees stay until you remove them. To clear closed jobs (status merged, applied, done, discarded or abandoned), ask the dispatcher to clean up: it runs `bin/cleanup` (a dry run that deletes nothing) and shows you a decision page, and only after your approval runs `bin/cleanup --yes <approved job ids>` (with `--force <job-id>` for forced ones; a bare `--yes` is refused). That removes each job's worktree, branch, foreman window and job folder. It keeps `metrics/`, `projects.tsv`, the projects' main checkouts and open jobs. A job with uncommitted changes or unmerged commits is kept unless you tick it for `--force <job-id>`, which destroys that work; a job whose foreman window is still live is never removed. To remove one by hand:
 
 ```bash
 git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
