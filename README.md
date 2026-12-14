@@ -114,6 +114,7 @@ claude-config/            (source repository only) source for .claude/; edit her
 bin/factory               launcher: the dispatcher in the tmux session `factory`
 bin/jobs                  the index of open jobs (--summary: one line of counts for the status line)
 bin/start-foreman         starts (or with --resume or --restart, recovers) an open job's foreman in a window of the tmux session `factory`
+bin/cleanup               lists closed jobs (dry run) and, with --yes, removes their worktree, branch, window and folder; keeps unsafe ones unless --force <job-id>
 bin/close-foreman         closes a job's foreman window, matched by its exact name (never another job's whose name it prefixes)
 bin/foreman-state         the only writer of a job's foreman.state (stage, waiting page, finished); notifies you when a page starts waiting
 bin/project               project registry
@@ -123,7 +124,7 @@ bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
 bin/install               builds or updates the install directory from the source repository (run there; refused from an install or a linked worktree)
 bin/install-test          checks that bin/install builds the install directory, keeps its state and refuses what it must, and that the installed scripts run from it
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, project-test, install-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, project-test, install-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
