@@ -401,6 +401,9 @@ def test_header_comment(base):
 
 
 def test_foreman_sets_stage_on_handoff(base):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print("SKIP the foreman sets stage on hand-off: needs the source repository (claude-config/); not present in an install")
+        return
     with open(os.path.join(root, "claude-config", "agents", "foreman.md"), encoding="utf-8") as handle:
         text = " ".join(handle.read().lower().split())
     report(re.search(r"hand(s|ing)? (a|the|each|that) stage to[^.]*`stage=|`stage=[^.]*(when|as) you hand", text)
