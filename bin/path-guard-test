@@ -6,7 +6,7 @@ Feeds claude-config/hooks/path-guard.sh the JSON a PreToolUse hook receives, wit
 throwaway factory root, and checks the exit code (0 allows, 2 blocks). The root has no bin/, so a block logs
 nothing. It holds a few job folders in each foreman state, for the dispatcher's job.md rule. Writes only to a
 temporary directory."""
-import json, os, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 GUARD = os.path.join(root, "claude-config", "hooks", "path-guard.sh")
@@ -143,5 +143,48 @@ try:
         print(f"{'ok  ' if ok else 'FAIL'} {'allow' if want == 0 else 'block'}: {name}" + ("" if ok else f" (exit {got})"))
 finally:
     shutil.rmtree(F, ignore_errors=True)
+
+# --- Install directory (spec 20261214-xdg-data-home-install, criterion 17 and the spaces edge case) ---
+# The hook is reached the way the foreman's frontmatter reaches it: `bash "$CLAUDE_PROJECT_DIR/.claude/hooks/..."`,
+# with CLAUDE_PROJECT_DIR an install directory whose path holds spaces and the hooks under its .claude/.
+def installed_cases():
+    front = open(os.path.join(root, "claude-config", "agents", "foreman.md"), encoding="utf-8").read().split("---")[1]
+    found = re.search(r"command: '([^']*path-guard\.sh[^']*)'", front)
+    if not found:
+        return [("foreman.md names its path-guard command", False, "no path-guard command in the frontmatter")]
+    command = found.group(1)
+    area = os.path.realpath(tempfile.mkdtemp(prefix="path-guard-install-test-"))
+    results = []
+    try:
+        inst = os.path.join(area, "XDG data", "ai-factory")
+        shutil.copytree(os.path.join(root, "claude-config", "hooks"), os.path.join(inst, ".claude", "hooks"))
+        os.makedirs(os.path.join(inst, "jobs", J))
+        os.makedirs(os.path.join(inst, "worktrees", "proj", J))
+        for name, path, want in (
+            ("17: a foreman in an install with spaces in its path writes its own job folder", f"{inst}/jobs/{J}/stack.md", 0),
+            ("17: ... and metrics/", f"{inst}/metrics/events.csv", 0),
+            ("17: ... but not another job's folder", f"{inst}/jobs/{K}/stack.md", 2),
+            ("17: ... nor the install's instructions.md of its own job", f"{inst}/jobs/{J}/instructions.md", 2),
+            ("17: ... nor code in the install's worktree", f"{inst}/worktrees/proj/{J}/src/app.py", 2),
+            ("17: ... nor the install's code (.claude, bin, CLAUDE.md)", f"{inst}/.claude/agents/foreman.md", 2),
+            ("17: ... nor the install's bin/", f"{inst}/bin/factory", 2),
+            ("17: ... nor the install's CLAUDE.md", f"{inst}/CLAUDE.md", 2),
+            ("17: ... nor jobs/_template/", f"{inst}/jobs/_template/job.md", 2),
+            ("17: ... nor a relative path out of the folder", f"jobs/{J}/../{K}/stack.md", 2),
+        ):
+            payload = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}, "agent_type": "foreman"}
+            env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+            env.update(CLAUDE_PROJECT_DIR=inst, FACTORY_JOB=J)
+            done = subprocess.run(["bash", "-c", command], input=json.dumps(payload), capture_output=True, text=True,
+                                  env=env, cwd=inst if not path.startswith("jobs/") else os.path.join(inst))
+            results.append((name, done.returncode == want, f"exit {done.returncode}: {done.stderr}"))
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+    return results
+
+
+for name, ok, detail in installed_cases():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
 print(f"path-guard-test: {'FAILED' if failed else 'OK'} ({len(CASES)} cases)")
 sys.exit(1 if failed else 0)

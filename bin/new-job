@@ -4,7 +4,8 @@
 # --project defaults to $FACTORY_PROJECT. --base defaults to the project's default branch.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+self="${BASH_SOURCE[0]}"; [ ! -L "$self" ] || self="$(readlink -f "$self")"  # a symlinked script finds its real root
+here="$(cd "$(dirname "$self")/.." && pwd -P)"
 tab=$'\t'
 
 die() { echo "new-job: $*" >&2; exit 1; }

@@ -95,5 +95,29 @@ report(pre is not None, "dispatcher.md runs dispatcher-guard.sh pretool on every
 report(re.search(r"SessionStart:[\s\S]*dispatcher-guard\.sh\" session-start'", front) is not None,
        "dispatcher.md runs dispatcher-guard.sh session-start at SessionStart", front[:200])
 
+# Install directory (spec 20261214-xdg-data-home-install, criterion 17): the commands dispatcher.md runs, reached through
+# $CLAUDE_PROJECT_DIR/.claude/hooks/, work when the install directory's path holds spaces.
+area = os.path.realpath(tempfile.mkdtemp(prefix="dispatcher-guard-install-test-"))
+try:
+    inst = os.path.join(area, "XDG data", "ai-factory")
+    shutil.copytree(os.path.join(root, "claude-config", "hooks"), os.path.join(inst, ".claude", "hooks"))
+    record(inst, f"window=factory:dispatcher\nsession_id={MINE}\nname=factory-dispatcher\n")
+    commands = dict(re.findall(r"command: '([^']*dispatcher-guard\.sh\" (pretool|session-start))'", open(AGENT, encoding="utf-8").read()))
+    by_mode = {mode: cmd for cmd, mode in commands.items()}
+    for session, want, label in ((MINE, 0, "the recorded session may call a tool"), (OTHER, 2, "another session's call is refused")):
+        payload = {"hook_event_name": "PreToolUse", "agent_type": "dispatcher", "session_id": session, "tool_name": "Bash",
+                   "tool_input": {"command": "bin/jobs"}}
+        done = subprocess.run(["bash", "-c", by_mode.get("pretool", "false")], input=json.dumps(payload), capture_output=True,
+                              text=True, env=dict(os.environ, CLAUDE_PROJECT_DIR=inst), cwd="/")
+        report(done.returncode == want, f"17: with spaces in the install path, {label} (dispatcher.md's own command)",
+               f"exit {done.returncode}: {done.stderr}")
+    payload = {"hook_event_name": "SessionStart", "agent_type": "dispatcher", "session_id": OTHER}
+    done = subprocess.run(["bash", "-c", by_mode.get("session-start", "false")], input=json.dumps(payload), capture_output=True,
+                          text=True, env=dict(os.environ, CLAUDE_PROJECT_DIR=inst), cwd="/")
+    report(done.returncode == 0 and "bin/factory" in done.stdout,
+           "17: with spaces in the install path, SessionStart reads the install's jobs/_dispatcher/session", done.stdout + done.stderr)
+finally:
+    shutil.rmtree(area, ignore_errors=True)
+
 print(f"dispatcher-guard-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)

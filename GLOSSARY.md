@@ -11,8 +11,16 @@ The person who runs the factory, answers its questions and decides at its stops.
 _Avoid_: human, user, owner
 
 **Factory**:
-This repository: the agents, their instructions and the records of how jobs went.
+The system of agents and their instructions that runs from the install directory, with the records of how jobs went.
 _Avoid_: the repo
+
+**Source repository**:
+The main checkout of the git repository the factory is developed and installed from. `bin/install` copies its code into the install directory, and `/improve` proposes changes to it.
+_Avoid_: the repo, checkout
+
+**Install directory**:
+Where the factory runs and keeps its state: `$XDG_DATA_HOME/ai-factory`, or `~/.local/share/ai-factory` when that is unset or empty. It holds the installed code and the state (`projects.tsv`, `jobs/`, `worktrees/`, `metrics/`).
+_Avoid_: the factory folder
 
 **Project**:
 A git repository registered with the factory, meaning its main checkout, which the factory never changes directly.

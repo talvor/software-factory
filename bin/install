@@ -1,18 +1,104 @@
 #!/usr/bin/env bash
-# Installs the factory's Claude Code config: copies claude-config/ into .claude/
-# Run once after setup, and again whenever you change files in claude-config/.
+# Installs the factory into its install directory: $XDG_DATA_HOME/ai-factory, or ~/.local/share/ai-factory.
+# Run from the source repository (its main checkout), once after setup and again after every change to
+# bin/, claude-config/, CLAUDE.md, GLOSSARY.md or jobs/_template/. Code is replaced; state is kept
+# (projects.tsv, jobs/, worktrees/, metrics/).
+# usage: bin/install   (no arguments)
 set -euo pipefail
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$here"
-mkdir -p .claude
-# Sync: remove previously installed agents/skills/hooks so deleted ones don't linger.
-rm -rf .claude/agents .claude/skills .claude/hooks
-cp -R claude-config/. .claude/
-# Grades are recorded against the version of the instructions that produced them.
-version="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-[ -z "$(git status --porcelain -- CLAUDE.md claude-config 2>/dev/null)" ] || version="$version-dirty"
-echo "$version" > .claude/VERSION
-chmod +x bin/factory bin/jobs bin/slots bin/start-foreman bin/close-foreman bin/foreman-state bin/project bin/new-job bin/lavish bin/render-md bin/observe-event bin/factory-check bin/assess bin/improve bin/term-check bin/skill-check bin/config-check bin/test bin/improve-test .claude/hooks/path-guard.sh
-echo "Installed $(ls .claude/agents | wc -l | tr -d ' ') agents and $(ls .claude/skills | wc -l | tr -d ' ') skills into $here/.claude"
-echo "Register a project with: bin/project add <path-to-repo>"
-echo "Then start with: bin/factory (and name the project in your request to the dispatcher)"
+
+die() { echo "bin/install: $*" >&2; exit 1; }
+tab=$'\t'
+bad_chars() { case "$1" in *"$tab"*|*$'\n'*) return 0 ;; esac; return 1; }
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+[ -d "$src/claude-config" ] || die "$src has no claude-config/: this is an installed copy. Run bin/install from the source repository."
+bad_chars "$src" && die "paths containing tabs or newlines are not supported: $src"
+
+# Version stamp and linked-worktree check, only when src is its own git checkout.
+version=unknown
+if [ "$(git -C "$src" rev-parse --show-toplevel 2>/dev/null || true)" = "$src" ]; then
+  gitdir="$(cd "$src" && cd "$(git rev-parse --git-dir)" && pwd -P)"
+  common="$(cd "$src" && cd "$(git rev-parse --git-common-dir)" && pwd -P)"
+  [ "$gitdir" = "$common" ] || die "$src is a linked worktree; run bin/install from the main checkout of the source repository"
+  version="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  [ -z "$(git -C "$src" status --porcelain -- CLAUDE.md claude-config 2>/dev/null)" ] || version="$version-dirty"
+fi
+
+# Target: XDG_DATA_HOME (empty counts as unset), else $HOME/.local/share. Must be absolute.
+base="${XDG_DATA_HOME:-}"
+[ -n "$base" ] || base="${HOME:-}/.local/share"
+case "$base" in /*) ;; *) die "the data directory must be an absolute path (XDG_DATA_HOME or HOME), got '$base'" ;; esac
+bad_chars "$base" && die "paths containing tabs or newlines are not supported: $base"
+# Physical path: resolve the deepest existing ancestor, then append the missing part (nothing is created yet).
+p="${base%/}" rest=""
+while [ ! -d "$p" ] && [ "$p" != "/" ] && [ -n "$p" ]; do rest="/${p##*/}$rest"; p="${p%/*}"; done
+base="$(cd "${p:-/}" && pwd -P)$rest"; base="${base%/}"
+target="$base/ai-factory"
+if [ -e "$target" ] || [ -L "$target" ]; then
+  [ -d "$target" ] || die "$target exists and is not a directory"
+  target="$(cd "$target" && pwd -P)"
+fi
+case "$target/" in "$src/"*) die "the install directory $target is the source repository or inside it" ;; esac
+case "$src/" in "$target/"*) die "the source repository $src is inside the install directory $target" ;; esac
+
+# Lock: mkdir is atomic everywhere. Only the run that made the lock removes it.
+mkdir -p "$target" || die "cannot create $target"
+lock="$target/.install.lock" stage="$target/.install.new" old="$target/.install.old"
+locked=""
+cleanup() { rm -rf "$stage" "$old"; [ -z "$locked" ] || rmdir "$lock" 2>/dev/null || true; }
+mkdir "$lock" 2>/dev/null || die "another install is running, or a previous one was killed. If none is running, remove $lock and retry."
+locked=1
+trap cleanup EXIT
+rm -rf "$stage" "$old"
+
+# Stage the full new code tree. Nothing live changes until the swap.
+mkdir -p "$stage/jobs"
+cp -R "$src/bin" "$stage/bin"
+rm -rf "$stage/bin/__pycache__"
+mkdir "$stage/.claude"
+cp -R "$src/claude-config/." "$stage/.claude/"
+cp "$src/CLAUDE.md" "$src/GLOSSARY.md" "$stage/"
+cp -R "$src/jobs/_template" "$stage/jobs/_template"
+echo "$version" > "$stage/.claude/VERSION"
+for f in "$stage"/bin/* "$stage"/.claude/hooks/*.sh; do
+  [ -f "$f" ] || continue
+  case "$f" in *.sh) chmod +x "$f" ;; *) [ "$(head -c2 "$f")" != "#!" ] || chmod +x "$f" ;; esac
+done
+
+# Swap exactly these five code paths, one rename each; roll back on failure. State is never in this list.
+items=(bin .claude CLAUDE.md GLOSSARY.md jobs/_template)
+attempted=()
+rollback() {
+  local i
+  for i in "${attempted[@]}"; do
+    rm -rf "${target:?}/$i"
+    [ ! -e "$old/$i" ] || mv "$old/$i" "$target/$i"
+  done
+}
+swap_fail() { rollback; die "could not replace $1; the previous code was restored"; }
+for i in "${items[@]}"; do
+  mkdir -p "$old/$(dirname "$i")" "$target/$(dirname "$i")"
+  if [ -e "$target/$i" ]; then mv "$target/$i" "$old/$i" || swap_fail "$i"; fi
+  attempted+=("$i")
+  mv "$stage/$i" "$target/$i" || swap_fail "$i"
+done
+rm -rf "$old"
+
+# State: create the folders, seed projects.tsv once, record the source.
+mkdir -p "$target/jobs" "$target/worktrees" "$target/metrics"
+seeded=""
+if [ ! -e "$target/projects.tsv" ] && [ -f "$src/projects.tsv" ]; then
+  cp "$src/projects.tsv" "$target/projects.tsv.tmp" && mv "$target/projects.tsv.tmp" "$target/projects.tsv"
+  seeded=1
+fi
+printf '%s\n' "$src" > "$target/source.tmp" && mv "$target/source.tmp" "$target/source"
+
+echo "Installed $(ls "$target/.claude/agents" | wc -l | tr -d ' ') agents and $(ls "$target/.claude/skills" | wc -l | tr -d ' ') skills (version $version)"
+if [ -n "$seeded" ]; then
+  echo "Seeded projects.tsv from $src. Old jobs and worktrees stay in the source repository; nothing was moved or deleted."
+  echo "Starting bin/factory from the source repository is no longer how to run the factory."
+fi
+echo "Running dispatcher or foreman sessions need a restart to pick up the new code."
+echo "Install directory: $target"
+echo "Register a project with: $target/bin/project add <path-to-repo>"
+echo "Then start with: $target/bin/factory"

@@ -27,16 +27,26 @@ def git(repo, *args):
     done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
 
+def source_repo():
+    """The directory whose git history holds the grades' versions: the install's `source` file, else root."""
+    try:
+        with open(os.path.join(root, "source"), encoding="utf-8") as f:
+            path = f.readline().rstrip("\n")
+    except (OSError, UnicodeDecodeError):
+        return root
+    return path if os.path.isabs(path) and os.path.isdir(path) else root
+
 def has_pr_shepherd(version):
-    """True only if version is a commit id in the factory root's own history whose tree has the pr-shepherd agent.
+    """True only if version is a commit id in the source repository's history (root's own when run in place) whose tree has the pr-shepherd agent.
     The hex check comes first, so an agent-written version never reaches git as an option or a path."""
     if not re.fullmatch(r"[0-9a-fA-F]{4,40}", version):
         return False
     try:
-        top = git(root, "rev-parse", "--show-toplevel")  # git walks up: a root that is not a repo must not read a parent's
-        if top is None or os.path.realpath(top.strip()) != os.path.realpath(root):
+        repo = source_repo()
+        top = git(repo, "rev-parse", "--show-toplevel")  # git walks up: a directory that is not a repo must not read a parent's
+        if top is None or os.path.realpath(top.strip()) != os.path.realpath(repo):
             return False
-        return git(root, "cat-file", "-e", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md") is not None
+        return git(repo, "cat-file", "-e", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md") is not None
     except OSError:  # git cannot be run
         return False
 
@@ -58,7 +68,7 @@ if kind not in EXPECTED:
     sys.exit(f"factory-check: unsupported job type '{kind}'")
 finished = status.startswith("awaiting-human") or status in ("done", "merged")
 project_path = field("Project path")
-if os.path.isabs(project_path) and os.path.realpath(project_path) == root:
+if os.path.isabs(project_path) and os.path.realpath(project_path) in (root, os.path.realpath(source_repo())):
     report("INFO", "self-job", "project path is the factory root")
 
 if "<the original request" in job:

@@ -480,5 +480,189 @@ def discard_applied():
         shutil.rmtree(repo, ignore_errors=True)
 scenario("discard refuses a job whose status is applied: nothing removed, job.md unchanged (A2)", discard_applied)
 
+# --- Run from an install directory (spec of job 20261214-xdg-data-home-install, criteria 18-21) ---
+# The source is a throwaway main checkout of this factory; bin/install puts the install under a throwaway
+# XDG_DATA_HOME. `improve` is run from the install with its register (projects.tsv) and jobs/ there.
+NOTE = "A proposed note about zorkplatz."
+INST_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_", "XDG_"))}
+INST_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", PYTHONDONTWRITEBYTECODE="1", GIT_AUTHOR_NAME="t",
+                GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+def install_area():
+    """(area, source, install dir, env). The install is made by bin/install; a project 'zorkplatz' is registered in it
+    only (the source has no projects.tsv)."""
+    area = os.path.realpath(tempfile.mkdtemp(prefix="improve-install-test-"))
+    src = os.path.join(area, "src")
+    os.makedirs(src)
+    for name in ("bin", "claude-config"):
+        shutil.copytree(os.path.join(root, name), os.path.join(src, name), ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(os.path.join(root, "jobs", "_template"), os.path.join(src, "jobs", "_template"))
+    for doc in ("CLAUDE.md", "GLOSSARY.md", ".gitignore"):
+        if os.path.exists(os.path.join(root, doc)):
+            shutil.copy(os.path.join(root, doc), os.path.join(src, doc))
+    run(src, "git", "init", "-q", "-b", "main")
+    run(src, *GIT, "add", "-A")
+    run(src, *GIT, "commit", "-q", "-m", "base")
+    xdg, home = os.path.join(area, "xdg data"), os.path.join(area, "home")
+    os.makedirs(home)
+    env = dict(INST_ENV, XDG_DATA_HOME=xdg, HOME=home)
+    done = subprocess.run(["bash", os.path.join(src, "bin", "install")], cwd=src, env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"bin/install failed: {done.stderr}")
+    inst = os.path.join(xdg, "ai-factory")
+    project = os.path.join(area, "zorkplatz")
+    os.makedirs(project)
+    run(project, "git", "init", "-q", "-b", "main")
+    run(project, *GIT, "commit", "-q", "--allow-empty", "-m", "x")
+    subprocess.run([os.path.join(inst, "bin", "project"), "add", project, "zorkplatz"], cwd=inst, env=env, check=True, capture_output=True)
+    return area, os.path.realpath(src), inst, env
+
+def inst_improve(inst, env, *args):
+    done = subprocess.run([os.path.join(inst, "bin", "improve"), *args], cwd=inst, env=env, capture_output=True, text=True)
+    return done.returncode, done.stdout, done.stderr
+
+def start_in_install(inst, env, src, slug, note=NOTE):
+    """Open an improvement job from the install, add `note` to the implementer agent in its worktree, commit it."""
+    code, out, err = inst_improve(inst, env, "start", slug)
+    if code:
+        raise RuntimeError(f"improve start failed: {out}{err}")
+    job = re.search(r"job_id=(\S+)", out).group(1)
+    tree = re.search(r"^worktree=(.+)$", out, re.M).group(1)
+    path = os.path.join(tree, "claude-config", "agents", "implementer.md")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"\n{note}\n")
+    run(tree, "git", "add", "-A")
+    run(tree, *GIT, "commit", "-q", "-m", "proposal")
+    return job, tree
+
+def installed_scenario(name, body):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print(f"skip {name}: this tree is an install (no claude-config/ to install from)")
+        return
+    area = None
+    try:
+        area, src, inst, env = install_area()
+        problem = body(src, inst, env)
+    except Exception as error:  # a setup failure is a failed case, not a crash
+        problem = f"{type(error).__name__}: {error}"
+    finally:
+        if area:
+            shutil.rmtree(area, ignore_errors=True)
+    report(name, problem)
+
+def start_places(src, inst, env):
+    code, out, err = inst_improve(inst, env, "start", "slug")
+    if code:
+        return f"improve start exit {code}: {out}{err}"
+    job = re.search(r"job_id=(\S+)", out).group(1)
+    tree = os.path.realpath(re.search(r"^worktree=(.+)$", out, re.M).group(1))
+    if not tree.startswith(os.path.join(os.path.realpath(inst), "worktrees", ".factory") + os.sep):
+        return f"worktree {tree} is not under the install's worktrees/.factory/"
+    if not os.path.isfile(os.path.join(inst, "jobs", job, "job.md")):
+        return "no job.md in the install's jobs/"
+    if os.path.exists(os.path.join(src, "jobs", job)) or os.path.exists(os.path.join(src, "worktrees")):
+        return "the source repository got a job folder or worktrees/"
+    branches = run(src, "git", "branch", "--list", "improve/*").stdout
+    if f"improve/{job}" not in branches.replace(" ", "") and "improve/" not in branches:
+        return f"no improve/ branch in the source repository: {branches!r}"
+    if run(src, "git", "worktree", "list", "--porcelain").stdout.count("worktree ") != 2:
+        return "the source repository does not list the new worktree"
+    return None
+installed_scenario("improve start from an install: worktree under the install's worktrees/.factory/, branch in the source, job folder in the install (18)", start_places)
+
+def check_reads_install_register(src, inst, env):
+    job, _ = start_in_install(inst, env, src, "mentions")
+    code, out, err = inst_improve(inst, env, "check", job)
+    text = out + err
+    if code == 0 or "zorkplatz" not in text:
+        return f"wanted a refusal naming the registered project (the install's register), got exit {code}: {text}"
+    if os.path.exists(os.path.join(src, "projects.tsv")):
+        return "the source has a projects.tsv: the case would not tell which register was read"
+    return None
+installed_scenario("improve check from an install reads the install's projects.tsv (19, 20)", check_reads_install_register)
+
+def check_passes(src, inst, env):
+    job, _ = start_in_install(inst, env, src, "benign", note="A proposed benign note.")
+    code, out, err = inst_improve(inst, env, "check", job)
+    return None if code == 0 else f"exit {code}: {out}{err}"
+installed_scenario("improve check from an install passes an ordinary proposal (19)", check_passes)
+
+def diff_and_discard(src, inst, env):
+    job, tree = start_in_install(inst, env, src, "benign", note="A proposed benign note.")
+    code, out, err = inst_improve(inst, env, "diff", job)
+    if code or "A proposed benign note." not in out:
+        return f"diff: exit {code}: {out}{err}"
+    code, out, err = inst_improve(inst, env, "discard", job)
+    if code:
+        return f"discard: exit {code}: {out}{err}"
+    if os.path.exists(tree) or run(src, "git", "branch", "--list", "improve/*").stdout.strip():
+        return "discard left the worktree or the branch in the source repository"
+    return None
+installed_scenario("improve diff and discard from an install work on the source repository (19)", diff_and_discard)
+
+def pty_install_apply(inst, env, job, answers):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(inst)
+        os.execvpe(os.path.join(inst, "bin", "improve"), [os.path.join(inst, "bin", "improve"), "apply", job], env)
+    output = b""
+    try:
+        for answer in answers:
+            while not output.rstrip().endswith(b"[y/N]"):
+                output += os.read(fd, 4096)
+            output = output.rstrip() + b"\n"
+            os.write(fd, answer.encode() + b"\n")
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            output += chunk
+    except OSError:
+        pass
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace")
+
+def apply_merges_and_reinstalls(src, inst, env):
+    job, _ = start_in_install(inst, env, src, "benign", note="A proposed benign note.")
+    code, output = pty_install_apply(inst, env, job, ["y"])
+    if code:
+        return f"apply exit {code}: {output}"
+    merged = run(src, "git", "show", "HEAD:claude-config/agents/implementer.md").stdout
+    if "A proposed benign note." not in merged:
+        return "the change is not on the source repository's checked-out branch"
+    with open(os.path.join(inst, ".claude", "agents", "implementer.md"), encoding="utf-8") as handle:
+        installed = handle.read()
+    return None if "A proposed benign note." in installed else "the install was not updated by apply"
+installed_scenario("improve apply from an install merges into the source and reinstalls (19)", apply_merges_and_reinstalls)
+
+def apply_reads_foremen_from_install(src, inst, env):
+    job, _ = start_in_install(inst, env, src, "benign", note="A proposed benign note.")
+    write(inst, "jobs/20261201-run/job.md", "# Job: 20261201-run\n\n- **Type:** feature\n- **Project:** zorkplatz\n- **Status:** build\n")
+    write(inst, "jobs/20261201-run/foreman.session", "name=20261201-run\n")
+    code, output = pty_install_apply(inst, env, job, ["n"])
+    if code == 0 or "20261201-run" not in output or "still running" not in output:
+        return f"wanted the install's running foreman listed and a stop: exit {code}: {output}"
+    return None if "A proposed benign note." not in run(src, "git", "show", "HEAD:claude-config/agents/implementer.md").stdout else "merged anyway"
+installed_scenario("improve apply from an install lists running foremen from the install's jobs/ (19)", apply_reads_foremen_from_install)
+
+def missing_source(src, inst, env):
+    os.remove(os.path.join(inst, "source"))
+    return source_refusals(inst, env)
+
+def not_a_repository(src, inst, env):
+    elsewhere = os.path.join(os.path.dirname(inst), "not-a-repo")
+    os.makedirs(elsewhere)
+    write(inst, "source", elsewhere + "\n")
+    return source_refusals(inst, env)
+
+def source_refusals(inst, env):
+    for args in (("start", "slug"), ("check", "20261201-improve-x"), ("diff", "20261201-improve-x"), ("discard", "20261201-improve-x")):
+        code, out, err = inst_improve(inst, env, *args)
+        text = out + err
+        if code == 0 or "source" not in text or "bin/install" not in text:
+            return f"improve {args[0]}: wanted a refusal naming source and bin/install, got exit {code}: {text}"
+    return None
+installed_scenario("improve from an install with no source file refuses and says to re-run bin/install (21)", missing_source)
+installed_scenario("improve from an install whose source is not a git repository refuses and says to re-run bin/install (21)", not_a_repository)
+
 print("improve-test: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)

@@ -11,7 +11,8 @@
 # recorded session is no longer alive. The status line shows `bin/jobs --summary`, refreshed every 30 seconds.
 set -euo pipefail
 
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+self="${BASH_SOURCE[0]}"; [ ! -L "$self" ] || self="$(readlink -f "$self")"  # a symlinked script finds its real root
+here="$(cd "$(dirname "$self")/.." && pwd -P)"
 session=factory
 name=factory-dispatcher
 record="$here/jobs/_dispatcher/session"
@@ -75,7 +76,7 @@ fi
 # set-option takes a pane target, so the session is spelled "=factory:" (a bare "=factory" names no session).
 tmux set-option -t "=$session:" status-interval 30
 tmux set-option -t "=$session:" status-right-length 80
-tmux set-option -t "=$session:" status-right "#('$here/bin/jobs' --summary)"
+tmux set-option -t "=$session:" status-right "#('${here//\'/\'\\\'\'}/bin/jobs' --summary)"
 
 tmux select-window -t "$live"
 if [ -n "${TMUX:-}" ]; then
