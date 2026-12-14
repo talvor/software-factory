@@ -2,7 +2,7 @@
 """Record a foreman's state in jobs/<job-id>/foreman.state, the only way that file is written.
 usage: foreman-state <job-id> key=value [key=value ...]
 
-Keys: stage (the current Log stage), waiting (the decision page it waits on, relative to the job folder, or empty),
+Keys: stage (the running stage), waiting (the decision page it waits on, relative to the job folder, or empty),
 waiting_since (YYYY-MM-DD HH:MM; set from the clock when a new page is given without it, cleared with waiting),
 finished (the outcome, e.g. gate-answered or escalated-stopped; set it last). Keys not given keep their value.
 The whole file is rewritten in one step (a rename), so a reader never sees half of it.
