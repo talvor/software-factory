@@ -8,7 +8,7 @@ Decisions section must be read from the clock: not in the future, not earlier th
 (Log only) not earlier than the time the job opened.
 The second part tests stack order, the CI record, statuses, cleaned-up worktrees, the `INFO self-job`
 line and the foreman checks (see below). Writes only to a temporary directory."""
-import datetime, os, re, shutil, subprocess, sys, tempfile
+import datetime, json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 JOB = """# Job: {id}
@@ -693,5 +693,65 @@ try:
         verdict(name, problems, done.stdout + done.stderr)
 finally:
     shutil.rmtree(temp, ignore_errors=True)
+# ---------------------------------------------------------------------------------------------------------
+# Run from an install directory (spec of job 20261214-xdg-data-home-install, criterion 16): factory-check,
+# observe-event, foreman-state, close-foreman and assess read and write only the install directory, and metrics/ is
+# created there. The install is made by bin/install from a throwaway main checkout, into a throwaway XDG_DATA_HOME.
+INSTALL_JOB = "20261214-installed"
+
+
+def installed_checks():
+    area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-install-test-"))
+    try:
+        src = os.path.join(area, "src")
+        os.makedirs(src)
+        for name in ("bin", "claude-config"):
+            shutil.copytree(os.path.join(root, name), os.path.join(src, name), ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(os.path.join(root, "jobs", "_template"), os.path.join(src, "jobs", "_template"))
+        for doc in ("CLAUDE.md", "GLOSSARY.md"):
+            shutil.copy(os.path.join(root, doc), os.path.join(src, doc))
+        gitrun(src, "init", "-q", "-b", "main")
+        gitrun(src, "add", "-A")
+        gitrun(src, "commit", "-q", "-m", "base")
+        xdg, home = os.path.join(area, "xdg"), os.path.join(area, "home")
+        os.makedirs(home)
+        env = dict(GIT_ENV, XDG_DATA_HOME=xdg, HOME=home)
+        done = subprocess.run(["bash", os.path.join(src, "bin", "install")], cwd=src, env=env, capture_output=True, text=True)
+        inst = os.path.join(xdg, "ai-factory")
+        if done.returncode != 0:
+            return [("16: bin/install makes the install the checks run from", False, done.stderr)]
+        results = []
+        src_listing = sorted(os.listdir(src))
+        put(os.path.join(inst, "jobs", INSTALL_JOB, "job.md"),
+            JOB.format(id=INSTALL_JOB, opened=past, decisions=f"- {past} go ahead", log=row(later)))
+        payload = {"hook_event_name": "PostToolUseFailure", "session_id": "s-1", "cwd": "/x", "agent_type": "implementer",
+                   "tool_name": "Bash", "tool_input": {"command": "false"}, "error": "exit 1"}
+        observed = subprocess.run([os.path.join(inst, "bin", "observe-event")], input=json.dumps(payload), cwd=inst, env=env,
+                                  capture_output=True, text=True)
+        events = os.path.join(inst, "metrics", "events.jsonl")
+        results.append(("16: observe-event run from the install creates metrics/events.jsonl in the install",
+                        observed.returncode == 0 and os.path.isfile(events), observed.stderr))
+        checked = subprocess.run([os.path.join(inst, "bin", "factory-check"), INSTALL_JOB], cwd=inst, env=env,
+                                 capture_output=True, text=True)
+        results.append(("16: factory-check run from the install finds a job that exists only in the install",
+                        "no job.md" not in (checked.stdout + checked.stderr) and "RESULT:" in checked.stdout, checked.stdout + checked.stderr))
+        state = subprocess.run([os.path.join(inst, "bin", "foreman-state"), INSTALL_JOB, "stage=build"], cwd=inst, env=env,
+                               capture_output=True, text=True)
+        results.append(("16: foreman-state run from the install writes the install's job folder",
+                        state.returncode == 0 and os.path.isfile(os.path.join(inst, "jobs", INSTALL_JOB, "foreman.state")), state.stderr))
+        report_run = subprocess.run([os.path.join(inst, "bin", "assess"), "open-suggestions"], cwd=inst, env=env,
+                                    capture_output=True, text=True)
+        results.append(("16: assess run from the install reads the install's jobs/", report_run.returncode == 0, report_run.stderr))
+        results.append(("16: none of them wrote to the source repository", sorted(os.listdir(src)) == src_listing and
+                        not os.path.exists(os.path.join(src, "metrics")) and not os.path.exists(os.path.join(src, "jobs", INSTALL_JOB)),
+                        str(sorted(os.listdir(src)))))
+        return results
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+
+
+for name, ok, detail in installed_checks():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)

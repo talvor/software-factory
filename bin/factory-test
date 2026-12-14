@@ -323,10 +323,87 @@ def test_alive_elsewhere(base):
     report((f.record() or {}).get("session_id") == alive, "and keeps that record", str(f.record()))
 
 
+def installed(base, name="XDG data"):
+    """Install a copy of this factory (a throwaway main checkout) with bin/install into base/<name>; return the Factory
+    whose root is that install directory and whose env points XDG_DATA_HOME and HOME at throwaway folders."""
+    src = os.path.join(base, "src")
+    os.makedirs(src)
+    shutil.copytree(os.path.join(root, "bin"), os.path.join(src, "bin"), ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(os.path.join(root, "claude-config"), os.path.join(src, "claude-config"))
+    shutil.copytree(os.path.join(root, "jobs", "_template"), os.path.join(src, "jobs", "_template"))
+    for doc in ("CLAUDE.md", "GLOSSARY.md"):
+        shutil.copy(os.path.join(root, doc), os.path.join(src, doc))
+    git_env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "XDG_"))}
+    git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    ident = ["-c", "user.name=t", "-c", "user.email=t@t"]
+    for cmd in (["git", "init", "-q", "-b", "main"], ["git", *ident, "add", "-A"], ["git", *ident, "commit", "-q", "-m", "x"]):
+        subprocess.run(cmd, cwd=src, env=git_env, capture_output=True, check=True)
+    xdg, home = os.path.join(base, name), os.path.join(base, "home")
+    os.makedirs(home)
+    done = subprocess.run(["bash", os.path.join(src, "bin", "install")], cwd=src, capture_output=True, text=True,
+                          env=dict(git_env, XDG_DATA_HOME=xdg, HOME=home))
+    report(done.returncode == 0, "bin/install makes the install directory the dispatcher runs from", done.stderr)
+    f = Factory(os.path.join(base, "run"))
+    f.root = os.path.join(xdg, "ai-factory")
+    f.env.update(XDG_DATA_HOME=xdg, HOME=home)
+    return f, src
+
+
+def test_installed(base):
+    f, src = installed(base)
+    root_real = os.path.realpath(f.root)
+    done = f.run()  # run by full path, from another folder (the run's own base)
+    report(done.returncode == 0, "12: bin/factory run by full path from an install starts", done.stderr)
+    runs = f.claude_runs()
+    report(len(runs) == 1, "12: it runs claude once", str(runs))
+    if not runs:
+        return
+    run = runs[0]
+    args = run["args"]
+    report(os.path.realpath(run["cwd"]) == root_real, "12: the dispatcher starts with its working directory in the install", run["cwd"])
+    report(flag(args, "--settings") == ".claude/factory-settings.json"
+           and os.path.isfile(os.path.join(run["cwd"], ".claude", "factory-settings.json")),
+           "12: its settings come from the install's .claude/", str(args))
+    report(flag(args, "--append-system-prompt-file") == ".claude/skills/factory-rules/SKILL.md"
+           and os.path.isfile(os.path.join(run["cwd"], ".claude", "skills", "factory-rules", "SKILL.md")),
+           "12: the factory-rules skill comes from the install's .claude/", str(args))
+    record = f.record() or {}
+    report(record.get("session_id") == flag(args, "--session-id") and "window" in record,
+           "12: the session record is under the install's jobs/_dispatcher/", str(record))
+    report(not os.path.exists(os.path.join(src, "jobs", "_dispatcher")), "12: nothing is written under the source repository's jobs/")
+    status = f.tmux()["sessions"].get("factory", {}).get("status-right", "")
+    report(os.path.realpath(root_real) in status or f.root in status or "bin/jobs" in status,
+           "12: the status line runs the install's bin/jobs", status)
+
+
+def test_installed_start_foreman(base):
+    f, src = installed(base)
+    job, shop = "20261214-demo", os.path.join(base, "the shop")
+    os.makedirs(shop)
+    write(os.path.join(f.root, "jobs", job, "job.md"),
+          f"# Job: {job}\n\n- **Type:** feature\n- **Project:** shop\n- **Project path:** {shop}\n- **Status:** spec\n")
+    before = open(os.path.join(f.root, "jobs", job, "job.md"), encoding="utf-8").read()
+    f.set_tmux({"sessions": {"factory": {}}, "windows": [{"id": "@1", "session": "factory", "index": 0, "name": "dispatcher",
+                                                         "dead": 0, "options": {}}]})
+    done = subprocess.run([os.path.join(f.root, "bin", "start-foreman"), job], cwd=f.root, env=f.env, capture_output=True, text=True)
+    report(done.returncode == 0, "13: bin/start-foreman run from the install finds the job under the install's jobs/", done.stderr)
+    runs = f.claude_runs()
+    report(len(runs) == 1 and os.path.realpath(runs[0]["cwd"]) == os.path.realpath(f.root),
+           "13: the foreman starts with its working directory in the install", str([r["cwd"] for r in runs]))
+    if runs:
+        args = runs[0]["args"]
+        report(flag(args, "--add-dir") == shop, "13: --add-dir carries the exact project path (spaces included)", str(args))
+        report(runs[0]["env"].get("FACTORY_JOB") == job, "13: FACTORY_JOB is the job id", str(runs[0]["env"]))
+    report(open(os.path.join(f.root, "jobs", job, "job.md"), encoding="utf-8").read() == before,
+           "13: Project path in job.md is unchanged")
+    report(os.path.exists(os.path.join(f.root, "jobs", job, "foreman.session")), "13: foreman.session is written in the install's job folder")
+
+
 base = os.path.realpath(tempfile.mkdtemp(prefix="factory-test-"))
 try:
     for name, test in [("fresh", test_fresh), ("again", test_again), ("dead", test_dead),
-                       ("gone", test_window_gone), ("elsewhere", test_alive_elsewhere)]:
+                       ("gone", test_window_gone), ("elsewhere", test_alive_elsewhere),
+                       ("installed", test_installed), ("installed-foreman", test_installed_start_foreman)]:
         test(os.path.join(base, name))
 except (OSError, ValueError, KeyError) as error:
     report(False, "run bin/factory", "".join(traceback.format_exception(error)))
