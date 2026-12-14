@@ -20,6 +20,13 @@ session=factory
 die() { echo "start-foreman: $*" >&2; exit 1; }
 usage() { echo "usage: start-foreman <job-id> [--resume | --restart]" >&2; exit 1; }
 
+# A source checkout (it has claude-config/) is not where the factory runs: hand over to the installed copy.
+if [ -d "$here/claude-config" ]; then
+  data="${XDG_DATA_HOME:-}"; [ -n "$data" ] || data="${HOME:-}/.local/share"
+  inst="$data/ai-factory"
+  [ -x "$inst/bin/start-foreman" ] || die "$here is a source checkout, not the install directory; run bin/install, then $inst/bin/start-foreman"
+  exec "$inst/bin/start-foreman" "$@"
+fi
 [ $# -ge 1 ] && [ $# -le 2 ] || usage
 job="$1"; mode=start
 if [ $# -eq 2 ]; then

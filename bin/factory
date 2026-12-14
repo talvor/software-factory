@@ -18,6 +18,13 @@ name=factory-dispatcher
 record="$here/jobs/_dispatcher/session"
 
 die() { echo "factory: $*" >&2; exit 1; }
+# A source checkout (it has claude-config/) is not where the factory runs: hand over to the installed copy.
+if [ -d "$here/claude-config" ]; then
+  data="${XDG_DATA_HOME:-}"; [ -n "$data" ] || data="${HOME:-}/.local/share"
+  inst="$data/ai-factory"
+  [ -x "$inst/bin/factory" ] || die "$here is a source checkout, not the install directory; run bin/install, then $inst/bin/factory"
+  exec "$inst/bin/factory" "$@"
+fi
 [ $# -eq 0 ] || die "takes no arguments; start it with bin/factory and name the project in your request to the dispatcher"
 
 # Window id of the live dispatcher, if any. A dead one (its Claude exited, the pane kept by remain-on-exit) is closed.
