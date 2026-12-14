@@ -1,13 +1,32 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, project-test and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, project-test, install-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
+# Works from the source repository or an install directory; steps that need the source repository skip with a reason in an install.
 set -u
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 export PYTHONDONTWRITEBYTECODE=1
 failed=()
 
+# Tests never touch a real install: every step gets a sandbox XDG_DATA_HOME and HOME, checked at the end.
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/home"
+export XDG_DATA_HOME="$scratch/xdg" HOME="$scratch/home"
+
 step() { local name="$1"; shift; echo "== $name"; "$@" || failed+=("$name"); }
+
+# Runs a step only where claude-config/ exists (the source repository); an install skips it and says why.
+step_src() {
+  if [ -d "$root/claude-config" ]; then step "$@"; else echo "SKIP $1: needs the source repository (claude-config/); not present in an install"; fi
+}
+
+# Fails if any step wrote under the sandbox XDG_DATA_HOME or HOME/.local/share, as a test that forgot to override them would.
+sandbox_untouched() {
+  local leftover
+  leftover="$(find "$scratch/xdg" "$scratch/home/.local/share" -mindepth 1 2>/dev/null | head -5)"
+  [ -z "$leftover" ] || { echo "a step wrote under the sandbox data directory:"; echo "$leftover"; return 1; }
+}
 
 # bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree).
 syntax() {
@@ -27,25 +46,27 @@ syntax() {
   return $rc
 }
 
-step term-check python3 -I -B "$root/bin/term-check"
-step config-check python3 -I -B "$root/bin/config-check"
-step config-check-test python3 -I -B "$root/bin/config-check-test.py"
+step_src term-check python3 -I -B "$root/bin/term-check"
+step_src config-check python3 -I -B "$root/bin/config-check"
+step_src config-check-test python3 -I -B "$root/bin/config-check-test.py"
 step improve-test python3 -I -B "$root/bin/improve-test"
 step assess-test python3 -I -B "$root/bin/assess-test"
 step job-open-test python3 -I -B "$root/bin/job-open-test.py"
-step push-guard-test python3 -I -B "$root/bin/push-guard-test"
-step push-guard-ci-test python3 -I -B "$root/bin/push-guard-ci-test.py"
-step path-guard-test python3 -I -B "$root/bin/path-guard-test"
+step_src push-guard-test python3 -I -B "$root/bin/push-guard-test"
+step_src push-guard-ci-test python3 -I -B "$root/bin/push-guard-ci-test.py"
+step_src path-guard-test python3 -I -B "$root/bin/path-guard-test"
 step observe-event-test python3 -I -B "$root/bin/observe-event-test"
-step factory-check-test python3 -I -B "$root/bin/factory-check-test"
-step factory-test python3 -I -B "$root/bin/factory-test"
-step foreman-test python3 -I -B "$root/bin/foreman-test"
+step_src factory-check-test python3 -I -B "$root/bin/factory-check-test"
+step_src factory-test python3 -I -B "$root/bin/factory-test"
+step_src foreman-test python3 -I -B "$root/bin/foreman-test"
 step jobs-test python3 -I -B "$root/bin/jobs-test"
-step dispatcher-guard-test python3 -I -B "$root/bin/dispatcher-guard-test"
-step skill-check-test python3 -I -B "$root/bin/skill-check-test"
+step_src dispatcher-guard-test python3 -I -B "$root/bin/dispatcher-guard-test"
+step_src skill-check-test python3 -I -B "$root/bin/skill-check-test"
 step slots-test python3 -I -B "$root/bin/slots-test"
 step project-test python3 -I -B "$root/bin/project-test"
+[ ! -f "$root/bin/install-test" ] || step_src install-test python3 -I -B "$root/bin/install-test"
 step syntax syntax
+step sandbox-untouched sandbox_untouched
 
 if [ "${#failed[@]}" -eq 0 ]; then
   echo "bin/test: OK"

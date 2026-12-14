@@ -75,7 +75,7 @@ fi
 # set-option takes a pane target, so the session is spelled "=factory:" (a bare "=factory" names no session).
 tmux set-option -t "=$session:" status-interval 30
 tmux set-option -t "=$session:" status-right-length 80
-tmux set-option -t "=$session:" status-right "#('$here/bin/jobs' --summary)"
+tmux set-option -t "=$session:" status-right "#('${here//\'/\'\\\'\'}/bin/jobs' --summary)"
 
 tmux select-window -t "$live"
 if [ -n "${TMUX:-}" ]; then
