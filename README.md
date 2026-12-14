@@ -4,12 +4,22 @@ A Claude Code setup in which you talk to one **dispatcher** agent, which opens e
 
 ## Quick start
 
+Run `bin/install` from the main checkout of the source repository (not from a linked worktree). It copies the factory's code into the install directory, `$XDG_DATA_HOME/ai-factory`, or `~/.local/share/ai-factory` when `XDG_DATA_HOME` is unset or empty (a relative `XDG_DATA_HOME` is refused). Then launch and register by full path. `bin/install` changes no PATH or shell profile.
+
 ```bash
-cd ~/Development/software-factory
-bash bin/install                          # copies claude-config/ into .claude/
-bin/project add ~/path/to/your-web-app    # register the project (name defaults to the folder name)
-bin/factory                               # opens the dispatcher in the tmux session `factory`
+cd ~/Development/software-factory                    # the source repository
+bash bin/install                                     # builds the install directory and prints its path
+~/.local/share/ai-factory/bin/project add ~/path/to/your-web-app   # register the project (name defaults to the folder name)
+~/.local/share/ai-factory/bin/factory                # opens the dispatcher in the tmux session `factory`
 ```
+
+**Seeding.** The first install copies the source repository's `projects.tsv` into the install directory if it has one. Later installs never touch the install's `projects.tsv`. Old jobs, worktrees and metrics stay in the source repository and are not read by the installed factory.
+
+**Reinstalling.** Run `bin/install` again after any change to `bin/`, `claude-config/`, `CLAUDE.md`, `GLOSSARY.md` or `jobs/_template/`. It replaces the code and keeps all state (`projects.tsv`, `jobs/`, `worktrees/`, `metrics/`). Running dispatcher and foreman sessions need a restart to pick up the new code. A second install running at once is refused.
+
+**Improving the factory.** `/improve` works on the source repository, whose path is recorded in the install's `source` file. `bin/improve apply <id>` merges the proposal there, then runs `bin/install` from the source repository so the install picks it up.
+
+Plain `claude` sessions in the source repository no longer find `.claude/settings.json`: it exists only in the install directory.
 
 Then, to the dispatcher, naming the project in each request:
 
@@ -21,14 +31,14 @@ Then, to the dispatcher, naming the project in each request:
 /improve
 ```
 
-`bin/factory` takes no arguments. It creates the tmux session `factory` if it is missing, with window 0 named `dispatcher` running `claude --agent dispatcher` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill), and attaches to it (or switches to it inside tmux). Run it again at any time: it never starts a second dispatcher. It records the dispatcher's session in `jobs/_dispatcher/session`; a dispatcher started any other way refuses every tool call. The tmux status line shows `bin/jobs --summary`, refreshed every 30 seconds. To start the dispatcher afresh, type `/exit` in its window and run `bin/factory`; it catches up on anything that finished meanwhile. Running plain `claude` in this folder starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
+`bin/factory` takes no arguments. It creates the tmux session `factory` if it is missing, with window 0 named `dispatcher` running `claude --agent dispatcher` with the factory's settings (`.claude/factory-settings.json`) and house rules (the `factory-rules` skill), and attaches to it (or switches to it inside tmux). Run it again at any time: it never starts a second dispatcher. It records the dispatcher's session in `jobs/_dispatcher/session`; a dispatcher started any other way refuses every tool call. The tmux status line shows `bin/jobs --summary`, refreshed every 30 seconds. To start the dispatcher afresh, type `/exit` in its window and run `bin/factory`; it catches up on anything that finished meanwhile. Running plain `claude` in the install directory starts an ordinary session: no default agent, no factory hooks and no house rules, only the permission ask and deny lists in `.claude/settings.json`.
 
 ## Projects and worktrees
 
 Jobs run only against registered projects. The registry is `projects.tsv`, which is local to your machine and not committed.
 
 ```bash
-bin/project add <path-to-repo> [name]
+bin/project add <path-to-repo> [name]   # run from the install directory (or by its full path)
 bin/project list
 bin/project remove <name>
 bin/project exclusive <name> [on|off]   # off by default
@@ -70,7 +80,7 @@ The factory grades its own work and proposes fixes to its own instructions. You 
 | Rewrite | improver (`/improve`) | edits instructions in `worktrees/.factory/<id>/` on branch `improve/<id>` | `proposal.md` |
 | Apply | **you** | `bin/improve apply <id>` in your terminal: checks, shows the diff, merges, sets the job's Status to `applied`, reinstalls (`bin/improve discard <id>` drops the proposal and sets `discarded`) | merge commit |
 
-`bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. `bin/assess report --version <v>` shows, per agent, the jobs and average grade before and after factory version `<v>` (an agent with no jobs on one side shows `none`). Versions are ordered by the earliest date a grade was recorded for them, at day resolution, so the command fails if `<v>` shares that date with another version, leaves out grades whose version is `unknown`, and can be thrown off when re-grading an old job moves that version's date later. To undo one: `git revert -m 1 <merge-commit> && bash bin/install`.
+`bin/assess report` shows average grades per agent and factory version, so you can see whether a change helped. `bin/assess report --version <v>` shows, per agent, the jobs and average grade before and after factory version `<v>` (an agent with no jobs on one side shows `none`). Versions are ordered by the earliest date a grade was recorded for them, at day resolution, so the command fails if `<v>` shares that date with another version, leaves out grades whose version is `unknown`, and can be thrown off when re-grading an old job moves that version's date later. To undo one: `git revert -m 1 <merge-commit>` in the source repository, then `bash bin/install` there.
 
 `bin/assess open-suggestions` lists the observer suggestions marked `developer-built` that are not closed yet, one row per job and observation. When you have built or dropped one, `bin/assess close-suggestion <job-id> <observation-id> "<reason>"` closes it: the date and reason go to `metrics/suggestion-closures.csv`, and a closed item can't be closed again.
 
@@ -78,7 +88,7 @@ What the improver can't change (`bin/improve check` rejects it): scripts, hooks,
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
-To check the factory itself, run `bin/test` from the factory or a worktree of it. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
+To check the factory itself, run `bin/test` from the source repository or a worktree of it. It also runs from the install directory, where the steps that need the source repository (`claude-config/`) skip with a visible `SKIP` line. It writes nothing under the real `XDG_DATA_HOME`: it runs every step with a throwaway `XDG_DATA_HOME` and `HOME`, and fails if one writes there. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
 
 ## No stack assumptions
 
@@ -86,10 +96,15 @@ The factory assumes nothing about a project's language, framework, database or h
 
 ## Layout
 
+The layout has two parts: **Code**, which `bin/install` copies from the source repository into the install directory and replaces on every install, and **State**, which lives only in the install directory and is never touched by an install.
+
+### Code
+
 ```
 CLAUDE.md                 agent-skill pointers for any session here; points to the factory-rules skill
-claude-config/            source for .claude/ (edit here, then re-run bin/install)
-.claude/
+GLOSSARY.md               the terms used here
+claude-config/            (source repository only) source for .claude/; edit here, then re-run bin/install
+.claude/                  (install directory) built from claude-config/; `VERSION` holds the source repository's commit at install time
   settings.json           every session here: asks before push/merge/deploy; blocks .env reads and force pushes
   factory-settings.json   bin/factory and bin/start-foreman only: observe-event hooks, a desktop notification on permission prompts, accepts cross-session messages
   agents/                 dispatcher, foreman and specialists (the dispatcher, the foreman and pr-shepherd run push-guard)
@@ -106,17 +121,28 @@ bin/new-job               opens a job: job folder, worktree, branch
 bin/lavish                decision pages in the browser
 bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test and script syntax checks on the factory itself
+bin/install               builds or updates the install directory from the source repository (run there; refused from an install or a linked worktree)
+bin/install-test          checks that bin/install builds the install directory, keeps its state and refuses what it must, and that the installed scripts run from it
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, project-test, install-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
 bin/job-open-test.py      checks that a job opened by bin/new-job or bin/improve start records its local date and time in job.md
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
-.github/workflows/ci.yml  GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
-projects.tsv              registered projects (local, not committed)
-worktrees/<project>/<id>/ per-job worktree of the project (not committed)
+jobs/_template/job.md     the template bin/new-job copies (code, replaced on install)
+.github/workflows/ci.yml  (source repository only) GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
+```
+
+### State
+
+Lives in the install directory only, is local and not committed, and survives every reinstall.
+
+```
+source                    the absolute path of the source repository, written by bin/install; bin/improve and bin/factory-check read it
+projects.tsv              registered projects
+worktrees/<project>/<id>/ per-job worktree of the project
+worktrees/.factory/<id>/  worktree of the source repository for an improvement job
 jobs/<id>/                per-job state: job.md, spec.md, plan.md, reviews, notes
-jobs/_template/job.md
 metrics/                  events, grades and suggestion closures (local, not committed)
 ```
 
