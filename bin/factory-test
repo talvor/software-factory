@@ -350,6 +350,9 @@ def installed(base, name="XDG data"):
 
 
 def test_installed(base):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print("skip 12: this tree is an install (no claude-config/ to install from)")
+        return
     f, src = installed(base)
     root_real = os.path.realpath(f.root)
     done = f.run()  # run by full path, from another folder (the run's own base)
@@ -377,6 +380,9 @@ def test_installed(base):
 
 
 def test_installed_start_foreman(base):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print("skip 13: this tree is an install (no claude-config/ to install from)")
+        return
     f, src = installed(base)
     job, shop = "20261214-demo", os.path.join(base, "the shop")
     os.makedirs(shop)

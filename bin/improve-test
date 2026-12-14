@@ -536,6 +536,9 @@ def start_in_install(inst, env, src, slug, note=NOTE):
     return job, tree
 
 def installed_scenario(name, body):
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print(f"skip {name}: this tree is an install (no claude-config/ to install from)")
+        return
     area = None
     try:
         area, src, inst, env = install_area()

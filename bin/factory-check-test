@@ -701,6 +701,9 @@ INSTALL_JOB = "20261214-installed"
 
 
 def installed_checks():
+    if not os.path.isdir(os.path.join(root, "claude-config")):
+        print("skip 16: this tree is an install (no claude-config/ to install from)")
+        return []
     area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-install-test-"))
     try:
         src = os.path.join(area, "src")
