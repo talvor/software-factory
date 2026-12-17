@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Start, or recover, the foreman of an open job in a window of the job (named by the job id, which it also carries
-# as its @factory_job option) in the tmux session `factory` (created detached if missing). The job must already be
-# open (bin/new-job or bin/improve start).
+# Start, or recover, the foreman of an open job in a window of the job in the tmux session `factory` (created
+# detached if missing), titled with its stage in the developer's theme. The window is named by the job id and carries
+# it as its @factory_job option; its title (bin/foreman-title, run by the tmux server) is spliced into its own copy of
+# the global window-list formats as they are when it opens (bin/foreman-window-format), so a later theme change
+# reaches it at its next start or recovery. The job must already be open (bin/new-job or bin/improve start).
 #   bin/start-foreman <job-id>            a new foreman: fresh session id, first prompt "Run job <job-id>"
 #   bin/start-foreman <job-id> --resume   resume the session in foreman.session after its foreman stopped
 #   bin/start-foreman <job-id> --restart  a fresh session that continues after the last stage in the Log
@@ -112,6 +114,18 @@ else
 fi
 tmux set-option -w -t "$wid" remain-on-exit on
 tmux set-option -w -t "$wid" @factory_job "$job"
+# The title comes from the window-list formats below, so neither the program in the window nor tmux's automatic
+# renaming may rename it; its name stays the job id.
+tmux set-option -w -t "$wid" automatic-rename off
+tmux set-option -w -t "$wid" allow-rename off
+# The developer's theme as it is now, with the window name replaced by the title (bin/foreman-window-format). Only
+# this window's own formats are set; the global ones are only read. One that cannot be read is passed as empty,
+# which gives tmux's default entry with the title.
+for opt in window-status-format window-status-current-format; do
+  theme="$(tmux show-options -gwv -t "$wid" "$opt" 2>/dev/null)" || theme=
+  own="$("$here/bin/foreman-window-format" "$job" "$theme")"
+  tmux set-option -w -t "$wid" "$opt" "$own"
+done
 tmux respawn-window -k -t "$wid" -c "$here" -- "${cmd[@]}"
 
 printf 'window=%s\nsession_id=%s\nname=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$job" "$(date '+%Y-%m-%d %H:%M')" "$mode" \

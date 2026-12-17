@@ -714,6 +714,95 @@ def test_window_format(base):
     report(recorded == "", "foreman-window-format runs no other program", recorded)
 
 
+FORMATS = ("window-status-format", "window-status-current-format")
+THEME = {"window-status-format": "#[fg=blue]<#I:#W#F>", "window-status-current-format": "#[fg=red]{#I:#{window_name}#F};"}
+LATER = {"window-status-format": "#[fg=green]#W", "window-status-current-format": "#[fg=yellow]#W"}
+
+
+def themed(f, theme):
+    """The two formats start-foreman must give J's window for the global theme: the title where the name stood."""
+    t = title_expression(f.root)
+    return {opt: theme[opt].replace("#{window_name}", t).replace("#W", t) for opt in FORMATS}
+
+
+def test_window_setup(base):
+    """start-foreman sets up the window before the foreman's command starts: job, rename locks and the theme."""
+    def check(f, mode, want, name):
+        windows = job_windows(f)
+        at = windows[-1].get("options_at_respawn", {}) if windows else {}
+        report(at.get("@factory_job") == JOB and at.get("automatic-rename") == "off" and at.get("allow-rename") == "off"
+               and at.get("remain-on-exit") == "on",
+               f"{mode}: the job, both rename locks and remain-on-exit are set before the respawn", str(at))
+        report({opt: at.get(opt) for opt in FORMATS} == want, f"{mode}: both window-list formats are {name}",
+               f"{ {opt: at.get(opt) for opt in FORMATS} } want {want}")
+
+    def calls(f):
+        return [json.loads(l) for l in open(os.path.join(f.out, "tmux-calls"))]
+
+    f = Factory(os.path.join(base, "start"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME)})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0, "start-foreman starts with a theme set", done.stderr)
+    check(f, "start", themed(f, THEME), "the global ones with the title for the name (a trailing ; kept)")
+    report(f.tmux().get("global") == THEME, "the global formats are unchanged", str(f.tmux().get("global")))
+    writes = [c for c in calls(f) if c[0] == "set-option"]
+    report(writes and all(c[1:3] == ["-w", "-t"] and c[3].startswith("@") for c in writes),
+           "every option written is a window option on a window id: no global or session option", str(writes))
+    reads = [c for c in calls(f) if c[0] == "show-options"]
+    report(sorted(c[-1] for c in reads) == sorted(FORMATS) and all(c[1] == "-gwv" for c in reads),
+           "the two global formats are only read", str(reads))
+    record = session_of(f)
+    report(record.get("window") == f"factory:{JOB}" and record.get("name") == JOB and record.get("mode") == "start"
+           and re.fullmatch(UUID, record.get("session_id", "")) and re.fullmatch(STAMP, record.get("started", "")),
+           "foreman.session still records window=factory:J, the session id, name=J, the start time and the mode",
+           str(record))
+    report([w["name"] for w in f.tmux()["windows"]] == [JOB], "the window's name stays the job id",
+           str(f.tmux()["windows"]))
+
+    # A later theme change: the open window keeps its formats, a window opened afterwards takes the new ones.
+    state = f.tmux()
+    state["global"] = dict(LATER)
+    state["windows"].append({"id": "@50", "session": "factory", "name": "dispatcher", "dead": 0, "options": {}})
+    f.set_tmux(state)
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    done = f.run("start-foreman", PREFIXED)
+    windows = {w["name"]: w for w in f.tmux()["windows"]}
+    report({opt: windows[JOB]["options"].get(opt) for opt in FORMATS} == themed(f, THEME),
+           "an open foreman window keeps the formats it was opened with after a theme change", str(windows[JOB]))
+    later = {opt: windows.get(PREFIXED, {}).get("options", {}).get(opt) for opt in FORMATS}
+    want = {opt: LATER[opt].replace("#W", title_expression(f.root, PREFIXED)) for opt in FORMATS}
+    report(done.returncode == 0 and later == want, "a foreman window opened after the change takes the new theme",
+           f"{done.stderr} {later}")
+    report(windows["dispatcher"]["options"] == {}, "another window's options are left alone", str(windows["dispatcher"]))
+
+    for option in ("--resume", "--restart"):
+        f, _ = started(os.path.join(base, option.strip("-")))
+        state = f.tmux()
+        state["windows"][0]["dead"] = 1
+        state["global"] = dict(THEME)
+        f.set_tmux(state)
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode == 0 and len(job_windows(f)) == 1, f"{option} starts a new window", done.stderr)
+        check(f, option, themed(f, THEME), "built from the global theme as it is at the recovery")
+        report(f.tmux().get("global") == THEME, f"{option}: the global formats are unchanged", str(f.tmux().get("global")))
+        report(session_of(f).get("mode") == option.strip("-"), f"{option}: foreman.session records the mode",
+               str(session_of(f)))
+
+    f = Factory(os.path.join(base, "default"))
+    f.set_tmux({"sessions": [], "windows": []})
+    done = f.run("start-foreman", JOB)
+    t = title_expression(f.root)
+    check(f, "no theme", {opt: default_entry(t) for opt in FORMATS}, "tmux's default entry with the title")
+
+    f = Factory(os.path.join(base, "unreadable"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME), "global_unreadable": True})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0 and len(f.claude_runs()) == 1, "global formats that cannot be read do not stop the start",
+           done.stderr)
+    check(f, "unreadable theme", {opt: default_entry(title_expression(f.root)) for opt in FORMATS},
+          "tmux's default entry with the title")
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -759,7 +848,8 @@ try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
                        ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
-                       ("identity", test_identity), ("title", test_title), ("window-format", test_window_format)]:
+                       ("identity", test_identity), ("title", test_title), ("window-format", test_window_format),
+                       ("setup", test_window_setup)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)
