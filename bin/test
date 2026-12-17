@@ -79,10 +79,12 @@ sandbox_untouched() {
   [ -z "$leftover" ] || { echo "a step wrote under the sandbox data directory:"; echo "$leftover"; return 1; }
 }
 
-# bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree).
+# bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree). Then, where the root is
+# the top of a git work tree (the source repository or a worktree of it), every tracked file under bin/ whose first
+# line starts with #! must be 100755 in the index; links, untracked files and files missing from the tree are not judged.
 # usage: syntax <root>
 syntax() {
-  local rc=0 f first py=()
+  local rc=0 f first py=() top entry mode
   cd "$1" || return 1
   for f in bin/* claude-config/hooks/*.sh; do
     [ -f "$f" ] || continue
@@ -95,6 +97,21 @@ syntax() {
   done
   if [ "${#py[@]}" -gt 0 ]; then
     python3 -I -B -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' "${py[@]}" || rc=1
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "SKIP mode check: git is not available"
+  elif ! top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || [ "$(cd "$top" 2>/dev/null && pwd -P)" != "$1" ]; then
+    echo "SKIP mode check: $1 is not the top of a git work tree"
+  else
+    while IFS= read -r -d '' entry; do
+      mode="${entry%% *}"; f="${entry#*$'\t'}"
+      [ "$mode" != 120000 ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+      first=""; IFS= read -r first < "$f" || true
+      case "$first" in '#!'*) ;; *) continue ;; esac
+      if [ "$mode" != 100755 ]; then
+        echo "$f: index mode $mode, expected 100755 (git update-index --chmod=+x $f)"; rc=1
+      fi
+    done < <(git -C "$1" ls-files -s -z -- bin)
   fi
   return $rc
 }
