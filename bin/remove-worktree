@@ -9,6 +9,14 @@ a symlink), or a job.md with no readable Status. The worktree path (worktrees/<p
 Kept (exit 0, nothing removed), with the first reason found:
   foreman window still live                    a tmux window in session factory named exactly <id> has a live process
   project not registered or checkout missing   (whatever the worktree's state)
+  worktree not known to the project's git      a directory at the worktree path that git doesn't list as this worktree
+  can't read worktree status                   `git status` fails in the worktree
+  uncommitted changes                          tracked changes or untracked files (ignored files don't count)
+  commits on no branch (detached HEAD)         the worktree's detached HEAD is on no local or remote-tracking branch
+  branch checked out in another worktree       factory/<id> is checked out elsewhere, such as the main checkout
+  unpushed commits                             the branch has commits not on origin/factory/<id> (the local ref; no
+                                               fetch). With no such ref the merged status is trusted (squash merges)
+No option forces removal: force a kept job through bin/cleanup's decision page.
 Removal order: the worktree (`git worktree remove`, never --force; a directory already deleted by hand only loses its
 entry in git's worktree list), then the branch (`git branch -D`). A part already gone is skipped. The first failure
 stops the run, so a rerun after the cause is fixed removes the rest. Ignored files in the worktree go with it.
@@ -158,8 +166,32 @@ def judge(job, live):
     """The first reason the job is kept, or None when it can go. Reads only."""
     if job["id"] in live:
         return "foreman window still live"
-    if not job["repo"]:
+    repo, tree, branch = job["repo"], job["tree"], job["branch"]
+    if not repo:
         return "project not registered or checkout missing"
+    if job["has_dir"]:
+        if not job["known"]:
+            return "worktree not known to the project's git"
+        # A broken .git link would let git find a parent repository instead of this worktree.
+        top = git(tree, "rev-parse", "--show-toplevel")
+        if top.returncode or os.path.realpath(top.stdout.strip()) != os.path.realpath(tree):
+            return "can't read worktree status"
+        status = git(tree, "status", "--porcelain")
+        if status.returncode:
+            return "can't read worktree status"
+        if status.stdout.strip():
+            return "uncommitted changes"
+        if git(tree, "symbolic-ref", "-q", "HEAD").returncode:
+            head = git(tree, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+            if head.returncode or not git(repo, "for-each-ref", "--count=1", "--contains", head.stdout.strip(),
+                                          "refs/heads", "refs/remotes").stdout.strip():
+                return "commits on no branch (detached HEAD)"
+    if job["checked_out_at"]:
+        return "branch checked out in another worktree"
+    if job["has_branch"] and job["pushed"]:
+        ahead = git(repo, "rev-list", "--count", f"refs/remotes/origin/{branch}..refs/heads/{branch}")
+        if ahead.returncode or ahead.stdout.strip() != "0":
+            return "unpushed commits"
     return None
 
 
