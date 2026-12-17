@@ -887,6 +887,9 @@ def test_close_unreadable(base):
     report("closed" not in done.stdout, "[B9] tmux not on PATH: no 'closed N window(s)' line", done.stdout)
 
     f, _ = started(os.path.join(base, f"c{next(n)}"))
+    state = f.tmux()  # J's window carries its job; add an older J-two window, named by its id with no @factory_job
+    state["windows"].append({"id": "@90", "session": "factory", "name": PREFIXED, "dead": 0, "options": {}})
+    f.set_tmux(state)
     f.fail_tmux({"*": (1, SANDBOX_ERROR + "\n")})
     for label, args in (("no job id", []), ("two job ids", [JOB, PREFIXED]), ("a job id with a path in it", ["../x"]),
                         ("an empty job id", [""])):
@@ -894,22 +897,38 @@ def test_close_unreadable(base):
         report(done.returncode == 1, f"[B11] usage or bad id ({label}) exits 1, even with tmux failing",
                f"exit {done.returncode}: {done.stderr!r}")
     f.fail_tmux({})
-    report(window_names(f) == [JOB], "[B11] usage errors close no window", str(f.tmux()["windows"]))
+    report(window_names(f) == [JOB, PREFIXED], "[B11] usage errors close no window (with and without @factory_job)",
+           str(f.tmux()["windows"]))
 
 
 def test_close_exact_after_change(base):
-    """B11: with tmux readable, close-foreman still closes only the window named exactly by the job id."""
-    f, _ = started(base)
-    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
-    f.run("start-foreman", PREFIXED)
-    done = f.run("close-foreman", JOB[:-2])
-    report(done.returncode == 0 and window_names(f) == [JOB, PREFIXED],
-           "[B11] a prefix of a job id closes nothing and succeeds", f"{done.stderr} {window_names(f)}")
-    done = f.run("close-foreman", JOB)
-    report(done.returncode == 0 and done.stdout.splitlines() == [f"close-foreman: {JOB}: closed 1 window(s)"]
-           and window_names(f) == [PREFIXED],
-           "[B11] the job's own window is closed ('closed 1 window(s)'), not the one it is a prefix of",
-           f"{done.stdout!r} {window_names(f)}")
+    """B11: with tmux readable, close-foreman still closes only the job's own window, never one whose job id it is a
+    prefix of: for windows carrying their job (@factory_job) and for older windows named by the job id without it."""
+    variants = (("both windows carry their job", JOB, PREFIXED),
+                ("neither window carries its job (older windows)", None, None),
+                ("only J-two's window carries its job", None, PREFIXED),
+                ("only J's window carries its job", JOB, None))
+    for i, (label, job_option, prefixed_option) in enumerate(variants):
+        f, _ = started(os.path.join(base, f"v{i}"))
+        write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+        f.run("start-foreman", PREFIXED)
+        state = f.tmux()
+        for w in state["windows"]:
+            carried = job_option if w["name"] == JOB else prefixed_option
+            if carried is None:
+                w["options"].pop("@factory_job", None)
+        f.set_tmux(state)
+        report(window_names(f) == [JOB, PREFIXED]
+               and [w["options"].get("@factory_job") for w in f.tmux()["windows"]] == [job_option, prefixed_option],
+               f"[B11] setup ({label}): windows J and J-two", str(f.tmux()["windows"]))
+        done = f.run("close-foreman", JOB[:-2])
+        report(done.returncode == 0 and window_names(f) == [JOB, PREFIXED],
+               f"[B11] a prefix of a job id closes nothing and succeeds ({label})", f"{done.stderr} {window_names(f)}")
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [f"close-foreman: {JOB}: closed 1 window(s)"]
+               and window_names(f) == [PREFIXED],
+               f"[B11] the job's own window is closed ('closed 1 window(s)'), not the one it is a prefix of ({label})",
+               f"{done.stdout!r} {window_names(f)}")
 
 
 def test_notification_hook():
