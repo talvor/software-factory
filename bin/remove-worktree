@@ -7,6 +7,9 @@ A usage error (exit 2): no job id, more than one argument, any option, a name th
 a symlink), or a job.md with no readable Status. The worktree path (worktrees/<project>/<id>) and the branch
 (factory/<id>) are worked out from the job id and project, never read from job.md.
 Kept (exit 0, nothing removed), with the first reason found:
+  can't read tmux windows                      tmux's window list can't be read (any error but no server or no session
+                                               factory, including tmux not runnable or a timeout); tmux's first error
+                                               line follows, or `tmux exited <n> with no message`
   foreman window still live                    a tmux window in session factory named exactly <id> has a live process
   project not registered or checkout missing   (whatever the worktree's state)
   worktree not known to the project's git      a directory at the worktree path that git doesn't list as this worktree
@@ -63,20 +66,29 @@ def git(repo, *args):
 
 
 def windows():
-    """Same as bin/cleanup: {window name: pane dead (bool)} for the tmux session `factory`, or {} when there is none."""
+    """({window name: pane dead (bool)}, None) for the tmux session `factory`, or (None, detail) when tmux's windows
+    can't be read. Only a failure saying `no server running` or `can't find session` means no window ({}); any other
+    failure (another message, none, tmux not runnable, a timeout) can't be read, so the caller keeps the job. The same
+    rule as bin/close-foreman; bin/cleanup's copy still treats every failure as no window."""
     try:
         done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F", "#{window_name}\t#{pane_dead}"],
                               capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return {}
+    except subprocess.TimeoutExpired:
+        return None, "timed out after 10 s"
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, first_line(str(error))
     if done.returncode:
-        return {}
+        if "no server running" in done.stderr or "can't find session" in done.stderr:
+            return {}, None
+        if not done.stderr.strip():
+            return None, f"tmux exited {done.returncode} with no message"
+        return None, first_line(done.stderr)
     found = {}
     for line in done.stdout.splitlines():
         name, _, dead = line.partition("\t")
         # A window counts as live if any window of that name is live.
         found[name] = found.get(name, True) and dead.strip() == "1"
-    return found
+    return found, None
 
 
 def registered(project):
@@ -162,8 +174,10 @@ def locate(job):
     return None
 
 
-def judge(job, live):
+def judge(job, live, tmux_error=None):
     """The first reason the job is kept, or None when it can go. Reads only."""
+    if tmux_error:
+        return f"can't read tmux windows: {tmux_error}"
     if job["id"] in live:
         return "foreman window still live"
     repo, tree, branch = job["repo"], job["tree"], job["branch"]
@@ -226,10 +240,11 @@ def remove(job):
 def main(argv):
     job = load(argv)
     name = job["id"]
-    live = {window for window, dead in windows().items() if not dead}
+    found, tmux_error = windows()
+    live = {window for window, dead in (found or {}).items() if not dead}
     try:
         error = locate(job)
-        reason = None if error else judge(job, live)
+        reason = None if error else judge(job, live, tmux_error)
     except (OSError, subprocess.SubprocessError) as problem:
         error = first_line(str(problem))
     if error:
