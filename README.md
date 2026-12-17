@@ -58,6 +58,19 @@ Worktrees stay until you remove them. To clear closed jobs (status merged, appli
 git -C <path-to-repo> worktree remove <factory>/worktrees/<project>/<job-id>
 ```
 
+To remove only the worktree and branch of one merged job, and keep its job folder for a later `bin/cleanup`, run `bin/remove-worktree <job-id>`. It acts only on a feature or bug job whose status (first word) is `merged`, and refuses any other status or job type, or a job record whose Project isn't a usable name. It removes the worktree with `git worktree remove`, never forced (a worktree directory you deleted by hand only loses its entry in git's list), then deletes the `factory/<job-id>` branch with `git branch -D`, since a squash-merged branch doesn't look merged to git, and skips a part that is already gone. It prints one line per part (`removed`, `already gone`, `kept` or `failed`) and a result line. It closes no window, contacts no remote, and never changes the job folder, `metrics/`, `projects.tsv` or the project's main checkout. Ignored files in the worktree (installed dependencies, local config) are deleted with it. It removes nothing and keeps the job, with the first reason found, when:
+
+- `foreman window still live`: a window of the tmux session `factory` named exactly by the job id has a live process;
+- `project not registered or checkout missing`;
+- `worktree not known to the project's git`: a directory at the worktree path that git doesn't list as that worktree;
+- `can't read worktree status`;
+- `uncommitted changes`: tracked changes or untracked files;
+- `commits on no branch (detached HEAD)`: the worktree's detached HEAD is on no branch;
+- `branch checked out in another worktree`, such as the main checkout;
+- `unpushed commits`: the branch has commits that are not on its pushed PR branch, read from the local `origin/factory/<job-id>` (nothing is fetched). With no pushed branch the `merged` status is trusted, since a squash merge hides whether the branch was merged.
+
+No option forces removal; forcing a kept job is done through `bin/cleanup`. Exit status 0 means removed, nothing left to remove, or kept on purpose; 1 means git's worktree list couldn't be read (only the result line is printed) or a removal step failed (fix the cause and run it again); 2 means a usage error or a refusal. Once the worktree is gone, the job's Status must be exactly `merged` and its Log needs a `cleanup` row, or `bin/factory-check` reports the missing worktree as FAIL instead of INFO.
+
 ## Questions and approvals (Lavish)
 
 When the factory needs an answer from you, or a document approved, the job's foreman (or, before a job exists, the dispatcher) builds a decision page (HTML) and opens it in your browser with [Lavish Editor](https://github.com/kunchenguid/lavish-axi). You answer or annotate there, and the agent that asked picks up your feedback. Pages are saved in `jobs/<id>/review/` (the dispatcher's in `jobs/_intake/`).
@@ -115,6 +128,7 @@ bin/factory               launcher: the dispatcher in the tmux session `factory`
 bin/jobs                  the index of open jobs (--summary: one line of counts for the status line)
 bin/start-foreman         starts (or with --resume or --restart, recovers) an open job's foreman in a window of the tmux session `factory`
 bin/cleanup               lists closed jobs (dry run) and, with --yes, removes their worktree, branch, window and folder; keeps unsafe ones unless --force <job-id>
+bin/remove-worktree       removes one merged feature or bug job's worktree and branch, keeps its folder; keeps unsafe ones
 bin/close-foreman         closes a job's foreman window, matched by its exact name (never another job's whose name it prefixes)
 bin/foreman-state         the only writer of a job's foreman.state (stage, waiting page, finished); notifies you when a page starts waiting
 bin/project               project registry
@@ -124,7 +138,7 @@ bin/render-md             renders markdown documents into decision pages
 bin/factory-check, skill-check, assess, improve, observe-event   assessment
 bin/install               builds or updates the install directory from the source repository (run there; refused from an install or a linked worktree)
 bin/install-test          checks that bin/install builds the install directory, keeps its state and refuses what it must, and that the installed scripts run from it
-bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, project-test, install-test and script syntax checks on the factory itself
+bin/test                  runs term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, remove-worktree-test, project-test, install-test and script syntax checks on the factory itself
 bin/config-check-test.py  checks that bin/config-check catches a removed push rule, a missing agent and the other drifts it names
 bin/push-guard-ci-test.py checks that push-guard allows the pushes pr-shepherd makes and blocks the rest
 bin/improve-test          checks that bin/improve rejects skill-list and vendored-skill edits and passes ordinary ones
