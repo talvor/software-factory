@@ -26,9 +26,14 @@ n = len([f for f in os.listdir(out) if f.startswith("claude-")])
 env = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "CLAUDE"))}
 json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env}, open(os.path.join(out, f"claude-{n}.json"), "w"))
 """
-# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}.
+# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}, and
+# optionally "global" (the developer's global window-status-format / window-status-current-format; a missing one is
+# tmux's default) and "global_unreadable" (true: reading a global format fails).
 TMUX = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
+DEFAULT_FORMAT = "#I:#W#{?window_flags,#{window_flags}, }"
+FORMATS = ("window-status-format", "window-status-current-format")
+WINDOW_OPTIONS = ("remain-on-exit", "@factory_job", "automatic-rename", "allow-rename") + FORMATS
 out = os.environ["FOREMAN_TEST"]
 path = os.path.join(out, "tmux-state.json")
 state = json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
@@ -76,8 +81,12 @@ elif verb == "list-windows":
         sys.exit("no such session")
     for w in state["windows"]:
         if w["session"] == session:
-            print(opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
-                  .replace("#{pane_dead}", str(w["dead"])))
+            line = (opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
+                    .replace("#{pane_dead}", str(w["dead"]))
+                    .replace("#{@factory_job}", w["options"].get("@factory_job", "")))
+            if "#{" in line:
+                sys.exit("stub tmux: unknown format in list-windows -F: " + line)
+            print(line)
 elif verb == "kill-window":
     target = opts["-t"]
     state["windows"] = [w for w in state["windows"] if w["id"] != target]
@@ -89,11 +98,29 @@ elif verb == "respawn-window":
             w["respawned"] = command
     save()
     subprocess.run(command, cwd=opts.get("-c", "."))
+elif verb == "show-options":
+    # Only the read of a global window-list format, given a window id to pin the server.
+    if sorted(opts) != ["-gwv", "-t"] or not opts["-t"].startswith("@") or len(command) != 1 or command[0] not in FORMATS:
+        sys.exit("stub tmux: unexpected show-options " + " ".join(rest))
+    if state.get("global_unreadable"):
+        sys.exit("stub tmux: cannot read " + command[0])
+    print(state.get("global", {}).get(command[0], DEFAULT_FORMAT))
 elif verb == "set-option":
-    target = opts["-t"]
-    for w in state["windows"]:
-        if w["id"] == target:
-            w["options"][command[0]] = command[1]
+    # Only window options on a window id: no global (-g), server (-s) or session option.
+    target = opts.get("-t", "")
+    if sorted(opts) != ["-t", "-w"] or not target.startswith("@") or len(command) != 2 or command[0] not in WINDOW_OPTIONS:
+        sys.exit("stub tmux: unexpected set-option " + " ".join(rest))
+    value = command[1]
+    # tmux's command line: a trailing ';' ends the command, and '\;' passes a literal ';'.
+    if value.endswith("\\;"):
+        value = value[:-2] + ";"
+    elif value.endswith(";"):
+        sys.exit("stub tmux: a value ending in ';' would end the command")
+    windows = [w for w in state["windows"] if w["id"] == target]
+    if not windows:
+        sys.exit("stub tmux: no such window " + target)
+    for w in windows:
+        w["options"][command[0]] = value
     save()
 else:
     sys.exit("stub tmux: unknown command " + verb)
@@ -129,7 +156,7 @@ class Factory:
         self.out = os.path.join(base, "out")
         os.makedirs(self.out)
         os.makedirs(os.path.join(self.root, "bin"))
-        for script in ("foreman-state", "start-foreman", "close-foreman"):
+        for script in ("foreman-state", "start-foreman", "close-foreman", "foreman-title", "foreman-window-format"):
             if os.path.exists(os.path.join(root, "bin", script)):
                 shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
         self.project = os.path.join(base, "project")

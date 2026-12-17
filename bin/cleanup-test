@@ -22,7 +22,7 @@ def report(ok, name, detail=""):
 
 
 TMUX_STUB = r'''#!/usr/bin/env python3
-# Stub tmux. State file $STUB_TMUX_STATE: one window per line "id<TAB>name<TAB>command"; command "dead" is a window whose pane has exited (pane_dead=1), any other is a live process. No file = no session.
+# Stub tmux. State file $STUB_TMUX_STATE: one window per line "id<TAB>name<TAB>command[<TAB>job]"; command "dead" is a window whose pane has exited (pane_dead=1), any other is a live process; job is the window's @factory_job option (empty when unset). No file = no session.
 import os, sys
 state, args = os.environ["STUB_TMUX_STATE"], sys.argv[1:]
 with open(os.environ["STUB_TMUX_CALLS"], "a") as log:
@@ -35,7 +35,8 @@ def opt(flag):
 def render(fmt, row):
     return (fmt.replace("#{window_id}", row[0]).replace("#{window_name}", row[1])
             .replace("#{pane_current_command}", row[2]).replace("#{window_active}", "0").replace("#{pane_dead}", "1" if row[2] == "dead" else "0")
-            .replace("#{pane_pid}", "0").replace("#{session_name}", "factory"))
+            .replace("#{pane_pid}", "0").replace("#{session_name}", "factory")
+            .replace("#{@factory_job}", row[3] if len(row) > 3 else ""))
 cmd = args[0] if args else ""
 if cmd == "has-session":
     sys.exit(0)
@@ -135,8 +136,9 @@ class Factory:
         write(self.projects_tsv, "".join(lines))
 
     def tmux(self, *windows):
-        """windows: (name, command). Creates the session `factory` with them; ids are @1, @2, ..."""
-        write(self.state, "".join(f"@{i + 1}\t{n}\t{c}\n" for i, (n, c) in enumerate(windows)))
+        """windows: (name, command) or (name, command, job), job being the window's @factory_job option. Creates the
+        session `factory` with them; ids are @1, @2, ..."""
+        write(self.state, "".join(f"@{i + 1}\t" + "\t".join(w) + "\n" for i, w in enumerate(windows)))
 
     def windows(self):
         return [l.split("\t")[1] for l in open(self.state).read().splitlines()] if os.path.exists(self.state) else []

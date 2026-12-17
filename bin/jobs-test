@@ -20,8 +20,10 @@ if args[0] == "list-windows":
     if target not in state:
         sys.exit("can't find session: " + target)
     fmt = args[args.index("-F") + 1]
-    for name, dead in state[target]:
-        print(fmt.replace("#{window_name}", name).replace("#{pane_dead}", str(dead)))
+    # A row is [name, dead] or [name, dead, job]: job is the window's @factory_job option (empty when unset).
+    for row in state[target]:
+        name, dead, job = (row + [""])[:3]
+        print(fmt.replace("#{window_name}", name).replace("#{pane_dead}", str(dead)).replace("#{@factory_job}", job))
 else:
     sys.exit("stub tmux: unexpected " + " ".join(args))
 """
