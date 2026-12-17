@@ -36,19 +36,25 @@ def source_repo():
         return root
     return path if os.path.isabs(path) and os.path.isdir(path) else root
 
-def has_pr_shepherd(version):
-    """True only if version is a commit id in the source repository's history (root's own when run in place) whose tree has the pr-shepherd agent.
-    The hex check comes first, so an agent-written version never reaches git as an option or a path."""
+def file_at(version, path):
+    """The text of path at version, or None. Version must be a commit id in the source repository's history (root's own
+    when run in place). None when the version is not hex, there is no source repository, the commit or the file is not
+    there, git cannot be run or the text cannot be decoded. The hex check comes first, so an agent-written version
+    never reaches git as an option or a path."""
     if not re.fullmatch(r"[0-9a-fA-F]{4,40}", version):
-        return False
+        return None
     try:
         repo = source_repo()
         top = git(repo, "rev-parse", "--show-toplevel")  # git walks up: a directory that is not a repo must not read a parent's
         if top is None or os.path.realpath(top.strip()) != os.path.realpath(repo):
-            return False
-        return git(repo, "cat-file", "-e", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md") is not None
-    except OSError:  # git cannot be run
-        return False
+            return None
+        return git(repo, "show", f"{version}^{{commit}}:{path}")
+    except (OSError, ValueError):  # git cannot be run, or its output is not text
+        return None
+
+def has_pr_shepherd(version):
+    """True only if the tree at version has the pr-shepherd agent (see file_at)."""
+    return file_at(version, "claude-config/agents/pr-shepherd.md") is not None
 
 if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
     sys.exit("usage: factory-check <job-id>")
