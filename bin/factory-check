@@ -278,6 +278,14 @@ if kind in ("feature", "bug") and status in ("merged", "awaiting-human-merge"):
         answers = re.findall(rf"{re.escape(REMOVAL_QUESTION)} → (Yes|No)(?![^\W\d_])", "\n".join(entries))
         if not answers:
             report("FAIL", "removal-answer", f"no '{REMOVAL_QUESTION} → Yes|No' in Decisions by the developer")
+        # The last answer decides. A merged Yes whose last cleanup row neither kept the worktree nor left it per the
+        # developer should have removed it.
+        cleanups = [row for row in rows if row[1].strip().lower() == "cleanup"]
+        last_cleanup = " | ".join(cleanups[-1]) if cleanups else None
+        if answers and answers[-1] == "Yes" and status == "merged" and last_cleanup is not None \
+                and "per developer" not in last_cleanup and "kept:" not in last_cleanup and os.path.isdir(worktree):
+            report("WARN", "removal-answer", f"answered Yes and merged, but {worktree} is still there "
+                   "(cleanup row has no 'kept:' or 'per developer')")
 
 counts = {}
 try:
