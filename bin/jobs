@@ -75,9 +75,13 @@ def age(since, now):
 
 
 def windows():
-    """{window name: pane dead (bool)} for the tmux session `factory`, or {} when there is none."""
+    """{job id: pane dead (bool)} for the windows of the tmux session `factory`, or {} when there is none.
+    A window's job is its @factory_job option, or for a window without one (opened by an earlier factory version)
+    its exact name; never a prefix, and never its title. Keep in step with windows() in bin/cleanup, and the
+    lookups in bin/start-foreman and bin/close-foreman."""
     try:
-        done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F", "#{window_name}\t#{pane_dead}"],
+        done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F",
+                               "#{pane_dead}\tjob=#{@factory_job}\t#{window_name}"],
                               capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -85,9 +89,10 @@ def windows():
         return {}
     found = {}
     for line in done.stdout.splitlines():
-        name, _, dead = line.partition("\t")
-        # A window counts as live if any window of that name is live.
-        found[name] = found.get(name, True) and dead.strip() == "1"
+        dead, tagged, name = (line.split("\t", 2) + ["", ""])[:3]
+        job = (tagged[len("job="):] if tagged.startswith("job=") else "") or name
+        # A job counts as live if any window of that job is live.
+        found[job] = found.get(job, True) and dead.strip() == "1"
     return found
 
 

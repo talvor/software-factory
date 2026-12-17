@@ -26,9 +26,14 @@ n = len([f for f in os.listdir(out) if f.startswith("claude-")])
 env = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "CLAUDE"))}
 json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env}, open(os.path.join(out, f"claude-{n}.json"), "w"))
 """
-# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}.
+# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}, and
+# optionally "global" (the developer's global window-status-format / window-status-current-format; a missing one is
+# tmux's default) and "global_unreadable" (true: reading a global format fails).
 TMUX = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
+DEFAULT_FORMAT = "#I:#W#{?window_flags,#{window_flags}, }"
+FORMATS = ("window-status-format", "window-status-current-format")
+WINDOW_OPTIONS = ("remain-on-exit", "@factory_job", "automatic-rename", "allow-rename") + FORMATS
 out = os.environ["FOREMAN_TEST"]
 path = os.path.join(out, "tmux-state.json")
 state = json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
@@ -52,7 +57,10 @@ def save():
     json.dump(state, open(path, "w"))
 def open_window(session, name, cwd):
     # The window's first command is recorded, not run: start-foreman opens a placeholder, then respawns the window.
-    wid = "@%d" % (len(state["windows"]) + 1)
+    # Like tmux, a window id is never reused, even after its window is closed.
+    used = [int(w["id"][1:]) for w in state["windows"]] + [state.get("last_id", 0)]
+    state["last_id"] = max(used) + 1
+    wid = "@%d" % state["last_id"]
     state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {},
                              "first": command})
     save()
@@ -76,8 +84,12 @@ elif verb == "list-windows":
         sys.exit("no such session")
     for w in state["windows"]:
         if w["session"] == session:
-            print(opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
-                  .replace("#{pane_dead}", str(w["dead"])))
+            line = (opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
+                    .replace("#{pane_dead}", str(w["dead"]))
+                    .replace("#{@factory_job}", w["options"].get("@factory_job", "")))
+            if "#{" in line:
+                sys.exit("stub tmux: unknown format in list-windows -F: " + line)
+            print(line)
 elif verb == "kill-window":
     target = opts["-t"]
     state["windows"] = [w for w in state["windows"] if w["id"] != target]
@@ -89,11 +101,29 @@ elif verb == "respawn-window":
             w["respawned"] = command
     save()
     subprocess.run(command, cwd=opts.get("-c", "."))
+elif verb == "show-options":
+    # Only the read of a global window-list format, given a window id to pin the server.
+    if sorted(opts) != ["-gwv", "-t"] or not opts["-t"].startswith("@") or len(command) != 1 or command[0] not in FORMATS:
+        sys.exit("stub tmux: unexpected show-options " + " ".join(rest))
+    if state.get("global_unreadable"):
+        sys.exit("stub tmux: cannot read " + command[0])
+    print(state.get("global", {}).get(command[0], DEFAULT_FORMAT))
 elif verb == "set-option":
-    target = opts["-t"]
-    for w in state["windows"]:
-        if w["id"] == target:
-            w["options"][command[0]] = command[1]
+    # Only window options on a window id: no global (-g), server (-s) or session option.
+    target = opts.get("-t", "")
+    if sorted(opts) != ["-t", "-w"] or not target.startswith("@") or len(command) != 2 or command[0] not in WINDOW_OPTIONS:
+        sys.exit("stub tmux: unexpected set-option " + " ".join(rest))
+    value = command[1]
+    # tmux's command line: a trailing ';' ends the command, and '\;' passes a literal ';'.
+    if value.endswith("\\;"):
+        value = value[:-2] + ";"
+    elif value.endswith(";"):
+        sys.exit("stub tmux: a value ending in ';' would end the command")
+    windows = [w for w in state["windows"] if w["id"] == target]
+    if not windows:
+        sys.exit("stub tmux: no such window " + target)
+    for w in windows:
+        w["options"][command[0]] = value
     save()
 else:
     sys.exit("stub tmux: unknown command " + verb)
@@ -129,7 +159,7 @@ class Factory:
         self.out = os.path.join(base, "out")
         os.makedirs(self.out)
         os.makedirs(os.path.join(self.root, "bin"))
-        for script in ("foreman-state", "start-foreman", "close-foreman"):
+        for script in ("foreman-state", "start-foreman", "close-foreman", "foreman-title", "foreman-window-format"):
             if os.path.exists(os.path.join(root, "bin", script)):
                 shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
         self.project = os.path.join(base, "project")
@@ -427,6 +457,352 @@ def test_close_and_prefix(base):
     report(done.returncode == 0, "close-foreman with no tmux session 'factory' succeeds", done.stderr)
 
 
+def job_windows(f, job=JOB):
+    """The windows of a job by its identity: its @factory_job option, else (an older window) its exact name."""
+    return [w for w in f.tmux()["windows"] if (w["options"].get("@factory_job") or w["name"]) == job]
+
+
+def test_identity(base):
+    """Windows are found by the job they carry, whatever their name, and older windows by their exact name."""
+    f, _ = started(os.path.join(base, "renamed"))
+    windows = f.tmux()["windows"]
+    report(len(windows) == 1 and windows[0]["options"].get("@factory_job") == JOB
+           and windows[0].get("options_at_respawn", {}).get("@factory_job") == JOB,
+           "start-foreman gives the window its job (@factory_job) before the foreman's command starts", str(windows))
+    state = f.tmux()
+    state["windows"][0]["name"] = "renamed by hand"
+    f.set_tmux(state)
+    for option in ("--resume", "--restart"):
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+               f"{option} is refused while a live window carrying the job has another name", done.stderr)
+    state = f.tmux()
+    state["windows"][0]["dead"] = 1
+    f.set_tmux(state)
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["dead"] for w in windows] == [0]
+           and len(job_windows(f)) == 1,
+           "--resume closes a dead window carrying the job under another name and opens one live window",
+           f"{done.stderr} {windows}")
+    state = f.tmux()
+    state["windows"][0]["name"] = f"{JOB} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes a window carrying the job whatever its name", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window opened by an earlier factory version: named by the job id, no @factory_job option.
+    f, _ = started(os.path.join(base, "older"))
+    older = {"id": "@9", "session": "factory", "name": JOB, "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older)]})
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+           "--resume is refused while an older live window named by the job id exists", done.stderr)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes an older window named by the job id", f"{done.stdout} {f.tmux()['windows']}")
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older, dead=1)]})
+    done = f.run("start-foreman", JOB, "--restart")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["id"] for w in windows] != ["@9"]
+           and len(job_windows(f)) == 1 and windows[0]["dead"] == 0,
+           "--restart closes a dead older window and opens one live window", f"{done.stderr} {windows}")
+
+    # J and J-two, both retitled: neither is ever taken for the other.
+    f, _ = started(os.path.join(base, "prefix"))
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    f.run("start-foreman", PREFIXED)
+    state = f.tmux()
+    for w in state["windows"]:
+        w["name"] = f"{w['options'].get('@factory_job')} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB[:-2])
+    report(done.returncode == 0 and len(f.tmux()["windows"]) == 2, "a prefix of a job id closes no retitled window",
+           f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and job_windows(f) == []
+           and len(job_windows(f, PREFIXED)) == 1,
+           "close-foreman J leaves J-two's retitled window open", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode == 0 and len(job_windows(f)) == 1 and len(job_windows(f, PREFIXED)) == 1,
+           "--resume of J is not blocked by J-two's live retitled window, and closes nothing of it",
+           f"{done.stderr} {f.tmux()['windows']}")
+    done = f.run("close-foreman", PREFIXED)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and len(job_windows(f)) == 1,
+           "close-foreman J-two leaves J's window open", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window the developer opened and titled like a job is not the job's window.
+    f, _ = started(os.path.join(base, "notes"))
+    notes = {"id": "@9", "session": "factory", "name": f"{JOB} [notes]", "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [notes]})
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 0 window(s)" in done.stdout and f.tmux()["windows"] == [notes],
+           "close-foreman leaves a developer window titled 'J [notes]'", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and notes in windows and len(job_windows(f)) == 1,
+           "--resume is not refused by a developer window titled 'J [notes]', and leaves it", f"{done.stderr} {windows}")
+
+
+RECORDER = "#!/usr/bin/env bash\nprintf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> \"$FOREMAN_TEST/recorded\"\n"
+
+
+def test_title(base):
+    """bin/foreman-title, called directly: the title rule, the # escape, failures and bad arguments."""
+    f = Factory(base)
+    # Every program it could call records itself instead; the PATH has nothing else that could reach tmux.
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(base, "tools"), LC_ALL="C", LANG="C")
+    env.pop("PYTHONIOENCODING", None)
+
+    def title(*args):
+        done = subprocess.run([os.path.join(f.root, "bin", "foreman-title"), *args], cwd=base, env=env,
+                              capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def state(text):
+        write(os.path.join(f.root, "jobs", JOB, "foreman.state"), text)
+
+    want = lambda text: (0, (text + "\n").encode("utf-8"))
+    path = os.path.join(f.root, "jobs", JOB, "foreman.state")
+    cases = [
+        ("no foreman.state gives the bare job id", None, JOB),
+        ("a stage gives 'J [S]'", "stage=build\nwaiting=\nwaiting_since=\nfinished=\n", f"{JOB} [build]"),
+        ("an empty stage gives the bare job id, no empty brackets", "stage=\nwaiting=\nwaiting_since=\nfinished=\n", JOB),
+        ("finished gives 'J [finished]' whatever the stage", "stage=build\nfinished=gate-answered\n", f"{JOB} [finished]"),
+        ("finished with no stage gives 'J [finished]'", "stage=\nfinished=stop-failed\n", f"{JOB} [finished]"),
+        ("a waiting page changes nothing", "stage=gate\nwaiting=review/03-gate.html\nwaiting_since=2026-12-17 10:00\n",
+         f"{JOB} [gate]"),
+        ("a waiting page with no stage still gives the bare job id", "waiting=review/01.html\n", JOB),
+        ("unknown keys and lines without '=' are ignored, and the last stage wins",
+         "colour=red\nnonsense\nstage=spec\n=x\nstage=design\n", f"{JOB} [design]"),
+        ("a stage is shown verbatim, spaces, brackets, % and non-ASCII included",
+         "stage=a b [c] %d ; é\n", f"{JOB} [a b [c] %d ; é]"),
+        ("every # is doubled: 'a#b ##c' gives 'J [a##b ####c]'", "stage=a#b ##c\n", f"{JOB} [a##b ####c]"),
+        ("format and style text in a stage is only escaped", "stage=#{b} #(touch M) #W #[fg=red]\n",
+         f"{JOB} [##{{b}} ##(touch M) ##W ##[fg=red]]"),
+    ]
+    for name, text, expected in cases:
+        if text is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            state(text)
+        code, out, err = title(JOB)
+        report((code, out) == want(expected) and err == b"", f"foreman-title: {name}", f"{code} {out!r} {err!r}")
+
+    with open(path, "wb") as handle:
+        handle.write(b"stage=build\nfinished=\nstage=\xff\xfe bad\n")
+    code, out, err = title(JOB)
+    report((code, out) == want(f"{JOB} [build]") and err == b"",
+           "foreman-title: a line that is not UTF-8 is ignored, and the lines before it still count",
+           f"{code} {out!r} {err!r}")
+    if os.geteuid() != 0:  # root reads a file whatever its mode
+        state("stage=build\n")
+        os.chmod(path, 0)
+        code, out, err = title(JOB)
+        os.chmod(path, 0o644)
+        report((code, out) == want(JOB) and err == b"", "foreman-title: an unreadable foreman.state gives the bare job id",
+               f"{code} {out!r} {err!r}")
+    code, out, err = title("20261211-no-folder")
+    report((code, out) == want("20261211-no-folder") and err == b"",
+           "foreman-title: a missing job folder gives the bare job id and exits 0", f"{code} {out!r} {err!r}")
+
+    for args, name in [(["../x"], "a path"), ([".."], "'..'"), ([""], "an empty string"), (["a/b"], "a slash"),
+                       (["a..b"], "'..' inside"), (["--format"], "a flag"), ([], "no argument"),
+                       ([JOB, JOB], "two arguments")]:
+        code, out, err = title(*args)
+        report(code != 0 and out == b"" and b"usage" in err, f"foreman-title: {name} is not a job id: nothing on stdout, "
+               "a non-zero exit", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-title runs no other program (no tmux, claude, git, notify-send or curl)", recorded)
+    leftovers = sorted(os.listdir(os.path.join(f.root, "jobs", JOB)))
+    report(leftovers == ["foreman.state", "job.md"], "foreman-title writes no file", str(leftovers))
+
+
+def title_source(factory_root, job=JOB):
+    """S, the #() that runs the factory's title command: its root quoted for /bin/sh."""
+    script = os.path.join(factory_root, "bin", "foreman-title").replace("'", "'\\''")
+    return f"#('{script}' {job} 2>/dev/null)"
+
+
+def title_expression(factory_root, job=JOB):
+    """T, the never-blank title that stands where the window name stood."""
+    s = title_source(factory_root, job)
+    return "#{?" + s + "," + s + "," + job + "}"
+
+
+def default_entry(title):
+    return "#I:" + title + "#{?window_flags,#{window_flags}, }"
+
+
+def test_window_format(base):
+    """bin/foreman-window-format, called directly: the splice of the title into a global format."""
+    f = Factory(os.path.join(base, "it's a root"))
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(f.base, "tools"))
+    script = os.path.join(f.root, "bin", "foreman-window-format")
+
+    def splice(*args):
+        done = subprocess.run([script, *args], cwd=base, env=env, capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    t = title_expression(f.root)
+    d = default_entry(t)
+    cases = [
+        ("#W is replaced", "#W", t),
+        ("#{window_name} is replaced", "#{window_name}", t),
+        ("##W is the literal text #W, not a reference", "##W #W", "##W " + t),
+        ("##{window_name} is literal, not a reference", "##{window_name} #{window_name}", "##{window_name} " + t),
+        ("###W is a literal # followed by a reference", "###W", "##" + t),
+        ("a format whose only mention is ##W has no reference: the default entry", "##W", d),
+        ("every reference is replaced, one inside a conditional branch included",
+         "#[fg=red]#I:#W#{?window_active,(#{window_name}),-}#[default]",
+         "#[fg=red]#I:" + t + "#{?window_active,(" + t + "),-}#[default]"),
+        ("a reference inside a comparison is replaced", "#{?#{==:#{window_name},x},yes,no} #W",
+         "#{?#{==:" + t + ",x},yes,no} " + t),
+        ("a nested reference inside a modifier is replaced", "#{=10:#{window_name}}", "#{=10:" + t + "}"),
+        ("a modified form alone (#{=10:window_name}) is no reference: the default entry", "#{=10:window_name}", d),
+        ("an empty format gives the default entry", "", d),
+        ("the developer's own #() commands, styles and other variables are copied as they are",
+         "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H #W ,}", "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H "
+         + t + " ,}"),
+        ("a result ending in ; gets a \\ before it", "#W;", t + "\\;"),
+        ("a ; elsewhere is copied as it is", "a;#W;b", "a;" + t + ";b"),
+    ]
+    for name, value, expected in cases:
+        code, out, err = splice(JOB, value)
+        report((code, out) == (0, expected.encode()) and err == b"", f"foreman-window-format: {name}",
+               f"{code} {out!r} {err!r} want {expected!r}")
+    code, out, err = splice(JOB.encode(), b"\xff#[fg=red]\xfe#W\x80")
+    report((code, out) == (0, b"\xff#[fg=red]\xfe" + t.encode() + b"\x80"),
+           "foreman-window-format: bytes that are not UTF-8 are copied byte for byte", f"{code} {out!r} {err!r}")
+
+    # The title source, run the way the tmux server runs #(): through /bin/sh, from a root with a space and a '.
+    write(os.path.join(f.root, "jobs", JOB, "foreman.state"), "stage=build\n")
+    code, out, _ = splice(JOB, "#W")
+    source = out.decode()[len("#{?"):].split(",", 1)[0]
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(source == title_source(f.root) and sh.returncode == 0 and sh.stdout == f"{JOB} [build]\n",
+           "foreman-window-format: the title source quotes a root holding a space and a ' for /bin/sh",
+           f"{source!r} {sh.returncode} {sh.stdout!r} {sh.stderr!r}")
+    os.remove(os.path.join(f.root, "bin", "foreman-title"))
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(sh.stdout == "" and sh.stderr == "",
+           "with bin/foreman-title missing the title source prints nothing (the title falls back to the job id)",
+           f"{sh.stdout!r} {sh.stderr!r}")
+
+    for args, name in [([JOB], "one argument"), ([JOB, "#W", "x"], "three arguments"), (["../x", "#W"], "a path"),
+                       (["", "#W"], "an empty job id"), (["a..b", "#W"], "'..' in the job id")]:
+        code, out, err = splice(*args)
+        report(code == 2 and out == b"" and b"usage" in err,
+               f"foreman-window-format: {name} is refused with nothing on stdout", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-window-format runs no other program", recorded)
+
+
+FORMATS = ("window-status-format", "window-status-current-format")
+THEME = {"window-status-format": "#[fg=blue]<#I:#W#F>", "window-status-current-format": "#[fg=red]{#I:#{window_name}#F};"}
+LATER = {"window-status-format": "#[fg=green]#W", "window-status-current-format": "#[fg=yellow]#W"}
+
+
+def themed(f, theme):
+    """The two formats start-foreman must give J's window for the global theme: the title where the name stood."""
+    t = title_expression(f.root)
+    return {opt: theme[opt].replace("#{window_name}", t).replace("#W", t) for opt in FORMATS}
+
+
+def test_window_setup(base):
+    """start-foreman sets up the window before the foreman's command starts: job, rename locks and the theme."""
+    def check(f, mode, want, name):
+        windows = job_windows(f)
+        at = windows[-1].get("options_at_respawn", {}) if windows else {}
+        report(at.get("@factory_job") == JOB and at.get("automatic-rename") == "off" and at.get("allow-rename") == "off"
+               and at.get("remain-on-exit") == "on",
+               f"{mode}: the job, both rename locks and remain-on-exit are set before the respawn", str(at))
+        report({opt: at.get(opt) for opt in FORMATS} == want, f"{mode}: both window-list formats are {name}",
+               f"{ {opt: at.get(opt) for opt in FORMATS} } want {want}")
+
+    def calls(f):
+        return [json.loads(l) for l in open(os.path.join(f.out, "tmux-calls"))]
+
+    f = Factory(os.path.join(base, "start"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME)})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0, "start-foreman starts with a theme set", done.stderr)
+    check(f, "start", themed(f, THEME), "the global ones with the title for the name (a trailing ; kept)")
+    report(f.tmux().get("global") == THEME, "the global formats are unchanged", str(f.tmux().get("global")))
+    writes = [c for c in calls(f) if c[0] == "set-option"]
+    report(writes and all(c[1:3] == ["-w", "-t"] and c[3].startswith("@") for c in writes),
+           "every option written is a window option on a window id: no global or session option", str(writes))
+    reads = [c for c in calls(f) if c[0] == "show-options"]
+    report(sorted(c[-1] for c in reads) == sorted(FORMATS) and all(c[1] == "-gwv" for c in reads),
+           "the two global formats are only read", str(reads))
+    record = session_of(f)
+    report(record.get("window") == f"factory:{JOB}" and record.get("name") == JOB and record.get("mode") == "start"
+           and re.fullmatch(UUID, record.get("session_id", "")) and re.fullmatch(STAMP, record.get("started", "")),
+           "foreman.session still records window=factory:J, the session id, name=J, the start time and the mode",
+           str(record))
+    report([w["name"] for w in f.tmux()["windows"]] == [JOB], "the window's name stays the job id",
+           str(f.tmux()["windows"]))
+
+    # A later theme change: the open window keeps its formats, a window opened afterwards takes the new ones.
+    state = f.tmux()
+    state["global"] = dict(LATER)
+    state["windows"].append({"id": "@50", "session": "factory", "name": "dispatcher", "dead": 0, "options": {}})
+    f.set_tmux(state)
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    done = f.run("start-foreman", PREFIXED)
+    windows = {w["name"]: w for w in f.tmux()["windows"]}
+    report({opt: windows[JOB]["options"].get(opt) for opt in FORMATS} == themed(f, THEME),
+           "an open foreman window keeps the formats it was opened with after a theme change", str(windows[JOB]))
+    later = {opt: windows.get(PREFIXED, {}).get("options", {}).get(opt) for opt in FORMATS}
+    want = {opt: LATER[opt].replace("#W", title_expression(f.root, PREFIXED)) for opt in FORMATS}
+    report(done.returncode == 0 and later == want, "a foreman window opened after the change takes the new theme",
+           f"{done.stderr} {later}")
+    report(windows["dispatcher"]["options"] == {}, "another window's options are left alone", str(windows["dispatcher"]))
+
+    for option in ("--resume", "--restart"):
+        f, _ = started(os.path.join(base, option.strip("-")))
+        state = f.tmux()
+        state["windows"][0]["dead"] = 1
+        state["global"] = dict(THEME)
+        f.set_tmux(state)
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode == 0 and len(job_windows(f)) == 1, f"{option} starts a new window", done.stderr)
+        check(f, option, themed(f, THEME), "built from the global theme as it is at the recovery")
+        report(f.tmux().get("global") == THEME, f"{option}: the global formats are unchanged", str(f.tmux().get("global")))
+        report(session_of(f).get("mode") == option.strip("-"), f"{option}: foreman.session records the mode",
+               str(session_of(f)))
+
+    f = Factory(os.path.join(base, "default"))
+    f.set_tmux({"sessions": [], "windows": []})
+    done = f.run("start-foreman", JOB)
+    t = title_expression(f.root)
+    check(f, "no theme", {opt: default_entry(t) for opt in FORMATS}, "tmux's default entry with the title")
+
+    f = Factory(os.path.join(base, "unreadable"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME), "global_unreadable": True})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0 and len(f.claude_runs()) == 1, "global formats that cannot be read do not stop the start",
+           done.stderr)
+    check(f, "unreadable theme", {opt: default_entry(title_expression(f.root)) for opt in FORMATS},
+          "tmux's default entry with the title")
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -471,7 +847,9 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
-                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled)]:
+                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
+                       ("identity", test_identity), ("title", test_title), ("window-format", test_window_format),
+                       ("setup", test_window_setup)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)

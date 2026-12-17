@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Test bin/foreman-title, the title command the tmux server runs on each status refresh, at its command line.
+usage: foreman-title-test        exit 1 if any case fails
+
+Each case copies bin/ into a throwaway factory root with a job folder and runs the copy of bin/foreman-title from an
+unrelated folder. Stubs first on PATH (tmux, claude, git, gh, notify-send and network tools) record any call; the rest
+of PATH holds only basic tools, so no real tmux, Claude session, notification or network is reached, and the caller's
+TMUX and TMUX_PANE are dropped. Writes only to a temporary directory. Case names carry the spec's acceptance criterion
+numbers as [n]."""
+import os, shutil, stat, subprocess, sys, tempfile, traceback
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+JOB = "20261217-merge-gate-cleanup"  # the spec's example job id
+STUBBED = ("tmux", "claude", "git", "gh", "notify-send", "osascript", "curl", "wget", "nc", "ssh", "open")
+TOOLS = ("bash", "sh", "env", "cat", "sed", "grep", "head", "tail", "tr", "cut", "awk", "dirname", "basename",
+         "readlink", "realpath", "pwd", "printf", "test", "true", "false", "ls")
+STUB = "#!/bin/sh\nprintf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> \"$TITLE_TEST_CALLS\"\nexit 1\n"
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({str(detail)[:600]})"))
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+class Root:
+    """A throwaway factory root with a copy of bin/ and the job folder jobs/<JOB>/."""
+
+    def __init__(self, base):
+        self.base = base
+        self.root = os.path.join(base, "factory")
+        self.elsewhere = os.path.join(base, "elsewhere")
+        self.home = os.path.join(base, "home")
+        self.tmp = os.path.join(base, "tmp")
+        for path in (self.elsewhere, self.home, self.tmp, os.path.join(self.root, "jobs")):
+            os.makedirs(path, exist_ok=True)
+        shutil.copytree(os.path.join(root, "bin"), os.path.join(self.root, "bin"),
+                        ignore=shutil.ignore_patterns("__pycache__", "*-test", "*-test.py"))
+        self.calls = os.path.join(base, "calls")
+        stubs = os.path.join(base, "stubs")
+        for name in STUBBED:
+            write(os.path.join(stubs, name), STUB, 0o755)
+        tools = os.path.join(base, "tools")
+        os.makedirs(tools)
+        os.symlink(os.path.realpath(sys.executable), os.path.join(tools, "python3"))
+        for tool in TOOLS:
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(tools, tool))
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
+        self.env.update(PATH=stubs + os.pathsep + tools, HOME=self.home, TMPDIR=self.tmp, TITLE_TEST_CALLS=self.calls,
+                        XDG_DATA_HOME=os.path.join(self.home, "xdg"), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        self.job(JOB)
+
+    def job(self, job):
+        write(self.path(job, "job.md"), f"# Job: {job}\n\n- **Type:** feature\n- **Status:** build\n\n## Log\n")
+
+    def path(self, *parts):
+        return os.path.join(self.root, "jobs", *parts)
+
+    def state(self, text, job=JOB):
+        write(self.path(job, "foreman.state"), text)
+
+    def title(self, job=JOB, cwd=None):
+        try:
+            return subprocess.run([os.path.join(self.root, "bin", "foreman-title"), job], cwd=cwd or self.elsewhere,
+                                  env=self.env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                  timeout=60)
+        except (OSError, subprocess.SubprocessError) as error:
+            return subprocess.CompletedProcess(["foreman-title", job], 127, "", f"could not run bin/foreman-title: {error}")
+
+    def recorded_calls(self):
+        try:
+            with open(self.calls, encoding="utf-8") as handle:
+                return handle.read().splitlines()
+        except OSError:
+            return []
+
+
+def state_file(stage="", waiting="", waiting_since="", finished=""):
+    """A foreman.state as bin/foreman-state writes it."""
+    return f"stage={stage}\nwaiting={waiting}\nwaiting_since={waiting_since}\nfinished={finished}\n"
+
+
+def prints(r, done, want, name):
+    """The title command printed exactly one line, `want`, and exited 0."""
+    report(done.returncode == 0 and done.stdout in (want + "\n", want),
+           name, f"exit {done.returncode}, stdout {done.stdout!r}, stderr {done.stderr.strip()!r}")
+
+
+def tree(path):
+    """Every file and folder under path, with its size and modification time."""
+    found = {}
+    for here, dirs, files in os.walk(path):
+        for name in dirs + files:
+            full = os.path.join(here, name)
+            info = os.lstat(full)
+            found[os.path.relpath(full, path)] = (info.st_size, info.st_mtime_ns)
+    return found
+
+
+def test_title_lines(base):
+    """[25] with [1] to [4]: the line printed, every # doubled."""
+    r = Root(base)
+    cases = [
+        (state_file(stage="design"), f"{JOB} [design]", "[25][1] stage design: exactly 'J [design]'"),
+        (state_file(stage="x; y % [z] é"), f"{JOB} [x; y % [z] é]", "[25][1] a stage with no #: the line is the "
+         "title verbatim (spaces, ;, %, brackets, non-ASCII)"),
+        (state_file(stage="a#b ##c"), f"{JOB} [a##b ####c]", "[25] the spec's example: stage 'a#b ##c' prints "
+         "'J [a##b ####c]'"),
+        (state_file(stage="a #{b} #(touch M) #W %d [e] #[fg=red] é"),
+         f"{JOB} [a ##{{b}} ##(touch M) ##W %d [e] ##[fg=red] é]", "[25][27] criterion 24's first stage, # doubled"),
+        (state_file(stage="p ## q ##[fg=blue] r"), f"{JOB} [p #### q ####[fg=blue] r]",
+         "[25][27] criterion 24's second stage, every # doubled"),
+        (state_file(stage="long-" * 100 + "end"), f"{JOB} [{'long-' * 100}end]", "[25] edge: a long stage in full"),
+        (state_file(), JOB, "[25][2] an empty stage: exactly J, no empty brackets"),
+        (state_file(stage="gate", waiting="review/03-gate.html", waiting_since="2026-12-17 10:00"), f"{JOB} [gate]",
+         "[25][3] a waiting page: the same title as without one"),
+        (state_file(waiting="review/03-gate.html", waiting_since="2026-12-17 10:00"), JOB,
+         "[25][3] a waiting page with an empty stage: J"),
+        (state_file(stage="docs", finished="gate-answered"), f"{JOB} [finished]",
+         "[25][4] finished set: 'J [finished]', whatever the stage"),
+        (state_file(finished="escalated-stopped"), f"{JOB} [finished]", "[25][4] finished set with an empty stage"),
+        (state_file(stage="a#b", finished="x#y"), f"{JOB} [finished]", "[25][4] finished set, stage with #"),
+        ("stage=build\ncolour=red\na line without an equals sign\n", f"{JOB} [build]",
+         "[25][13] unknown keys and lines without '=' are ignored, as foreman-state ignores them"),
+        ("stage=spec\nstage=build\n", f"{JOB} [build]", "[25][13] a key given twice: the last one counts"),
+        ("nothing here\nalso=not a key\n", JOB, "[25][13] no key can be read: J"),
+        ("", JOB, "[25][13] an empty foreman state: J"),
+    ]
+    for text, want, name in cases:
+        r.state(text)
+        prints(r, r.title(), want, name)
+    r.job("20261217-a.b_c-1")
+    r.state(state_file(stage="build"), job="20261217-a.b_c-1")
+    prints(r, r.title("20261217-a.b_c-1"), "20261217-a.b_c-1 [build]", "[25] a job id with '.', '_' and '-'")
+    report(r.recorded_calls() == [], "[25] it runs no other program: no tmux, claude, git, notification or network call",
+           r.recorded_calls())
+
+
+def test_missing_and_unreadable(base):
+    """[25][2][13] It exits 0 with the bare id when the job folder or foreman state is missing or unreadable."""
+    r = Root(base)
+    prints(r, r.title(), JOB, "[25][2] no foreman state: J, exit 0")
+    prints(r, r.title("20261217-no-folder"), "20261217-no-folder", "[25][2] no job folder: J, exit 0")
+    os.mkdir(r.path(JOB, "foreman.state"))
+    prints(r, r.title(), JOB, "[25][13] a foreman state that cannot be read (a folder): J, exit 0, no error shown")
+    os.rmdir(r.path(JOB, "foreman.state"))
+    if is_root():
+        print("SKIP [13] unreadable by permission: running as root, so permissions do not refuse reading")
+        return
+    r.state(state_file(stage="build"))
+    os.chmod(r.path(JOB, "foreman.state"), 0)
+    try:
+        prints(r, r.title(), JOB, "[25][13] a foreman state whose permissions refuse reading: J, exit 0")
+    finally:
+        os.chmod(r.path(JOB, "foreman.state"), 0o644)
+    os.chmod(r.path(JOB), 0)
+    try:
+        prints(r, r.title(), JOB, "[25] a job folder whose permissions refuse reading: J, exit 0")
+    finally:
+        os.chmod(r.path(JOB), 0o755)
+    report(r.recorded_calls() == [], "[25] no other program is run in any of these cases", r.recorded_calls())
+
+
+def test_reads_and_writes(base):
+    """[25] It reads nothing outside J's job folder and writes no file."""
+    r = Root(base)
+    r.state(state_file(stage="build"))
+    r.job(JOB + "-two")
+    r.state(state_file(stage="decoy"), job=JOB + "-two")
+    write(os.path.join(r.root, "foreman.state"), state_file(stage="decoy"))
+    write(os.path.join(r.root, "jobs", "foreman.state"), state_file(stage="decoy"))
+    before = tree(base)
+    done = r.title()
+    after = tree(base)
+    prints(r, done, f"{JOB} [build]", "[25] other jobs' and other folders' foreman states do not change J's title")
+    report(after == before, "[25] it writes no file (factory root, home, TMPDIR and working folder unchanged)",
+           sorted(set(after.items()) ^ set(before.items()))[:5])
+    if is_root():
+        print("SKIP [25] reads nothing outside the job folder: running as root, so permissions do not refuse reading")
+        return
+    # Everything it should not need is made unreadable: another job's folder, and the home and the working folder
+    # (those two can still be entered, as a process needs its working folder, but not listed or read).
+    locked = [(r.path(JOB + "-two"), 0), (r.home, 0o111), (r.elsewhere, 0o111)]
+    for path, mode in locked:
+        os.chmod(path, mode)
+    try:
+        done = r.title()
+    finally:
+        for path, _ in locked:
+            os.chmod(path, 0o755)
+    prints(r, done, f"{JOB} [build]", "[25] it needs nothing outside J's job folder: other job folders, the home "
+           "and the working folder unreadable")
+
+
+def test_not_a_job_id(base):
+    """[26] Given something that is not a job id it prints nothing, exits non-zero and reads no file."""
+    r = Root(base)
+    # Decoys where a path argument would lead, each with a stage that must never show.
+    for folder in (r.root, os.path.join(r.root, "x"), os.path.join(base, "abs"), r.path(".hidden"),
+                   r.path("-dash")):
+        write(os.path.join(folder, "job.md"), "# decoy\n")
+        write(os.path.join(folder, "foreman.state"), state_file(stage="leak"))
+    for arg, name in (("", "an empty string"), ("..", "'..'"), ("../x", "a path out of jobs/ ('../x')"),
+                      (f"{JOB}/..", "a job id with a path after it"), ("a/b", "a path with a slash"),
+                      (os.path.join(base, "abs"), "an absolute path"), (".hidden", "a name starting with '.'"),
+                      ("-dash", "a name starting with '-'"), ("x..y", "a name holding '..'"),
+                      ("a\nb", "a name with a line break")):
+        done = r.title(arg)
+        report(done.returncode != 0 and done.stdout == "",
+               f"[26] {name}: prints nothing on stdout and exits non-zero",
+               f"exit {done.returncode}, stdout {done.stdout!r}")
+    report(r.recorded_calls() == [], "[26] no other program is run for a bad argument", r.recorded_calls())
+
+
+def test_isolation(base):
+    """[31] (automated part) the title command runs with stubs first on PATH and no tmux client."""
+    r = Root(base)
+    stub = shutil.which("tmux", path=r.env["PATH"])
+    report(stub == os.path.join(base, "stubs", "tmux") and "TMUX" not in r.env and "TMUX_PANE" not in r.env,
+           "[31] the title command runs with the tmux stub first on PATH and no tmux client in its environment", stub)
+
+
+def restore_permissions(path):
+    for here, dirs, files in os.walk(path):
+        for name in dirs + files:
+            full = os.path.join(here, name)
+            if not os.path.islink(full):
+                os.chmod(full, stat.S_IRWXU)
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-title-test-"))
+try:
+    for test in (test_isolation, test_title_lines, test_missing_and_unreadable, test_reads_and_writes,
+                 test_not_a_job_id):
+        try:
+            test(os.path.join(base, test.__name__))
+        except Exception as error:  # a crash is a failed case, not the end of the run
+            report(False, f"{test.__name__} runs", "".join(traceback.format_exception(type(error), error,
+                                                                                      error.__traceback__)))
+finally:
+    restore_permissions(base)
+    shutil.rmtree(base, ignore_errors=True)
+print(f"foreman-title-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

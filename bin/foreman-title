@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Print a foreman window's title: the job id and the running stage recorded in jobs/<job-id>/foreman.state.
+usage: foreman-title <job-id>
+
+The tmux server runs it on each status refresh, from the window-list formats bin/start-foreman gives each foreman
+window (built by bin/foreman-window-format). No agent or developer needs to run it. It prints one line:
+  <job-id> [finished]   when finished is set (whatever the stage)
+  <job-id> [<stage>]    when a stage is set
+  <job-id>              otherwise, including when the job folder or foreman.state is missing or unreadable
+with every # doubled (tmux's escape for a literal #), so the status bar shows the title verbatim and never treats
+stage text as a format, a style or a command. The waiting page is not shown. foreman.state is read the way
+bin/foreman-state reads it: key=value lines, other lines (and lines that are not UTF-8) ignored, the last one wins.
+A read that fails part way keeps what was read before it. Reads nothing else, writes nothing, runs no other
+program and exits 0, except when the argument is not a job id: then it prints the usage on stderr and nothing on
+stdout, opens no file, and exits 2."""
+import os, re, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def title(job_id):
+    stage = finished = ""
+    try:
+        with open(os.path.join(root, "jobs", job_id, "foreman.state"), "rb") as handle:
+            for raw in handle:
+                try:
+                    line = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue  # a line that is not UTF-8 is ignored; the others still count
+                key, sep, value = line.rstrip("\n").partition("=")
+                if sep and key == "stage":
+                    stage = value
+                elif sep and key == "finished":
+                    finished = value
+    except (OSError, ValueError):
+        pass  # what was read before the failure still counts; nothing read gives the bare job id
+    if finished:
+        return f"{job_id} [finished]"
+    return f"{job_id} [{stage}]" if stage else job_id
+
+
+def main(argv):
+    if len(argv) != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", argv[0]) or ".." in argv[0]:
+        print("usage: foreman-title <job-id>", file=sys.stderr)
+        return 2
+    job_id = argv[0]
+    try:
+        text = title(job_id)
+    except Exception:  # never an error message in the status bar
+        text = job_id
+    sys.stdout.buffer.write((text.replace("#", "##") + "\n").encode("utf-8", "surrogateescape"))
+    sys.stdout.flush()
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
