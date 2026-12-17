@@ -34,6 +34,14 @@ path = os.path.join(out, "tmux-state.json")
 state = json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
 with open(os.path.join(out, "tmux-calls"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
+# A failing tmux: tmux-fail.json maps a command (or "*" for any) to [exit code, stderr].
+fail_path = os.path.join(out, "tmux-fail.json")
+if os.path.exists(fail_path):
+    fails = json.load(open(fail_path))
+    hit = fails.get(sys.argv[1] if len(sys.argv) > 1 else "") or fails.get("*")
+    if hit:
+        sys.stderr.write(hit[1])
+        sys.exit(hit[0])
 args = sys.argv[1:]
 verb, rest = args[0], args[1:]
 VALUED = {"-s", "-n", "-t", "-c", "-F", "-e"}
@@ -183,6 +191,10 @@ class Factory:
 
     def set_tmux(self, state):
         json.dump(state, open(os.path.join(self.out, "tmux-state.json"), "w"))
+
+    def fail_tmux(self, fails):
+        """fails: {tmux command or "*": (exit code, stderr)}; {} makes tmux work again."""
+        json.dump(fails, open(os.path.join(self.out, "tmux-fail.json"), "w"))
 
 
 def state_of(factory, job=JOB):
@@ -442,6 +454,88 @@ def test_restart_stalled(base):
            "after close-foreman, --restart starts a fresh foreman in one live window", f"{done.stderr} {windows}")
 
 
+# bin/close-foreman when tmux can't be read (job 20261218-part-b-developer-built, AC B8-B12; names carry [Bn]).
+# A timeout case is not tested (B12: it would add the full timeout to the suite).
+SANDBOX_ERROR = "error connecting to /private/tmp/tmux-501/default (Operation not permitted)"
+CLOSED_0 = f"close-foreman: {JOB}: closed 0 window(s)"
+NO_SESSION = [("can't find session", "can't find session: factory\n"),
+              ("no server running", "no server running on /private/tmp/tmux-501/default\n")]
+OTHER_FAILURES = [("the sandbox's 'Operation not permitted'", 1, SANDBOX_ERROR + "\n", SANDBOX_ERROR),
+                  ("another message on several lines", 1, "lost server\nmore text\n", "lost server"),
+                  ("non-zero exit with empty stderr", 4, "", "tmux exited 4 with no message")]
+
+
+def job_windows(f):
+    return [w["name"] for w in f.tmux()["windows"]]
+
+
+def test_close_unreadable(base):
+    n = iter(range(100))
+    for label, message in NO_SESSION:
+        f, _ = started(os.path.join(base, f"c{next(n)}"))
+        f.fail_tmux({"has-session": (1, message)})
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+               f"[B8] session check fails with '{label}': 'closed 0 window(s)', exit 0",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+        f.fail_tmux({"list-windows": (1, message)})
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+               f"[B10] session check succeeds, then the window listing says '{label}': 'closed 0 window(s)', exit 0",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+    g = Factory(os.path.join(base, f"c{next(n)}"))  # no session factory at all: the stub's own message
+    done = g.run("close-foreman", JOB)
+    report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+           "[B8] no session 'factory' (stub's real message): 'closed 0 window(s)', exit 0",
+           f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+
+    for verb in ("has-session", "list-windows"):
+        for label, code, message, detail in OTHER_FAILURES:
+            f, _ = started(os.path.join(base, f"c{next(n)}"))
+            f.fail_tmux({verb: (code, message)})
+            done = f.run("close-foreman", JOB)
+            name = f"[B9] {verb} fails with {label}"
+            report(done.returncode == 1, f"{name}: exit 1", f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+            want = f"close-foreman: {JOB}: can't read tmux windows: {detail}"
+            report(want in done.stderr.splitlines(), f"{name}: stderr is '{want}'", repr(done.stderr))
+            report("closed" not in done.stdout + done.stderr, f"{name}: no 'closed N window(s)' line", done.stdout)
+            f.fail_tmux({})
+            report(job_windows(f) == [JOB], f"{name}: no window is closed", str(f.tmux()["windows"]))
+
+    f = Factory(os.path.join(base, f"c{next(n)}"), stubs=("claude", "notify-send"))  # tmux can't be run
+    done = f.run("close-foreman", JOB)
+    prefix = f"close-foreman: {JOB}: can't read tmux windows: "
+    report(done.returncode == 1, "[B9] tmux not on PATH: exit 1", f"exit {done.returncode}: {done.stderr!r}")
+    report(any(l.startswith(prefix) and l[len(prefix):].strip() for l in done.stderr.splitlines()),
+           f"[B9] tmux not on PATH: stderr is '{prefix}<detail>'", repr(done.stderr))
+    report("closed" not in done.stdout, "[B9] tmux not on PATH: no 'closed N window(s)' line", done.stdout)
+
+    f, _ = started(os.path.join(base, f"c{next(n)}"))
+    f.fail_tmux({"*": (1, SANDBOX_ERROR + "\n")})
+    for label, args in (("no job id", []), ("two job ids", [JOB, PREFIXED]), ("a job id with a path in it", ["../x"]),
+                        ("an empty job id", [""])):
+        done = f.run("close-foreman", *args)
+        report(done.returncode == 1, f"[B11] usage or bad id ({label}) exits 1, even with tmux failing",
+               f"exit {done.returncode}: {done.stderr!r}")
+    f.fail_tmux({})
+    report(job_windows(f) == [JOB], "[B11] usage errors close no window", str(f.tmux()["windows"]))
+
+
+def test_close_exact_after_change(base):
+    """B11: with tmux readable, close-foreman still closes only the window named exactly by the job id."""
+    f, _ = started(base)
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    f.run("start-foreman", PREFIXED)
+    done = f.run("close-foreman", JOB[:-2])
+    report(done.returncode == 0 and job_windows(f) == [JOB, PREFIXED],
+           "[B11] a prefix of a job id closes nothing and succeeds", f"{done.stderr} {job_windows(f)}")
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and done.stdout.splitlines() == [f"close-foreman: {JOB}: closed 1 window(s)"]
+           and job_windows(f) == [PREFIXED],
+           "[B11] the job's own window is closed ('closed 1 window(s)'), not the one it is a prefix of",
+           f"{done.stdout!r} {job_windows(f)}")
+
+
 def test_notification_hook():
     settings = json.load(open(os.path.join(root, "claude-config", "factory-settings.json")))
     entries = settings.get("hooks", {}).get("Notification", [])
@@ -473,7 +567,8 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
-                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled)]:
+                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
+                       ("close-unreadable", test_close_unreadable), ("close-exact", test_close_exact_after_change)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)
