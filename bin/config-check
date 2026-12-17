@@ -9,7 +9,8 @@ do not exist, hook scripts that are missing, a settings.json that is not plain (
 and expected job output files that no instruction produces. It also keeps the PR-title rule (kind pr-title):
 pr-shepherd never mentions a "request line" and its Output block keeps a `Title:` line, and the foreman's
 **Brief for pr-shepherd:** bullet names the PR title. The foreman's frontmatter must run message-guard.sh on
-every SendMessage (kind message-guard). Read-only: it writes nothing and runs nothing.
+every SendMessage (kind message-guard), and foreman.md must keep the exact nudge text message-guard.sh allows,
+job `<job-id>`: reread `foreman.state` (kind nudge-text). Read-only: it writes nothing and runs nothing.
 Prints a FAIL line per problem and exits non-zero if any, otherwise one OK line."""
 import ast, json, os, re, sys
 
@@ -534,6 +535,24 @@ def check_message_guard():
             fail(rel, 1, "message-guard", f"{name}'s frontmatter has no PreToolUse hook on SendMessage that runs {MESSAGE_GUARD}")
 
 
+# The one message message-guard.sh lets the foreman send, with the literal <job-id> where it puts FACTORY_JOB.
+# A feature job that changes the message message-guard allows changes this with it.
+NUDGE_TEXT = "job `<job-id>`: reread `foreman.state`"
+
+
+def check_nudge_text():
+    """foreman.md keeps the exact nudge text message-guard.sh allows (matched per line, case-sensitive), so an
+    edit to the prose fails here instead of making every nudge refused."""
+    text = read(FOREMAN)
+    if text is None:
+        fail(FOREMAN, 1, "nudge-text", f"cannot read foreman.md, so the nudge text cannot be checked: {NUDGE_TEXT}")
+        return
+    lines = text.splitlines()
+    if not any(NUDGE_TEXT in line for line in lines):
+        bullet = next((i for i, line in enumerate(lines, 1) if "**Nudging the dispatcher:**" in line), 1)
+        fail(FOREMAN, bullet, "nudge-text", f"foreman.md no longer contains the exact text message-guard.sh allows: {NUDGE_TEXT}")
+
+
 SHEPHERD = os.path.join(AGENTS, "pr-shepherd.md")
 SHEPHERD_BRIEF = "- **Brief for pr-shepherd:**"
 
@@ -590,6 +609,7 @@ def main():
     run("gate layout", check_gate_layout)
     run("pr title", check_pr_title)
     run("message guard", check_message_guard)
+    run("nudge text", check_nudge_text)
     counts["types"] = run("expected files", check_expected) or 0
     if fails:
         sys.exit(1)
