@@ -57,7 +57,10 @@ def save():
     json.dump(state, open(path, "w"))
 def open_window(session, name, cwd):
     # The window's first command is recorded, not run: start-foreman opens a placeholder, then respawns the window.
-    wid = "@%d" % (len(state["windows"]) + 1)
+    # Like tmux, a window id is never reused, even after its window is closed.
+    used = [int(w["id"][1:]) for w in state["windows"]] + [state.get("last_id", 0)]
+    state["last_id"] = max(used) + 1
+    wid = "@%d" % state["last_id"]
     state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {},
                              "first": command})
     save()
@@ -454,6 +457,94 @@ def test_close_and_prefix(base):
     report(done.returncode == 0, "close-foreman with no tmux session 'factory' succeeds", done.stderr)
 
 
+def job_windows(f, job=JOB):
+    """The windows of a job by its identity: its @factory_job option, else (an older window) its exact name."""
+    return [w for w in f.tmux()["windows"] if (w["options"].get("@factory_job") or w["name"]) == job]
+
+
+def test_identity(base):
+    """Windows are found by the job they carry, whatever their name, and older windows by their exact name."""
+    f, _ = started(os.path.join(base, "renamed"))
+    windows = f.tmux()["windows"]
+    report(len(windows) == 1 and windows[0]["options"].get("@factory_job") == JOB
+           and windows[0].get("options_at_respawn", {}).get("@factory_job") == JOB,
+           "start-foreman gives the window its job (@factory_job) before the foreman's command starts", str(windows))
+    state = f.tmux()
+    state["windows"][0]["name"] = "renamed by hand"
+    f.set_tmux(state)
+    for option in ("--resume", "--restart"):
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+               f"{option} is refused while a live window carrying the job has another name", done.stderr)
+    state = f.tmux()
+    state["windows"][0]["dead"] = 1
+    f.set_tmux(state)
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["dead"] for w in windows] == [0]
+           and len(job_windows(f)) == 1,
+           "--resume closes a dead window carrying the job under another name and opens one live window",
+           f"{done.stderr} {windows}")
+    state = f.tmux()
+    state["windows"][0]["name"] = f"{JOB} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes a window carrying the job whatever its name", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window opened by an earlier factory version: named by the job id, no @factory_job option.
+    f, _ = started(os.path.join(base, "older"))
+    older = {"id": "@9", "session": "factory", "name": JOB, "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older)]})
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+           "--resume is refused while an older live window named by the job id exists", done.stderr)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes an older window named by the job id", f"{done.stdout} {f.tmux()['windows']}")
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older, dead=1)]})
+    done = f.run("start-foreman", JOB, "--restart")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["id"] for w in windows] != ["@9"]
+           and len(job_windows(f)) == 1 and windows[0]["dead"] == 0,
+           "--restart closes a dead older window and opens one live window", f"{done.stderr} {windows}")
+
+    # J and J-two, both retitled: neither is ever taken for the other.
+    f, _ = started(os.path.join(base, "prefix"))
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    f.run("start-foreman", PREFIXED)
+    state = f.tmux()
+    for w in state["windows"]:
+        w["name"] = f"{w['options'].get('@factory_job')} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB[:-2])
+    report(done.returncode == 0 and len(f.tmux()["windows"]) == 2, "a prefix of a job id closes no retitled window",
+           f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and job_windows(f) == []
+           and len(job_windows(f, PREFIXED)) == 1,
+           "close-foreman J leaves J-two's retitled window open", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode == 0 and len(job_windows(f)) == 1 and len(job_windows(f, PREFIXED)) == 1,
+           "--resume of J is not blocked by J-two's live retitled window, and closes nothing of it",
+           f"{done.stderr} {f.tmux()['windows']}")
+    done = f.run("close-foreman", PREFIXED)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and len(job_windows(f)) == 1,
+           "close-foreman J-two leaves J's window open", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window the developer opened and titled like a job is not the job's window.
+    f, _ = started(os.path.join(base, "notes"))
+    notes = {"id": "@9", "session": "factory", "name": f"{JOB} [notes]", "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [notes]})
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 0 window(s)" in done.stdout and f.tmux()["windows"] == [notes],
+           "close-foreman leaves a developer window titled 'J [notes]'", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and notes in windows and len(job_windows(f)) == 1,
+           "--resume is not refused by a developer window titled 'J [notes]', and leaves it", f"{done.stderr} {windows}")
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -498,7 +589,8 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
-                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled)]:
+                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
+                       ("identity", test_identity)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)

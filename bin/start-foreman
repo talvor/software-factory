@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Start, or recover, the foreman of an open job in a window named by the job id in the tmux session `factory`
-# (created detached if missing). The job must already be open (bin/new-job or bin/improve start).
+# Start, or recover, the foreman of an open job in a window of the job (named by the job id, which it also carries
+# as its @factory_job option) in the tmux session `factory` (created detached if missing). The job must already be
+# open (bin/new-job or bin/improve start).
 #   bin/start-foreman <job-id>            a new foreman: fresh session id, first prompt "Run job <job-id>"
 #   bin/start-foreman <job-id> --resume   resume the session in foreman.session after its foreman stopped
 #   bin/start-foreman <job-id> --restart  a fresh session that continues after the last stage in the Log
@@ -65,13 +66,17 @@ case "$mode" in
 esac
 
 # Never two foremen on one job: refuse while a window of this job has a live process, and close dead ones.
+# A window's job is its @factory_job option, or for a window without one (opened by an earlier factory version)
+# its exact name; never a prefix. The `job=` marker keeps an empty option from being merged away by `read`, and
+# the name comes last. Keep in step with bin/close-foreman, and windows() in bin/jobs and bin/cleanup.
 if tmux has-session -t "=$session" 2>/dev/null; then
   dead=()
-  while IFS=$'\t' read -r id name pane_dead; do
-    [ "$name" = "$job" ] || continue
+  while IFS=$'\t' read -r id pane_dead tagged name; do
+    wjob="${tagged#job=}"; [ -n "$wjob" ] || wjob="$name"
+    [ "$wjob" = "$job" ] || continue
     [ "$pane_dead" = 1 ] || die "a foreman is still running in $window; type into it there, or stop it before recovering"
     dead+=("$id")
-  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{window_name}	#{pane_dead}')
+  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{pane_dead}	job=#{@factory_job}	#{window_name}')
   for id in "${dead[@]}"; do
     tmux kill-window -t "$id"
   done
@@ -106,6 +111,7 @@ else
   wid="$(tmux new-session -d -s "$session" -n "$job" -c "$here" -P -F '#{window_id}' -- "${placeholder[@]}")"
 fi
 tmux set-option -w -t "$wid" remain-on-exit on
+tmux set-option -w -t "$wid" @factory_job "$job"
 tmux respawn-window -k -t "$wid" -c "$here" -- "${cmd[@]}"
 
 printf 'window=%s\nsession_id=%s\nname=%s\nstarted=%s\nmode=%s\n' "$window" "$id" "$job" "$(date '+%Y-%m-%d %H:%M')" "$mode" \
