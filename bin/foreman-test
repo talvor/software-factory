@@ -545,6 +545,87 @@ def test_identity(base):
            "--resume is not refused by a developer window titled 'J [notes]', and leaves it", f"{done.stderr} {windows}")
 
 
+RECORDER = "#!/usr/bin/env bash\nprintf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> \"$FOREMAN_TEST/recorded\"\n"
+
+
+def test_title(base):
+    """bin/foreman-title, called directly: the title rule, the # escape, failures and bad arguments."""
+    f = Factory(base)
+    # Every program it could call records itself instead; the PATH has nothing else that could reach tmux.
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(base, "tools"), LC_ALL="C", LANG="C")
+    env.pop("PYTHONIOENCODING", None)
+
+    def title(*args):
+        done = subprocess.run([os.path.join(f.root, "bin", "foreman-title"), *args], cwd=base, env=env,
+                              capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def state(text):
+        write(os.path.join(f.root, "jobs", JOB, "foreman.state"), text)
+
+    want = lambda text: (0, (text + "\n").encode("utf-8"))
+    path = os.path.join(f.root, "jobs", JOB, "foreman.state")
+    cases = [
+        ("no foreman.state gives the bare job id", None, JOB),
+        ("a stage gives 'J [S]'", "stage=build\nwaiting=\nwaiting_since=\nfinished=\n", f"{JOB} [build]"),
+        ("an empty stage gives the bare job id, no empty brackets", "stage=\nwaiting=\nwaiting_since=\nfinished=\n", JOB),
+        ("finished gives 'J [finished]' whatever the stage", "stage=build\nfinished=gate-answered\n", f"{JOB} [finished]"),
+        ("finished with no stage gives 'J [finished]'", "stage=\nfinished=stop-failed\n", f"{JOB} [finished]"),
+        ("a waiting page changes nothing", "stage=gate\nwaiting=review/03-gate.html\nwaiting_since=2026-12-17 10:00\n",
+         f"{JOB} [gate]"),
+        ("a waiting page with no stage still gives the bare job id", "waiting=review/01.html\n", JOB),
+        ("unknown keys and lines without '=' are ignored, and the last stage wins",
+         "colour=red\nnonsense\nstage=spec\n=x\nstage=design\n", f"{JOB} [design]"),
+        ("a stage is shown verbatim, spaces, brackets, % and non-ASCII included",
+         "stage=a b [c] %d ; é\n", f"{JOB} [a b [c] %d ; é]"),
+        ("every # is doubled: 'a#b ##c' gives 'J [a##b ####c]'", "stage=a#b ##c\n", f"{JOB} [a##b ####c]"),
+        ("format and style text in a stage is only escaped", "stage=#{b} #(touch M) #W #[fg=red]\n",
+         f"{JOB} [##{{b}} ##(touch M) ##W ##[fg=red]]"),
+    ]
+    for name, text, expected in cases:
+        if text is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            state(text)
+        code, out, err = title(JOB)
+        report((code, out) == want(expected) and err == b"", f"foreman-title: {name}", f"{code} {out!r} {err!r}")
+
+    with open(path, "wb") as handle:
+        handle.write(b"stage=build\nfinished=\nstage=\xff\xfe bad\n")
+    code, out, err = title(JOB)
+    report((code, out) == want(f"{JOB} [build]") and err == b"",
+           "foreman-title: a line that is not UTF-8 is ignored, and the lines before it still count",
+           f"{code} {out!r} {err!r}")
+    if os.geteuid() != 0:  # root reads a file whatever its mode
+        state("stage=build\n")
+        os.chmod(path, 0)
+        code, out, err = title(JOB)
+        os.chmod(path, 0o644)
+        report((code, out) == want(JOB) and err == b"", "foreman-title: an unreadable foreman.state gives the bare job id",
+               f"{code} {out!r} {err!r}")
+    code, out, err = title("20261211-no-folder")
+    report((code, out) == want("20261211-no-folder") and err == b"",
+           "foreman-title: a missing job folder gives the bare job id and exits 0", f"{code} {out!r} {err!r}")
+
+    for args, name in [(["../x"], "a path"), ([".."], "'..'"), ([""], "an empty string"), (["a/b"], "a slash"),
+                       (["a..b"], "'..' inside"), (["--format"], "a flag"), ([], "no argument"),
+                       ([JOB, JOB], "two arguments")]:
+        code, out, err = title(*args)
+        report(code != 0 and out == b"" and b"usage" in err, f"foreman-title: {name} is not a job id: nothing on stdout, "
+               "a non-zero exit", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-title runs no other program (no tmux, claude, git, notify-send or curl)", recorded)
+    leftovers = sorted(os.listdir(os.path.join(f.root, "jobs", JOB)))
+    report(leftovers == ["foreman.state", "job.md"], "foreman-title writes no file", str(leftovers))
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -590,7 +671,7 @@ try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
                        ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
-                       ("identity", test_identity)]:
+                       ("identity", test_identity), ("title", test_title)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)
