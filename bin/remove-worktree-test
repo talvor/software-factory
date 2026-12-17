@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""Test bin/remove-worktree, which removes one merged feature or bug job's worktree and factory/<job-id> branch
+and leaves its job folder in place. Also the regression checks of bin/cleanup and bin/factory-check after it.
+usage: remove-worktree-test        exit 1 if any case fails
+
+Only the command line is used. Each case builds a throwaway factory root (a copy of the scripts in bin/, jobs/,
+metrics/, projects.tsv), throwaway git projects with real worktrees and branches, local or missing remotes and
+a stub tmux first on PATH, and runs the copy from an unrelated directory. No real tmux, install directory,
+project or remote is touched; everything is written under temporary directories.
+Case names carry the spec's acceptance criterion number as [n] (job 20261217-merge-gate-cleanup, part A),
+or [edge] for one of its edge cases. Exit statuses follow the spec's public interface: 0 removed, nothing left
+or kept on purpose; 1 a removal step failed; 2 usage error or refused."""
+import hashlib, os, re, shutil, stat, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+failed = 0
+REFUSED_STATUSES = ["awaiting-human-merge", "done", "applied", "abandoned", "discarded", "escalated", "queued",
+                    "build", "merged-ish"]
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({str(detail)[:1500]})"))
+
+
+def check(name, ok, detail=""):
+    report(bool(ok), name, detail)
+
+
+TMUX_STUB = r'''#!/usr/bin/env python3
+# Stub tmux. State file $STUB_TMUX_STATE: one window per line "id<TAB>name<TAB>command"; command "dead" is a window
+# whose pane has exited (pane_dead=1), any other is a live process. No file = no session `factory`.
+import os, sys
+state, args = os.environ["STUB_TMUX_STATE"], sys.argv[1:]
+with open(os.environ["STUB_TMUX_CALLS"], "a") as log:
+    log.write("\t".join(args) + "\n")
+if not os.path.exists(state):
+    sys.exit(1)
+rows = [l.rstrip("\n").split("\t") for l in open(state) if l.strip()]
+def opt(flag):
+    return args[args.index(flag) + 1] if flag in args else None
+def render(fmt, row):
+    return (fmt.replace("#{window_id}", row[0]).replace("#{window_name}", row[1])
+            .replace("#{pane_current_command}", row[2]).replace("#{window_active}", "0")
+            .replace("#{pane_dead}", "1" if row[2] == "dead" else "0")
+            .replace("#{pane_pid}", "0").replace("#{session_name}", "factory"))
+cmd = args[0] if args else ""
+if cmd == "has-session":
+    sys.exit(0)
+elif cmd in ("list-windows", "list-panes"):
+    target = opt("-t")
+    for row in rows:
+        if target and target.startswith("@") and target != row[0]:
+            continue
+        print(render(opt("-F") or "#{window_id} #{window_name}", row))
+elif cmd == "kill-window":
+    target = opt("-t") or ""
+    keep = [r for r in rows if not (r[0] == target or (not target.startswith("@") and r[1] == target.split(":")[-1].lstrip("=")))]
+    with open(state, "w") as out:
+        for r in keep:
+            out.write("\t".join(r) + "\n")
+'''
+
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+# The command must never see the developer's real factory, tmux or git settings.
+BASE_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_", "TMUX"))}
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def git(path, *args, check=True):
+    done = subprocess.run(["git", "-C", path, *args], capture_output=True, text=True, env={**BASE_ENV, **GIT_ENV})
+    if check and done.returncode:
+        raise RuntimeError(f"git {args}: {done.stderr}")
+    return done.stdout
+
+
+def digest(path):
+    """Hash of every file (relative name and content) under path, ignoring .git directories; '' if missing."""
+    if not os.path.exists(path):
+        return ""
+    if os.path.isfile(path):
+        return hashlib.sha256(open(path, "rb").read()).hexdigest()
+    h = hashlib.sha256()
+    for here, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d != ".git")
+        for name in sorted(dirs):
+            h.update(b"dir:" + os.path.relpath(os.path.join(here, name), path).encode())
+        for name in sorted(files):
+            full = os.path.join(here, name)
+            h.update(b"file:" + os.path.relpath(full, path).encode())
+            try:
+                h.update(os.readlink(full).encode() if os.path.islink(full) else open(full, "rb").read())
+            except OSError:  # an unreadable file: its size and mode stand in for its content
+                st = os.lstat(full)
+                h.update(f"unreadable {st.st_size} {st.st_mode}".encode())
+    return h.hexdigest()
+
+
+class Factory:
+    def __init__(self):
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="remove-worktree-test-"))
+        self.root = os.path.join(self.base, "factory")
+        self.stub = os.path.join(self.base, "stubbin")
+        self.elsewhere = os.path.join(self.base, "elsewhere")
+        self.state = os.path.join(self.base, "tmux.state")
+        self.calls = os.path.join(self.base, "tmux.calls")
+        self.projects = {}
+        self.changed_jobs = []  # runs of the command after which jobs/ was not byte-identical ([3])
+        os.makedirs(self.elsewhere)
+        os.makedirs(os.path.join(self.root, "bin"))
+        for name in os.listdir(os.path.join(root, "bin")):
+            src = os.path.join(root, "bin", name)
+            if os.path.isfile(src) and not name.endswith("-test") and not name.endswith("-test.py"):
+                shutil.copy2(src, os.path.join(self.root, "bin", name))
+        write(os.path.join(self.stub, "tmux"), TMUX_STUB)
+        os.chmod(os.path.join(self.stub, "tmux"), 0o755)
+        write(os.path.join(self.root, "metrics", "events.tsv"), "a\tb\n")
+        write(os.path.join(self.root, "jobs", "_template", "job.md"), "# template\n")
+        # The factory itself is a git repository and its own recorded source (as in an install).
+        self.make_repo(self.root)
+        write(os.path.join(self.root, "source"), self.root + "\n")
+        write(os.path.join(self.root, ".gitignore"), "jobs/\nworktrees/\nmetrics/\nprojects.tsv\nsource\nbin/\n")
+        git(self.root, "add", ".gitignore")
+        git(self.root, "commit", "-q", "-m", "ignore")
+        self.projects_tsv = os.path.join(self.root, "projects.tsv")
+        write(self.projects_tsv, "")
+        self.project("shop")
+
+    @staticmethod
+    def make_repo(path):
+        os.makedirs(path, exist_ok=True)
+        git(path, "init", "-q", "-b", "main")
+        write(os.path.join(path, "README"), "hello\n")
+        git(path, "add", "README")
+        git(path, "commit", "-q", "-m", "init")
+
+    def project(self, name, register=True, path=None):
+        if path is None:
+            path = os.path.join(self.base, "repos", name)
+            self.make_repo(path)
+        self.projects[name] = path
+        if register:
+            with open(self.projects_tsv, "a") as f:
+                f.write(f"{name}\t{path}\n")
+        return path
+
+    def unregister(self, name):
+        lines = [l for l in open(self.projects_tsv) if not l.startswith(name + "\t")]
+        write(self.projects_tsv, "".join(lines))
+
+    def tmux(self, *windows):
+        """windows: (name, command). Creates the session `factory` with them; ids are @1, @2, ..."""
+        write(self.state, "".join(f"@{i + 1}\t{n}\t{c}\n" for i, (n, c) in enumerate(windows)))
+
+    def windows(self):
+        return [l.split("\t")[1] for l in open(self.state).read().splitlines()] if os.path.exists(self.state) else []
+
+    def commit_in(self, tree, label):
+        write(os.path.join(tree, f"{label}.txt"), label + "\n")
+        git(tree, "add", f"{label}.txt")
+        git(tree, "commit", "-q", "-m", label)
+        return git(tree, "rev-parse", "HEAD").strip()
+
+    def job(self, job_id, status="merged", kind="feature", project="shop", worktree=True, branch=True,
+            commits=0, pushed=None, dirty=None, log=()):
+        """Create a job folder and, for worktree/branch, a real git worktree and branch.
+        commits: commits on the job branch that are not on the default branch.
+        pushed: None = no pushed PR branch; n = the local remote-tracking ref origin/factory/<id> points at the
+        branch after its first n commits (so commits beyond n are unpushed)."""
+        folder = os.path.join(self.root, "jobs", job_id)
+        improve = kind == "improve"
+        repo = self.root if improve else self.projects.get(project, os.path.join(self.base, "repos", project))
+        tree = os.path.join(self.root, "worktrees", ".factory" if improve else project, job_id)
+        name = f"improve/{job_id}" if improve else f"factory/{job_id}"
+        detached = kind in ("release", "incident")
+        base_sha = git(repo, "rev-parse", "main").strip()
+        tips = [base_sha]
+        if worktree and branch and not detached:
+            git(repo, "worktree", "add", "-q", "-b", name, tree, "main")
+        elif worktree:
+            git(repo, "worktree", "add", "-q", "--detach", tree, "main")
+        elif branch and not detached:
+            git(repo, "branch", name, "main")
+        for i in range(commits):
+            if worktree:
+                tips.append(self.commit_in(tree, f"{job_id}-{i}"))
+            else:
+                sha = git(repo, "commit-tree", f"{name}^{{tree}}", "-p", name, "-m", f"c{i}").strip()
+                git(repo, "update-ref", f"refs/heads/{name}", sha)
+                tips.append(sha)
+        if pushed is not None:
+            git(repo, "update-ref", f"refs/remotes/origin/{name}", tips[pushed])
+        if dirty == "tracked":
+            write(os.path.join(tree, "README"), "changed\n")
+        elif dirty == "untracked":
+            write(os.path.join(tree, "scratch.txt"), "new\n")
+        elif dirty == "staged":
+            write(os.path.join(tree, "staged.txt"), "staged\n")
+            git(tree, "add", "staged.txt")
+        shown_branch = "none (detached)" if detached else name
+        lines = [f"# Job: {job_id}", "", f"- **Type:** {kind}"]
+        if not improve:
+            lines.append(f"- **Project:** {project}")
+        lines += [f"- **Project path:** {repo}", f"- **Worktree:** {tree}", f"- **Branch:** {shown_branch}",
+                  f"- **Base:** main @ {base_sha}", f"- **Status:** {status}", "- **Opened:** 2026-12-01 10:00", "",
+                  "## Request", "", "A request.", "", "## Decisions by the developer", "",
+                  "- 2026-12-01 10:05: Approve, remove the worktree and branch after merge: Yes", "", "## Log", "",
+                  "| Time | Stage | Agent | Outcome | Output |", "|------|-------|-------|---------|--------|",
+                  "| 2026-12-01 10:00 | intake | dispatcher | job opened; foreman started | job.md |",
+                  *[f"| 2026-12-01 10:{10 + i:02d} | {stage} | {agent} | {outcome} | - |" for i, (stage, agent, outcome) in enumerate(log)],
+                  ""]
+        write(os.path.join(folder, "job.md"), "\n".join(lines))
+        write(os.path.join(folder, "foreman.state"), "stage=x\nfinished=gate-answered\n")
+        write(os.path.join(folder, "review", "01-merge-gate.html"), "<p>gate</p>\n")
+        return {"id": job_id, "folder": folder, "tree": tree, "branch": name, "repo": repo}
+
+    def branches(self, repo):
+        return git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+
+    def has_branch(self, job):
+        return subprocess.run(["git", "-C", job["repo"], "show-ref", "--verify", "-q", f"refs/heads/{job['branch']}"],
+                              capture_output=True, env={**BASE_ENV, **GIT_ENV}).returncode == 0
+
+    def listed(self, job):
+        """True if git's worktree list of the project still names the job's worktree."""
+        return f"worktree {job['tree']}\n" in git(job["repo"], "worktree", "list", "--porcelain") + "\n"
+
+    def exists(self, job):
+        return {"tree": os.path.isdir(job["tree"]), "listed": self.listed(job), "branch": self.has_branch(job)}
+
+    def removed(self, job):
+        return not any(self.exists(job).values())
+
+    def intact(self, job):
+        return self.exists(job) == {"tree": True, "listed": True, "branch": True}
+
+    def snapshot(self, *jobs):
+        """Everything that must stay byte-identical for the jobs (and the fixed parts of the root)."""
+        snap = {"metrics": digest(os.path.join(self.root, "metrics")), "jobs": digest(os.path.join(self.root, "jobs")),
+                "tsv": digest(self.projects_tsv), "windows": self.windows()}
+        for name, repo in self.projects.items():
+            if repo == self.root:
+                continue
+            snap["checkout " + name] = digest(repo)
+            snap["head " + name] = git(repo, "symbolic-ref", "HEAD", check=False)
+            snap["refs " + name] = git(repo, "for-each-ref", "--format=%(refname) %(objectname)", check=False)
+            snap["worktrees " + name] = git(repo, "worktree", "list", "--porcelain", check=False)
+        for job in jobs:
+            snap["tree " + job["tree"]] = digest(job["tree"])
+            snap["branch " + job["branch"]] = git(job["repo"], "rev-parse", "--verify", "-q", job["branch"], check=False)
+        return snap
+
+    def env(self):
+        return {**BASE_ENV, **GIT_ENV, "PATH": self.stub + os.pathsep + os.environ.get("PATH", ""),
+                "STUB_TMUX_STATE": self.state, "STUB_TMUX_CALLS": self.calls, "PYTHONDONTWRITEBYTECODE": "1",
+                "HOME": os.path.join(self.base, "home"), "XDG_DATA_HOME": os.path.join(self.base, "xdg")}
+
+    def run(self, *args, cwd=None, exe=None):
+        """Run the command under test. Returns (exit, stdout+stderr, stderr). Records a change to jobs/ ([3])."""
+        jobs = os.path.join(self.root, "jobs")
+        before = digest(jobs)
+        done = subprocess.run([exe or os.path.join(self.root, "bin", "remove-worktree"), *args],
+                              cwd=cwd or self.elsewhere, capture_output=True, text=True, env=self.env(), timeout=120)
+        if digest(jobs) != before:
+            self.changed_jobs.append(list(args))
+        return done.returncode, done.stdout + done.stderr, done.stderr
+
+    def tool(self, name, *args):
+        done = subprocess.run([os.path.join(self.root, "bin", name), *args], cwd=self.elsewhere, capture_output=True,
+                              text=True, env=self.env(), timeout=120)
+        return done.returncode, done.stdout + done.stderr
+
+    def close(self):
+        for here, dirs, files in os.walk(self.base):
+            for name in files:
+                try:
+                    os.chmod(os.path.join(here, name), stat.S_IRUSR | stat.S_IWUSR)
+                except OSError:
+                    pass
+        shutil.rmtree(self.base, ignore_errors=True)
+
+
+def case(name, body):
+    f = Factory()
+    try:
+        body(f)
+        check(f"[3] {name}: jobs/ (every job folder) byte-identical after every run of the command",
+              not f.changed_jobs, f"changed after runs with {f.changed_jobs}")
+    except Exception as err:  # a crashing case is a failed case, not a crashed script
+        report(False, name, f"{type(err).__name__}: {err}")
+    finally:
+        f.close()
+
+
+def names_removed(out, job):
+    low = out.lower()
+    return "removed" in low and "worktree" in low and job["branch"] in out
+
+
+# --- removal ([1], [2]) -------------------------------------------------------------------------------------
+
+def feature_removed(f):
+    job = f.job("20261201-feat", commits=1, pushed=1)
+    code, out, _ = f.run(job["id"])
+    check("[1] feature: the worktree directory is gone", not os.path.exists(job["tree"]), out)
+    check("[1] feature: git no longer lists the worktree", not f.listed(job), out)
+    check("[1] feature: the branch factory/<job-id> is deleted", not f.has_branch(job), out)
+    check("[1] feature: exit 0", code == 0, f"exit {code}: {out}")
+    check("[1] feature: the output names worktree and branch as removed", names_removed(out, job), out)
+
+
+case("feature job removed", feature_removed)
+
+
+def bug_removed(f):
+    job = f.job("20261201-bugfix", kind="bug", commits=1)
+    code, out, _ = f.run(job["id"])
+    check("[2] bug: worktree gone and unlisted, branch deleted", f.removed(job), f"{f.exists(job)} {out}")
+    check("[2] bug: exit 0", code == 0, f"exit {code}: {out}")
+    check("[2] bug: the output names worktree and branch as removed", names_removed(out, job), out)
+
+
+case("bug job removed", bug_removed)
+
+
+def status_first_word(f):
+    job = f.job("20261201-wordy", status="merged (PR #5, squash-merged)")
+    code, out, _ = f.run(job["id"])
+    check("[4] only the first word of the status counts: 'merged (PR #5, ...)' is removed",
+          code == 0 and f.removed(job), f"exit {code} {f.exists(job)} {out}")
+
+
+case("status first word", status_first_word)
+
+
+# --- refusals ([4], [5]) ------------------------------------------------------------------------------------
+
+def refused_statuses(f):
+    jobs = {s: f.job(f"20261201-st-{s}", status=s) for s in REFUSED_STATUSES}
+    for s, job in jobs.items():
+        before = f.snapshot(*jobs.values())
+        code, out, _ = f.run(job["id"])
+        check(f"[4] status '{s}': removes nothing", f.snapshot(*jobs.values()) == before and f.intact(job), out)
+        check(f"[4] status '{s}': exits non-zero with a message", code != 0 and out.strip(), f"exit {code}: {out!r}")
+        check(f"[4] status '{s}': refused with exit 2 (public interface)", code == 2, f"exit {code}")
+
+
+case("refused statuses", refused_statuses)
+
+
+def refused_kinds(f):
+    jobs = [f.job("20261201-improve-x", kind="improve", status="merged", commits=1),
+            f.job("20261201-rel", kind="release", status="merged"),
+            f.job("20261201-inc", kind="incident", status="merged")]
+    for job in jobs:
+        kind = job["id"].split("-")[1]
+        before = f.snapshot(*jobs)
+        code, out, _ = f.run(job["id"])
+        check(f"[5] {kind} job: removes nothing", f.snapshot(*jobs) == before and os.path.isdir(job["tree"]), out)
+        check(f"[5] {kind} job: exits non-zero", code != 0, f"exit {code}: {out}")
+        check(f"[5] {kind} job: refused with exit 2 (public interface)", code == 2, f"exit {code}")
+
+
+case("refused job types", refused_kinds)
+
+
+# --- usage errors ([6]) -------------------------------------------------------------------------------------
+
+def usage_errors(f):
+    a = f.job("20261201-use-a")
+    b = f.job("20261201-use-b")
+    trav = f.job("20261201-trav")
+    # Folders that are not job ids, holding what looks like a removable merged job.
+    # (.hidden cannot have a factory/.hidden branch, so it is a folder only; jobs/ is covered by [3].)
+    not_ids = [f.job("_intake")]
+    f.job(".hidden", worktree=False, branch=False)
+    nostatus = f.job("20261201-nostatus")
+    write(os.path.join(nostatus["folder"], "job.md"),
+          open(os.path.join(nostatus["folder"], "job.md")).read().replace("- **Status:** merged\n", ""))
+    blank = f.job("20261201-blank")
+    write(os.path.join(blank["folder"], "job.md"),
+          open(os.path.join(blank["folder"], "job.md")).read().replace("- **Status:** merged", "- **Status:** "))
+    nomd = f.job("20261201-nomd")
+    os.remove(os.path.join(nomd["folder"], "job.md"))
+    unread = f.job("20261201-unread")
+    os.chmod(os.path.join(unread["folder"], "job.md"), 0)
+    everything = [a, b, trav, nostatus, blank, nomd, unread, *not_ids]
+    cases = [
+        ("no job id", []),
+        ("more than one argument", [a["id"], b["id"]]),
+        ("unknown option --bogus", ["--bogus"]),
+        ("unknown option before an id", ["--force", a["id"]]),
+        ("unknown option after an id", [a["id"], "--yes"]),
+        ("not a job id: plain word", ["shop"]),
+        ("not a job id: _intake", ["_intake"]),
+        ("not a job id: .hidden", [".hidden"]),
+        ("not a job id: path escape", ["../jobs/20261201-trav"]),
+        ("not a job id: trailing slash", ["20261201-trav/"]),
+        ("not a job id: empty", [""]),
+        ("no job folder", ["20261201-nofolder"]),
+        ("job.md without a Status line", [nostatus["id"]]),
+        ("job.md with an empty Status", [blank["id"]]),
+        ("job folder without job.md", [nomd["id"]]),
+    ]
+    if not os.access(os.path.join(unread["folder"], "job.md"), os.R_OK):  # not when running as root
+        cases.append(("job.md unreadable", [unread["id"]]))
+    for label, args in cases:
+        before = f.snapshot(*everything)
+        code, out, err = f.run(*args)
+        check(f"[6] {label}: non-zero, usage on stderr, nothing changed",
+              code != 0 and "usage" in err.lower() and f.snapshot(*everything) == before,
+              f"exit {code} err={err!r} unchanged={f.snapshot(*everything) == before}")
+        check(f"[6] {label}: exit 2 (public interface)", code == 2, f"exit {code}")
+    check("[6] fixture sanity: the jobs named only through bad arguments are all still intact",
+          all(f.intact(j) for j in everything), [f.exists(j) for j in everything])
+
+
+case("usage errors", usage_errors)
+
+
+# --- kept on purpose ([7], [8], [10], [11]) ---------------------------------------------------------------
+
+def uncommitted(f):
+    for kind in ("tracked", "untracked", "staged"):
+        job = f.job(f"20261201-dirty-{kind}", dirty=kind, commits=1)
+        before = f.snapshot(job)
+        code, out, _ = f.run(job["id"])
+        check(f"[7] {kind} changes: worktree and branch unchanged", f.snapshot(job) == before and f.intact(job), out)
+        check(f"[7] {kind} changes: the output gives the reason 'uncommitted changes'", "uncommitted changes" in out, out)
+        check(f"[7] {kind} changes: exit 0 for a deliberate keep", code == 0, f"exit {code}: {out}")
+        for args in (["--force", job["id"]], [job["id"], "--force"], ["-f", job["id"]], ["--yes", job["id"]],
+                     [job["id"], "--yes", "--force"]):
+            f.run(*args)
+        check(f"[7] {kind} changes: no option makes the command remove it", f.snapshot(job) == before, f.exists(job))
+
+
+case("uncommitted changes", uncommitted)
+
+
+def ignored_files(f):
+    job = f.job("20261201-ignored")
+    common = git(job["repo"], "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    write(os.path.join(common, "info", "exclude"), "node_modules/\nconfig.local\n")
+    write(os.path.join(job["tree"], "node_modules", "dep", "index.js"), "x\n")  # installed dependencies
+    write(os.path.join(job["tree"], "config.local"), "LOCAL=1\n")  # local config the developer copied in
+    code, out, _ = f.run(job["id"])
+    check("[edge] ignored files are not uncommitted changes: the worktree is removed with them",
+          code == 0 and f.removed(job), f"exit {code} {f.exists(job)} {out}")
+
+
+case("ignored files", ignored_files)
+
+
+def unpushed(f):
+    ahead = f.job("20261201-unpushed", commits=2, pushed=1)
+    never = f.job("20261201-unpushed0", commits=1, pushed=0)
+    for job, label in ((ahead, "one of two commits pushed"), (never, "pushed branch at the base, one local commit")):
+        before = f.snapshot(job)
+        code, out, _ = f.run(job["id"])
+        check(f"[8] {label}: nothing removed", f.snapshot(job) == before and f.intact(job), f"{f.exists(job)} {out}")
+        check(f"[8] {label}: the output gives the reason 'unpushed commits'", "unpushed commits" in out, out)
+        check(f"[8] {label}: exit 0 for a deliberate keep", code == 0, f"exit {code}: {out}")
+
+
+case("unpushed commits", unpushed)
+
+
+def pushed_fully(f):
+    same = f.job("20261201-pushed", commits=2, pushed=2)
+    behind = f.job("20261201-behind", commits=1, pushed=1)
+    # The PR branch got a fix pushed from elsewhere: the remote-tracking ref is ahead of the local branch.
+    extra = git(behind["repo"], "commit-tree", f"{behind['branch']}^{{tree}}", "-p", behind["branch"], "-m", "fix").strip()
+    git(behind["repo"], "update-ref", f"refs/remotes/origin/{behind['branch']}", extra)
+    for job, label in ((same, "branch equal to its pushed PR branch"), (behind, "branch behind its pushed PR branch")):
+        code, out, _ = f.run(job["id"])
+        check(f"[8] {label}: no local-only commits, so it is removed", code == 0 and f.removed(job),
+              f"exit {code} {f.exists(job)} {out}")
+
+
+case("fully pushed", pushed_fully)
+
+
+def trusted_merged(f):
+    job = f.job("20261201-squashed", commits=2)  # no pushed PR branch, not an ancestor of main
+    code, out, _ = f.run(job["id"])
+    check("[9] no pushed PR branch and not merged into main: merged status trusted, removed",
+          code == 0 and f.removed(job), f"exit {code} {f.exists(job)} {out}")
+    check("[9] fixture sanity: main is untouched by the removal", "20261201-squashed-0.txt" not in
+          git(job["repo"], "ls-tree", "-r", "--name-only", "main"))
+
+
+case("merged status trusted", trusted_merged)
+
+
+def live_window(f):
+    job = f.job("20261201-live")
+    f.tmux(("20261201-live", "claude"), ("20261201-other", "claude"))
+    before = f.snapshot(job)
+    code, out, _ = f.run(job["id"])
+    check("[10] a live window named exactly by the job id keeps the job", f.snapshot(job) == before and f.intact(job),
+          f"{f.exists(job)} {out}")
+    check("[10] the reason is 'foreman window still live'", "foreman window still live" in out, out)
+    check("[10] the live window is left alone", f.windows() == ["20261201-live", "20261201-other"], f.windows())
+    check("[10] a deliberate keep exits 0", code == 0, f"exit {code}: {out}")
+
+
+case("live foreman window", live_window)
+
+
+def windows_that_do_not_block(f):
+    dead = f.job("20261201-dead")
+    prefix = f.job("20261201-pre")
+    f.tmux(("20261201-dead", "dead"), ("20261201-pre-x", "claude"), ("20261201-prefix", "claude"), ("x20261201-pre", "claude"))
+    code, out, _ = f.run(dead["id"])
+    check("[10] a dead window named by the job id does not block removal", code == 0 and f.removed(dead),
+          f"exit {code} {f.exists(dead)} {out}")
+    code, out, _ = f.run(prefix["id"])
+    check("[10] a live window whose name only starts with the job id does not block removal",
+          code == 0 and f.removed(prefix), f"exit {code} {f.exists(prefix)} {out}")
+    check("[10] the command closes no window (dead or live)",
+          f.windows() == ["20261201-dead", "20261201-pre-x", "20261201-prefix", "x20261201-pre"], f.windows())
+
+
+case("windows that do not block", windows_that_do_not_block)
+
+
+def no_tmux_session(f):
+    job = f.job("20261201-nosess")
+    code, out, _ = f.run(job["id"])
+    check("[10] no tmux session `factory` is not an error", code == 0 and f.removed(job), f"exit {code} {out}")
+
+
+case("no tmux session", no_tmux_session)
+
+
+def project_unusable(f):
+    f.project("gone")
+    unreg = f.job("20261201-unreg", project="gone")
+    f.unregister("gone")
+    before = f.snapshot(unreg)
+    code, out, _ = f.run(unreg["id"])
+    check("[11] project no longer registered: nothing deleted", f.snapshot(unreg) == before and f.intact(unreg),
+          f"{f.exists(unreg)} {out}")
+    check("[11] project no longer registered: kept with that reason (names the registration)",
+          re.search(r"(?i)regist", out), out)
+    check("[11] project no longer registered: exit 0 (kept on purpose)", code == 0, f"exit {code}: {out}")
+
+    moved_repo = f.project("moved")
+    moved = f.job("20261201-moved", project="moved")
+    tree_before = digest(moved["tree"])
+    os.rename(moved_repo, moved_repo + "-away")
+    code, out, _ = f.run(moved["id"])
+    still_tree = digest(moved["tree"]) == tree_before
+    os.rename(moved_repo + "-away", moved_repo)
+    check("[11] project checkout missing: nothing deleted", still_tree and f.intact(moved), f"{f.exists(moved)} {out}")
+    check("[11] project checkout missing: kept with that reason",
+          re.search(r"(?i)missing|not found|does not exist|no such|moved", out), out)
+    check("[11] project checkout missing: exit 0 (kept on purpose)", code == 0, f"exit {code}: {out}")
+
+
+case("project unusable", project_unusable)
+
+
+# --- parts already gone, idempotence ([12]) -----------------------------------------------------------------
+
+def already_gone(f):
+    hand = f.job("20261201-handrm")
+    shutil.rmtree(hand["tree"])  # deleted by hand: git still lists it
+    code, out, _ = f.run(hand["id"])
+    check("[12] worktree directory deleted by hand: git's worktree list is pruned of it", not f.listed(hand), out)
+    check("[12] worktree directory deleted by hand: the branch is deleted", not f.has_branch(hand), out)
+    check("[12] worktree directory deleted by hand: exit 0", code == 0, f"exit {code}: {out}")
+
+    nobranch = f.job("20261201-nobranch", branch=False)  # a detached worktree, no factory/<id> branch
+    code, out, _ = f.run(nobranch["id"])
+    check("[12] branch already gone: the worktree is removed", not os.path.exists(nobranch["tree"]) and not f.listed(nobranch), out)
+    check("[12] branch already gone: exit 0", code == 0, f"exit {code}: {out}")
+
+    neither = f.job("20261201-neither", worktree=False, branch=False)
+    code, out, _ = f.run(neither["id"])
+    check("[12] both gone: exit 0", code == 0, f"exit {code}: {out}")
+    check("[12] both gone: says there is nothing left to remove", re.search(r"(?i)nothing (left )?to remove", out), out)
+
+
+case("parts already gone", already_gone)
+
+
+def twice(f):
+    job = f.job("20261201-twice", commits=1)
+    keep = f.job("20261201-twice-keep", dirty="untracked")
+    f.run(job["id"])
+    f.run(keep["id"])
+    snap = f.snapshot(job, keep)
+    code, out, _ = f.run(job["id"])
+    f.run(keep["id"])
+    check("[12] running twice gives the same end state", f.snapshot(job, keep) == snap and f.removed(job), out)
+    check("[12] the second run exits 0", code == 0, f"exit {code}: {out}")
+
+
+case("run twice", twice)
+
+
+# --- isolation ([13], [edge]) ------------------------------------------------------------------------------
+
+def isolation(f):
+    f.project("other")
+    shop = f.projects["shop"]
+    job = f.job("20261201-iso", commits=1)
+    others = [f.job("20261201-iso-teammates", commits=1),  # id starts with this id, also merged
+              f.job("20261201-iso2"),
+              f.job("20261201-iso-open", status="build", dirty="tracked"),
+              f.job("20261201-iso-other", project="other", commits=1)]
+    git(shop, "branch", "factory/20261201-iso-x", "main")
+    git(shop, "branch", "feature/other", "main")
+    git(shop, "checkout", "-q", "-b", "work")  # the main checkout is on its own branch, with a local file
+    write(os.path.join(shop, "notes.txt"), "mine\n")
+    git(shop, "update-ref", "refs/remotes/origin/main", "main")
+    before = f.snapshot(*others)
+    before.pop("jobs")  # the job folders are covered by [3]
+    keep_refs = {r: git(shop, "rev-parse", r).strip() for r in ("factory/20261201-iso-x", "feature/other", "work", "main")}
+    code, out, _ = f.run(job["id"])
+    after = f.snapshot(*others)
+    after.pop("jobs")
+    # The shop project's refs and worktree list change by exactly the removed job; compare everything else.
+    for snap in (before, after):
+        snap["refs shop"] = [l for l in snap["refs shop"].splitlines() if not l.startswith(f"refs/heads/{job['branch']} ")]
+        snap["worktrees shop"] = [b for b in snap["worktrees shop"].split("\n\n") if not b.startswith(f"worktree {job['tree']}\n")]
+    check("[13] precondition: the job itself was removed", code == 0 and f.removed(job), f"exit {code} {out}")
+    check("[13] other branches (factory/<id>-x, feature/other, work, main) are byte-identical",
+          {r: git(shop, "rev-parse", r).strip() for r in keep_refs} == keep_refs)
+    changed = sorted(k for k in before if before[k] != after.get(k))
+    check("[13] other jobs' worktrees and branches (ids that start with this id too), the main checkout "
+          "(files and checked-out branch), projects.tsv and metrics are byte-identical", not changed, changed)
+
+
+case("isolation", isolation)
+
+
+def switched_branch(f):
+    job = f.job("20261201-switch")
+    git(job["tree"], "checkout", "-q", "-b", "topic")  # the worktree was switched to another branch
+    topic = git(job["repo"], "rev-parse", "topic").strip()
+    f.run(job["id"])
+    check("[13] a branch the worktree was switched to is not deleted",
+          git(job["repo"], "rev-parse", "--verify", "-q", "topic", check=False).strip() == topic, f.branches(job["repo"]))
+
+
+case("switched branch", switched_branch)
+
+
+def own_source_repository(f):
+    f.project("software-factory", path=f.root)  # the factory's own source repository is the project
+    git(f.root, "checkout", "-q", "-b", "dev")
+    job = f.job("20261201-self", project="software-factory", commits=1)
+    head = git(f.root, "symbolic-ref", "HEAD")
+    files = {p: digest(os.path.join(f.root, p)) for p in ("README", ".gitignore", "bin", "source", "projects.tsv")}
+    status = git(f.root, "status", "--porcelain")
+    code, out, _ = f.run(job["id"])
+    check("[edge] the factory's own feature job: worktree and branch removed", code == 0 and f.removed(job),
+          f"exit {code} {f.exists(job)} {out}")
+    check("[edge] the source repository's main checkout is not switched",
+          git(f.root, "symbolic-ref", "HEAD") == head, git(f.root, "symbolic-ref", "HEAD"))
+    check("[edge] the source repository's main checkout files are unchanged",
+          {p: digest(os.path.join(f.root, p)) for p in files} == files and git(f.root, "status", "--porcelain") == status)
+
+
+case("own source repository", own_source_repository)
+
+
+# --- no remote contact ([14]) ------------------------------------------------------------------------------
+
+def missing_remote(f):
+    shop = f.projects["shop"]
+    git(shop, "remote", "add", "origin", os.path.join(f.base, "no-such-remote.git"))
+    gone = f.job("20261201-rm-gone", commits=1, pushed=1)
+    kept = f.job("20261201-rm-kept", commits=2, pushed=1)
+    refs = git(shop, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes")
+    config = git(shop, "config", "--get-regexp", r"^remote\.")
+    code, out, _ = f.run(gone["id"])
+    check("[14] origin path missing: case 1 still removes worktree and branch, exit 0",
+          code == 0 and f.removed(gone) and names_removed(out, gone), f"exit {code} {f.exists(gone)} {out}")
+    code, out, _ = f.run(kept["id"])
+    check("[14] origin path missing: case 8 still keeps the job with 'unpushed commits', exit 0",
+          code == 0 and f.intact(kept) and "unpushed commits" in out, f"exit {code} {f.exists(kept)} {out}")
+    check("[14] every remote-tracking ref is unchanged",
+          git(shop, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes") == refs)
+    check("[14] the remote configuration is unchanged", git(shop, "config", "--get-regexp", r"^remote\.") == config)
+
+
+case("missing remote", missing_remote)
+
+
+def bare_remote(f):
+    shop = f.projects["shop"]
+    bare = os.path.join(f.base, "remote.git")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", bare], check=True, capture_output=True,
+                   env={**BASE_ENV, **GIT_ENV})
+    git(shop, "remote", "add", "origin", bare)
+    job = f.job("20261201-bare", commits=1)
+    git(shop, "push", "-q", "origin", "main", job["branch"])  # test setup only: a throwaway local bare repository
+    git(shop, "fetch", "-q", "origin")
+    # Someone pushes another commit to the PR branch afterwards; a fetch would move the local tracking ref.
+    later = git(bare, "commit-tree", f"{job['branch']}^{{tree}}", "-p", job["branch"], "-m", "later").strip()
+    git(bare, "update-ref", f"refs/heads/{job['branch']}", later)
+    refs = git(shop, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes")
+    remote_refs = git(bare, "for-each-ref", "--format=%(refname) %(objectname)")
+    code, out, _ = f.run(job["id"])
+    check("[14] local bare remote: the job (fully pushed) is removed", code == 0 and f.removed(job),
+          f"exit {code} {f.exists(job)} {out}")
+    check("[14] no fetch: every remote-tracking ref is unchanged",
+          git(shop, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes") == refs)
+    check("[14] no push: the remote's branches, including the PR branch, are unchanged",
+          git(bare, "for-each-ref", "--format=%(refname) %(objectname)") == remote_refs)
+    # A real push, then one more local commit that was never pushed.
+    late = f.job("20261201-bare-late", commits=1)
+    git(shop, "push", "-q", "origin", late["branch"])
+    f.commit_in(late["tree"], "local-only")
+    remote_refs = git(bare, "for-each-ref", "--format=%(refname) %(objectname)")
+    code, out, _ = f.run(late["id"])
+    check("[8] pushed with git push, then a local-only commit: kept with 'unpushed commits', exit 0",
+          code == 0 and f.intact(late) and "unpushed commits" in out, f"exit {code} {f.exists(late)} {out}")
+    check("[14] no push of the local-only commit", git(bare, "for-each-ref", "--format=%(refname) %(objectname)") == remote_refs)
+
+
+case("bare remote", bare_remote)
+
+
+# --- failures ([15]) ----------------------------------------------------------------------------------------
+
+def failing_step(f):
+    job = f.job("20261201-locked", commits=1)
+    git(job["repo"], "worktree", "lock", job["tree"])
+    code, out, _ = f.run(job["id"])
+    check("[15] a failed removal step exits non-zero", code != 0, f"exit {code}: {out}")
+    check("[15] a failed removal step exits 1 (public interface)", code == 1, f"exit {code}")
+    check("[15] the output names the failure", re.search(r"(?i)fail|error|locked", out), out)
+    check("[15] the part not yet removed is left in place (worktree and branch)",
+          os.path.isdir(job["tree"]) and f.listed(job) and f.has_branch(job), f.exists(job))
+    git(job["repo"], "worktree", "unlock", job["tree"])
+    code, out, _ = f.run(job["id"])
+    check("[15] after the cause is fixed, a second run removes the rest and exits 0", code == 0 and f.removed(job),
+          f"exit {code} {f.exists(job)} {out}")
+
+
+case("failing step", failing_step)
+
+
+# --- where it runs from ([16]) -------------------------------------------------------------------------------
+
+def any_cwd(f):
+    other = f.project("other")
+    job = f.job("20261201-cwd")
+    code, out, _ = f.run(job["id"], cwd=other)  # from inside another git repository
+    check("[16] works from an unrelated directory (inside another repository)", code == 0 and f.removed(job),
+          f"exit {code} {out}")
+    job2 = f.job("20261201-cwd2")
+    code, out, _ = f.run(job2["id"], cwd="/")
+    check("[16] works from /", code == 0 and f.removed(job2), f"exit {code} {out}")
+
+
+case("any cwd", any_cwd)
+
+
+def through_symlink(f):
+    job = f.job("20261201-link")
+    # A decoy factory root holding the symlink: same job id, but not merged and no projects.
+    decoy = os.path.join(f.base, "decoy")
+    write(os.path.join(decoy, "jobs", job["id"], "job.md"),
+          f"# Job: {job['id']}\n\n- **Type:** feature\n- **Project:** shop\n- **Status:** build\n")
+    write(os.path.join(decoy, "projects.tsv"), "")
+    os.makedirs(os.path.join(decoy, "bin"))
+    link = os.path.join(decoy, "bin", "remove-worktree")
+    os.symlink(os.path.join(f.root, "bin", "remove-worktree"), link)
+    decoy_before = digest(decoy)
+    code, out, _ = f.run(job["id"], exe=link)
+    check("[16] reached through a symlink it acts on the factory root it really lives in",
+          code == 0 and f.removed(job), f"exit {code} {f.exists(job)} {out}")
+    check("[16] the symlink's own directory tree is untouched", digest(decoy) == decoy_before)
+
+
+case("through a symlink", through_symlink)
+
+
+# --- regression: bin/cleanup and bin/factory-check after the command ([17], [18], edges) --------------------
+
+def cleanup_after(f):
+    job = f.job("20261201-chain", commits=1)
+    code, out, _ = f.run(job["id"])
+    check("[17] precondition: the command removed worktree and branch", code == 0 and f.removed(job), out)
+    code, dry = f.tool("cleanup")
+    section = dry.split("WOULD REMOVE", 1)[1].split("KEPT", 1)[0] if "WOULD REMOVE" in dry else ""
+    # The job's heading line, then its detail lines (indented deeper) up to the next heading.
+    rest = section.split(job["id"], 1)[1].split("\n")[1:] if job["id"] in section else []
+    block = "\n".join(l for l in (rest[:next((i for i, l in enumerate(rest) if not l.startswith("      ")), len(rest))]))
+    check("[17] bin/cleanup dry run lists the job as removable", job["id"] in section, dry)
+    labels = [l.split()[0] for l in block.splitlines() if l.strip()]
+    check("[17] ... with only its folder", job["folder"] in block and labels == ["folder"], dry)
+    code, out = f.tool("cleanup", "--yes", job["id"])
+    check("[17] bin/cleanup --yes <job-id> removes the folder", not os.path.exists(job["folder"]), out)
+    check("[17] ... reports no failure and exits 0", code == 0 and "failed 0" in out, f"exit {code}: {out}")
+
+
+case("cleanup after the command", cleanup_after)
+
+
+def kept_then_cleanup(f):
+    job = f.job("20261201-dirtychain", dirty="tracked")
+    f.run(job["id"])
+    code, dry = f.tool("cleanup")
+    kept = dry.split("KEPT", 1)[1] if "KEPT" in dry else ""
+    line = next((l for l in kept.splitlines() if job["id"] in l), "")
+    check("[edge] a job kept for uncommitted changes appears in bin/cleanup's KEPT list as forceable",
+          "uncommitted changes" in line and "--force" in line, dry)
+
+
+case("kept job in cleanup's list", kept_then_cleanup)
+
+
+def cleanup_first(f):
+    job = f.job("20261201-race")
+    bystander = f.job("20261201-race-x")
+    f.tool("cleanup", "--yes", job["id"])
+    before = f.snapshot(bystander)
+    code, out, _ = f.run(job["id"])
+    check("[edge] concurrency, bin/cleanup ran first: the command changes nothing more",
+          f.snapshot(bystander) == before and f.intact(bystander), out)
+    check("[edge] ... and reports it (non-zero, the job folder is gone)", code != 0, f"exit {code}: {out}")
+
+
+case("cleanup ran first", cleanup_first)
+
+
+def factory_check_after(f):
+    job = f.job("20261201-fcheck", commits=1)
+    code, out, _ = f.run(job["id"])
+    check("[18] precondition: the command removed worktree and branch", code == 0 and f.removed(job), out)
+    # The dispatcher writes its cleanup row after the command (the command itself never writes job.md).
+    md = os.path.join(job["folder"], "job.md")
+    write(md, open(md).read().rstrip("\n") + "\n| 2026-12-01 11:00 | cleanup | dispatcher | merged; worktree and branch removed | - |\n")
+    _, report_out = f.tool("factory-check", job["id"])
+    lines = report_out.splitlines()
+    check("[18] bin/factory-check reports the removed worktree as INFO", any(l.startswith("INFO worktree") for l in lines), report_out)
+    check("[18] ... and not as FAIL", not any(l.startswith("FAIL worktree") for l in lines), report_out)
+
+
+case("factory-check after the command", factory_check_after)
+
+
+if failed:
+    print(f"{failed} check(s) failed")
+    sys.exit(1)
+print("all cases passed")
