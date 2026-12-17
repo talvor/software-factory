@@ -56,6 +56,12 @@ def has_pr_shepherd(version):
     """True only if the tree at version has the pr-shepherd agent (see file_at)."""
     return file_at(version, "claude-config/agents/pr-shepherd.md") is not None
 
+REMOVAL_QUESTION = "Remove the worktree and branch after you merge?"
+
+def part_b(version):
+    """True only if the foreman's instructions at version ask the worktree-removal question (see file_at)."""
+    return REMOVAL_QUESTION in (file_at(version, "claude-config/agents/foreman.md") or "")
+
 if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
     sys.exit("usage: factory-check <job-id>")
 job_id = sys.argv[1]
@@ -256,6 +262,22 @@ else:
     elif not key_values(state_text).get("finished", "").strip():
         if rows and not key_values(state_text).get("stage", "").strip():
             report("WARN", "foreman-state", "foreman.state has no stage")
+
+# Once the merge gate is answered, a feature or bug job records the developer's answer to the worktree-removal
+# question as an exact phrase under Decisions by the developer, which the dispatcher acts on after the merge.
+# Skipped before the gate is answered, and for jobs opened on a factory version whose foreman doesn't ask it.
+if kind in ("feature", "bug") and status in ("merged", "awaiting-human-merge"):
+    version = field("Factory version")
+    if status != "merged" and key_values(read_job_file("foreman.state")).get("finished", "").strip() != "gate-answered":
+        report("INFO", "removal-answer", "skipped, merge gate not answered yet")
+    elif not part_b(version):
+        report("INFO", "removal-answer", f"skipped, factory version '{version}' has no worktree-removal question")
+    else:
+        section = re.search(r"^## Decisions by the developer\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
+        entries = [l for l in (section.group(1) if section else "").splitlines() if re.match(r"\s*-\s", l)]
+        answers = re.findall(rf"{re.escape(REMOVAL_QUESTION)} → (Yes|No)(?![^\W\d_])", "\n".join(entries))
+        if not answers:
+            report("FAIL", "removal-answer", f"no '{REMOVAL_QUESTION} → Yes|No' in Decisions by the developer")
 
 counts = {}
 try:
