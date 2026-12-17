@@ -1,0 +1,2229 @@
+#!/usr/bin/env python3
+"""Test that each foreman window's tmux title shows its job's running stage, through the factory's commands run
+against a fake tmux first on PATH: bin/start-foreman, bin/foreman-state, bin/close-foreman, bin/jobs, bin/cleanup and
+bin/factory.
+usage: stage-title-test        exit 1 if any case fails
+
+Each case copies bin/ into a throwaway factory root and runs the real commands there, from an unrelated folder, with
+the caller's TMUX and TMUX_PANE dropped and a PATH of stubs plus only the tools the scripts need. The fake tmux keeps a
+made-up server (sessions, windows, window options, global options set as the developer's theme) in a JSON file,
+records every call, and fails loudly (exit 2, logged) on a verb, flag, option or format construct it does not know.
+A status refresh (`tmux fake-refresh`, run only by this test, from the server's own environment) computes each
+window's window-list entry the way the tmux server does: automatic renaming first, then the window's own
+window-status-format (not current) and window-status-current-format (current) or, when it has none, the global ones,
+expanded (variables, aliases, user options, conditionals, comparisons, modifiers, #() commands run through /bin/sh)
+and drawn (## and #[style] rules). A command's output is put in as it is and only drawn, never expanded again: the
+model the spec's criterion 25 assumes; criterion 24 step 6 on a real server is the referee. A title is the text that
+stands between the markers « » of the test's theme. No real tmux server, Claude session or notification is touched.
+Writes only to a temporary directory. Case names carry the spec's acceptance criterion numbers as [n]."""
+import concurrent.futures, json, os, re, shutil, stat, subprocess, sys, tempfile, threading, traceback
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+JOB = "20261217-merge-gate-cleanup"  # the spec's example job id
+TWO = JOB + "-two"  # a job id that starts with JOB
+OTHER = "20261217-other-job"
+OLD = "20261210-older-job"
+THEME = ("#[fg=green]«#W»", "#[fg=red]«#{window_name}»")  # (window-status-format, window-status-current-format)
+STAGE_HASH = "p ## q ##[fg=blue] r"  # criterion 24 step 6, second stage
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+STAMP = r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}"
+TOOLS = ("bash", "sh", "env", "date", "cat", "mv", "cp", "mkdir", "sed", "grep", "head", "tail", "rm", "dirname",
+         "basename", "tr", "cut", "awk", "pwd", "readlink", "realpath", "printf", "wc", "sort", "uniq", "od", "ls",
+         "chmod", "touch", "mktemp", "id", "stat", "uname", "true", "false", "test", "expr", "sleep", "xargs", "find")
+
+TMUX = r'''#!/usr/bin/env python3
+"""Fake tmux for bin/stage-title-test (see its docstring). State: the JSON file $STAGE_TEST_TMUX; calls, unknown uses
+and the state at each respawn go to that path plus .calls, .errors and .respawns."""
+import copy, fnmatch, json, os, re, string, subprocess, sys
+
+STATE = os.environ["STAGE_TEST_TMUX"]
+HOST = "fakehost"
+DEFAULT_ENTRY = "#I:#W#{?window_flags,#{window_flags}, }"
+PANE = {"allow-passthrough", "allow-rename", "alternate-screen", "cursor-colour", "cursor-style", "pane-colours",
+        "remain-on-exit", "remain-on-exit-format", "scroll-on-clear", "synchronize-panes", "window-active-style",
+        "window-style"}
+WINDOW = PANE | {"aggressive-resize", "automatic-rename", "automatic-rename-format", "clock-mode-colour",
+                 "clock-mode-style", "fill-character", "main-pane-height", "main-pane-width", "mode-keys", "mode-style",
+                 "monitor-activity", "monitor-bell", "monitor-silence", "other-pane-height", "other-pane-width",
+                 "pane-active-border-style", "pane-base-index", "pane-border-format", "pane-border-indicators",
+                 "pane-border-lines", "pane-border-status", "pane-border-style", "popup-border-lines",
+                 "popup-border-style", "popup-style", "window-size", "window-status-activity-style",
+                 "window-status-bell-style", "window-status-current-format", "window-status-current-style",
+                 "window-status-format", "window-status-last-style", "window-status-separator", "window-status-style",
+                 "wrap-search"}
+SESSION = {"activity-action", "assume-paste-time", "base-index", "bell-action", "default-command", "default-shell",
+           "default-size", "destroy-unattached", "detach-on-destroy", "display-panes-active-colour",
+           "display-panes-colour", "display-panes-time", "display-time", "history-limit", "key-table",
+           "lock-after-time", "lock-command", "message-command-style", "message-line", "message-style", "mouse",
+           "prefix", "prefix2", "renumber-windows", "repeat-time", "set-titles", "set-titles-string",
+           "silence-action", "status", "status-bg", "status-fg", "status-format", "status-interval", "status-justify",
+           "status-keys", "status-left", "status-left-length", "status-left-style", "status-position", "status-right",
+           "status-right-length", "status-right-style", "status-style", "update-environment", "visual-activity",
+           "visual-bell", "visual-silence", "word-separators"}
+SERVER = {"backspace", "buffer-limit", "command-alias", "copy-command", "default-terminal", "editor", "escape-time",
+          "exit-empty", "exit-unattached", "extended-keys", "focus-events", "history-file", "message-limit",
+          "prompt-history-limit", "set-clipboard", "terminal-features", "terminal-overrides", "user-keys"}
+DEFAULTS = {
+    "server": {"escape-time": "500", "exit-empty": "on"},
+    "session": {"base-index": "0", "renumber-windows": "off", "status": "on", "status-interval": "15",
+                "status-left": "[#{session_name}] ", "status-right-length": "40",
+                "status-right": "\"#{=21:pane_title}\" %H:%M %d-%b-%y", "status-style": "bg=green,fg=black"},
+    "window": {"allow-rename": "off", "automatic-rename": "on",
+               "automatic-rename-format": "#{?pane_in_mode,[tmux],#{pane_current_command}}#{?pane_dead,[dead],}",
+               "remain-on-exit": "off", "window-status-current-format": DEFAULT_ENTRY,
+               "window-status-current-style": "default", "window-status-format": DEFAULT_ENTRY,
+               "window-status-separator": " ", "window-status-style": "default"},
+}
+ALIASES = {"D": "pane_id", "F": "window_flags", "H": "host", "I": "window_index", "P": "pane_index",
+           "S": "session_name", "T": "pane_title", "W": "window_name", "h": "host_short"}
+VERB_ALIASES = {"new": "new-session", "neww": "new-window", "lsw": "list-windows", "ls": "list-sessions",
+                "has": "has-session", "killw": "kill-window", "respawnw": "respawn-window", "set": "set-option",
+                "setw": "set-window-option", "show": "show-options", "showw": "show-window-options",
+                "display": "display-message", "renamew": "rename-window", "selectw": "select-window",
+                "movew": "move-window", "switchc": "switch-client", "attach": "attach-session", "lsp": "list-panes"}
+COMPARE = ("==", "!=", "<", ">", "<=", ">=", "||", "&&")
+NOTHING = object()  # a variable the fake does not know
+
+
+class Unknown(Exception):
+    """A use of tmux the fake does not know: it fails loudly, so the test shows it."""
+
+
+class TmuxError(Exception):
+    """An error the real tmux would report (exit 1)."""
+
+
+def load():
+    with open(STATE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    if "globals" not in state:  # the server starts with tmux's defaults plus the developer's configuration
+        state["globals"] = copy.deepcopy(DEFAULTS)
+        for scope, values in state.get("config", {}).items():
+            state["globals"][scope].update(values)
+    return state
+
+
+def save(state):
+    temp = STATE + ".tmp"
+    with open(temp, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=1)
+    os.replace(temp, STATE)
+
+
+def append(suffix, record):
+    with open(STATE + suffix, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+# ---- formats (tmux's format_expand1 and format_draw, as far as the factory can need them) ----
+
+def true(value):
+    return bool(value) and value != "0"
+
+
+def skip(text, i, ends):
+    """Index of the first character of ends at bracket depth 0 from i, as tmux's format_skip; -1 if none."""
+    depth = 0
+    while i < len(text):
+        if text[i] == "#" and text[i + 1:i + 2] == "{":
+            depth += 1
+        if text[i] == "#" and text[i + 1:i + 2] != "" and text[i + 1] in ",#{}:":
+            i += 2
+            continue
+        if text[i] == "}":
+            depth -= 1
+        if text[i] in ends and depth == 0:
+            return i
+        i += 1
+    return -1
+
+
+def session_of(state, w):
+    return next((s for s in state["sessions"] if s["name"] == w["session"]), None)
+
+
+def windows_of(state, s):
+    return sorted((w for w in state["windows"] if w["session"] == s["name"]), key=lambda w: w["index"])
+
+
+def option(state, w, s, name):
+    """An option's value as a format sees it (tmux's format_find order), or None."""
+    stores = [state["globals"]["server"]]
+    if w is not None:
+        stores += [w.get("pane_options", {}), w["options"]]
+    stores.append(state["globals"]["window"])
+    if s is not None:
+        stores.append(s["options"])
+    stores.append(state["globals"]["session"])
+    for store in stores:
+        if name in store:
+            return store[name]
+    return None
+
+
+def is_option(name):
+    return name.startswith("@") or name in WINDOW or name in SESSION or name in SERVER
+
+
+def context(state, w, s, variant=None, jobs="none"):
+    return {"state": state, "w": w, "s": s, "variant": variant, "jobs": jobs}
+
+
+def variable(ctx, name):
+    state, w, s = ctx["state"], ctx["w"], ctx["s"]
+    if is_option(name):
+        return option(state, w, s, name)
+    if name in ("host", "host_short"):
+        return HOST
+    if name.startswith("session_"):
+        if s is None:
+            return None
+        return {"session_name": s["name"], "session_id": s["id"], "session_attached": "0",
+                "session_windows": str(len(windows_of(state, s)))}.get(name, NOTHING)
+    if name.startswith(("window_", "pane_")):
+        if w is None:
+            return None
+        active = ctx["variant"] == "current" if ctx["variant"] else s is not None and s.get("active") == w["id"]
+        flags = "*" if active else ""
+        return {"window_name": w["name"], "window_index": str(w["index"]), "window_id": w["id"],
+                "window_active": "1" if active else "0", "window_flags": flags, "window_raw_flags": flags,
+                "window_panes": "1", "window_zoomed_flag": "0", "window_last_flag": "0", "window_bell_flag": "0",
+                "window_activity_flag": "0", "window_silence_flag": "0", "window_marked_flag": "0",
+                "window_bigger": "0", "pane_id": w["pane"], "pane_index": "0", "pane_dead": "1" if w["dead"] else "0",
+                "pane_current_command": w["command"], "pane_current_path": w["cwd"], "pane_in_mode": "0",
+                "pane_title": HOST, "pane_pid": "4242", "pane_active": "1"}.get(name, NOTHING)
+    return NOTHING
+
+
+def job(ctx, command):
+    """#(command): run through /bin/sh from the server's environment; its first line, put in as it is."""
+    expanded = expand(dict(ctx, jobs="nested"), command)
+    if ctx["jobs"] in ("pending", "nested"):  # not run yet / tmux does not run a #() inside a #()
+        return ""
+    if ctx["jobs"] != "run":
+        raise Unknown("a #() command outside a status refresh: " + command)
+    done = subprocess.run(["/bin/sh", "-c", expanded], env=dict(os.environ, FAKE_ORIGIN="server"),
+                          cwd=os.environ.get("HOME") or "/", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=60)
+    return done.stdout.decode("utf-8", "replace").split("\n", 1)[0]
+
+
+def expand(ctx, text):
+    out, i, style_end = [], 0, -1
+    while i < len(text):
+        if text[i] != "#":
+            out.append(text[i])
+            i += 1
+            continue
+        ch = text[i + 1] if i + 1 < len(text) else ""
+        if ch == "":
+            out.append("#")
+            i += 1
+        elif ch == "(":
+            depth, j = 1, i + 2
+            while j < len(text):
+                if text[j] == "(":
+                    depth += 1
+                elif text[j] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if j >= len(text):
+                raise Unknown("an unterminated #( in " + text)
+            out.append(job(ctx, text[i + 2:j]))
+            i = j + 1
+        elif ch == "{":
+            end = skip(text, i, "}")
+            if end < 0:
+                raise Unknown("an unterminated #{ in " + text)
+            out.append(replace(ctx, text[i + 2:end]))
+            i = end + 1
+        elif ch in "#[":
+            j = i + 1 if ch == "[" else i + 2
+            while j < len(text) and text[j] == "#":
+                j += 1
+            if j < len(text) and text[j] == "[":  # #[ or ##...[ : left for drawing
+                close = skip(text, j, "]")
+                style_end = close if close >= 0 else len(text)
+                out.append(text[i:j + 1])
+                i = j + 1
+            else:  # ## is a literal #
+                out.append("#")
+                i += 2
+        elif ch in "},":
+            out.append(ch)
+            i += 2
+        else:
+            name = ALIASES.get(ch) if i > style_end else None
+            if name is None:
+                out.append("#" + ch)
+            else:
+                value = variable(ctx, name)
+                out.append("" if value is None or value is NOTHING else value)
+            i += 2
+    return "".join(out)
+
+
+def modifiers(ctx, key):
+    mods, i = [], 0
+
+    def end(k):
+        return k < len(key) and key[k] in ";:"
+    while i < len(key) and key[i] != ":":
+        if key[i] == ";":
+            i += 1
+            if i >= len(key):
+                break
+        if key[i] in "labcdnwETSWPL!<>" and end(i + 1):
+            mods.append((key[i], []))
+            i += 1
+            continue
+        if key[i:i + 2] in COMPARE and end(i + 2):
+            mods.append((key[i:i + 2], []))
+            i += 2
+            continue
+        if key[i] not in "mCNst=peq":
+            break
+        c = key[i]
+        if end(i + 1):
+            mods.append((c, []))
+            i += 1
+            continue
+        nxt = key[i + 1] if i + 1 < len(key) else ""
+        if nxt == "":
+            break
+        if nxt not in string.punctuation or nxt == "-":
+            stop = skip(key, i + 1, ":;")
+            if stop < 0:
+                break
+            mods.append((c, [expand(ctx, key[i + 1:stop])]))
+            i = stop
+            continue
+        args, i = [], i + 1
+        while i < len(key):
+            if key[i] == nxt and end(i + 1):
+                i += 1
+                break
+            stop = skip(key, i + 1, nxt)
+            if stop < 0:
+                i = len(key)
+                break
+            args.append(expand(ctx, key[i + 1:stop]))
+            i = stop
+        mods.append((c, args))
+    if i >= len(key) or key[i] != ":":
+        return [], key
+    return mods, key[i + 1:]
+
+
+def choose(ctx, text):
+    comma = skip(text, 0, ",")
+    if comma < 0:
+        raise Unknown("a comparison with no comma: " + text)
+    return expand(ctx, text[:comma]), expand(ctx, text[comma + 1:])
+
+
+def conditional(ctx, text):
+    parts, i = [], 0
+    while True:
+        comma = skip(text, i, ",")
+        if comma < 0:
+            parts.append(text[i:])
+            break
+        parts.append(text[i:comma])
+        i = comma + 1
+    if len(parts) < 2:
+        raise Unknown("a conditional with no branch: #{?" + text + "}")
+    while len(parts) >= 2:
+        condition, branch, parts = parts[0], parts[1], parts[2:]
+        found = variable(ctx, condition)
+        if found is None or found is NOTHING:
+            found = expand(ctx, condition)
+            if found == condition:
+                found = ""
+        if true(found):
+            return expand(ctx, branch)
+    return expand(ctx, parts[0]) if parts else ""
+
+
+def replace(ctx, key):
+    mods, rest = modifiers(ctx, key)
+    names = [m for m, _ in mods]
+    args = dict(mods)
+    for m in names:
+        if m not in ("l", "=", "b", "d", "E", "T", "!", "m", "n", "s", "q") + COMPARE:
+            raise Unknown("the format modifier " + m + " in #{" + key + "}")
+    if "l" in names:
+        return rest
+    compare = [m for m in names if m in COMPARE]
+    if compare:
+        left, right = choose(ctx, rest)
+        op = compare[0]
+        if op == "||":
+            result = true(left) or true(right)
+        elif op == "&&":
+            result = true(left) and true(right)
+        else:
+            result = {"==": left == right, "!=": left != right, "<": left < right, ">": left > right,
+                      "<=": left <= right, ">=": left >= right}[op]
+        value = "1" if result else "0"
+    elif "m" in names:
+        pattern, subject = choose(ctx, rest)
+        how = (args["m"] or [""])[0]
+        if "r" in how:
+            found = re.search(pattern, subject, re.I if "i" in how else 0) is not None
+        elif "i" in how:
+            found = fnmatch.fnmatchcase(subject.lower(), pattern.lower())
+        else:
+            found = fnmatch.fnmatchcase(subject, pattern)
+        value = "1" if found else "0"
+    elif rest.startswith("?"):
+        value = conditional(ctx, rest[1:])
+    elif "!" in names:
+        value = "0" if true(expand(ctx, rest)) else "1"
+    else:
+        value = variable(ctx, rest)
+        if value is NOTHING:
+            raise Unknown("the format variable #{" + rest + "}")
+        value = value or ""
+    if "E" in names or "T" in names:
+        value = expand(ctx, value)
+    if "b" in names:
+        value = os.path.basename(value)
+    if "d" in names:
+        value = os.path.dirname(value)
+    if "s" in names:
+        sub = args["s"]
+        if len(sub) < 2:
+            raise Unknown("a s/// modifier the fake does not know in #{" + key + "}")
+        value = re.sub(sub[0], sub[1], value, flags=re.I if len(sub) > 2 and "i" in sub[2] else 0)
+    if "=" in names:
+        limit = args["="]
+        try:
+            n = int(limit[0])
+        except (IndexError, ValueError):
+            raise Unknown("a length limit the fake does not know in #{" + key + "}")
+        marker = limit[1] if len(limit) > 1 else ""
+        if 0 < n < len(value):
+            value = value[:n] + marker
+        elif n < 0 and -n < len(value):
+            value = marker + value[n:]
+    if "n" in names:
+        value = str(len(value))
+    if "q" in names:
+        value = re.sub(r"([|&;<>()$`\\\"' *?\[#~=%])", r"\\\1", value)
+    return value
+
+
+def apply_style(style, spec, base):
+    attrs, values = set(style[0]), dict(style[1])
+    for token in re.split(r"[ ,]+", spec.strip()):
+        if not token:
+            continue
+        if token == "default":
+            attrs, values = set(base[0]), dict(base[1])
+        elif token in ("none", "noattr"):
+            attrs = set()
+        elif "=" in token:
+            k, v = token.split("=", 1)
+            values[k] = v
+        elif token.startswith("no"):
+            attrs.discard(token[2:])
+        else:
+            attrs.add(token)
+    return attrs, values
+
+
+def draw(text, base_spec):
+    """The entry as the status bar draws it: {"text": what shows, "segments": [[style, text], ...]}."""
+    base = apply_style((set(), {}), base_spec, (set(), {}))
+    current = [base]
+    segments = []
+
+    def put(piece):
+        attrs, values = current[0]
+        key = ",".join(sorted(attrs) + ["%s=%s" % kv for kv in sorted(values.items())])
+        if segments and segments[-1][0] == key:
+            segments[-1][1] += piece
+        else:
+            segments.append([key, piece])
+    i = 0
+    while i < len(text):
+        if text[i] == "#" and i + 1 < len(text) and text[i + 1] != "[":
+            n = 1
+            while i + n < len(text) and text[i + n] == "#":
+                n += 1
+            if i + n < len(text) and text[i + n] == "[":
+                put("#" * (n // 2))
+                if n % 2 == 0:
+                    put("[")
+                    i += n + 1
+                else:
+                    i += n - 1
+                continue
+            put("#" * ((n + 1) // 2))
+            i += n
+            continue
+        if text[i] == "#" and text[i + 1:i + 2] == "[":
+            close = text.find("]", i + 2)
+            if close < 0:
+                raise Unknown("an unterminated #[ in the drawn entry " + text)
+            current[0] = apply_style(current[0], text[i + 2:close], base)
+            i = close + 1
+            continue
+        put(text[i])
+        i += 1
+    segments = [s for s in segments if s[1]]
+    return {"text": "".join(t for _, t in segments), "segments": segments}
+
+
+# ---- targets ----
+
+def find_session(state, spec, must=True):
+    if spec.startswith("$"):
+        found = [s for s in state["sessions"] if s["id"] == spec]
+    elif spec.startswith("="):
+        found = [s for s in state["sessions"] if s["name"] == spec[1:]]
+    else:
+        found = ([s for s in state["sessions"] if s["name"] == spec]
+                 or [s for s in state["sessions"] if s["name"].startswith(spec)]
+                 or [s for s in state["sessions"] if fnmatch.fnmatchcase(s["name"], spec)])
+    if len(found) == 1:
+        return found[0]
+    if must:
+        raise TmuxError("can't find session: " + spec)
+    return None
+
+
+def client_window(state):
+    pane = os.environ.get("TMUX_PANE") if os.environ.get("TMUX") else None
+    return next((w for w in state["windows"] if pane and w["pane"] == pane), None)
+
+
+def find_window(state, target):
+    if target is None:
+        w = client_window(state)
+        if w is None:
+            raise Unknown("a window command with no -t target and no tmux client")
+        return w
+    if target.startswith("@"):
+        found = [w for w in state["windows"] if w["id"] == target]
+    elif target.startswith("%"):
+        found = [w for w in state["windows"] if w["pane"] == target]
+    elif ":" in target:
+        session_part, window_part = target.split(":", 1)
+        if not session_part:
+            raise Unknown("a target with no session: " + target)
+        s = find_session(state, session_part)
+        window_part = re.sub(r"\.\d+$", "", window_part)
+        listed = windows_of(state, s)
+        if window_part == "":
+            found = [w for w in listed if w["id"] == s.get("active")]
+        elif window_part.startswith("@"):
+            found = [w for w in listed if w["id"] == window_part]
+        elif window_part.isdigit():
+            found = [w for w in listed if w["index"] == int(window_part)]
+        elif window_part.startswith("="):
+            found = [w for w in listed if w["name"] == window_part[1:]]
+        else:  # tmux: an exact name, then a unique prefix, then a pattern
+            found = ([w for w in listed if w["name"] == window_part]
+                     or [w for w in listed if w["name"].startswith(window_part)]
+                     or [w for w in listed if fnmatch.fnmatchcase(w["name"], window_part)])
+    else:
+        s = find_session(state, target, must=False)
+        found = [w for w in windows_of(state, s) if w["id"] == s.get("active")] if s else []
+    if len(found) != 1:
+        raise TmuxError("can't find window: " + target)
+    return found[0]
+
+
+def session_target(state, target):
+    if target is None:
+        w = client_window(state)
+        if w is None:
+            raise Unknown("a session command with no -t target and no tmux client")
+        return session_of(state, w)
+    if target.startswith(("@", "%")):
+        return session_of(state, find_window(state, target))
+    return find_session(state, target.split(":", 1)[0])
+
+
+def place(state, target):
+    """(session, index or None) for new-window -t and move-window -t."""
+    if target is None:
+        raise Unknown("new-window or move-window with no -t target")
+    session_part, _, window_part = target.partition(":")
+    s = find_session(state, session_part)
+    if window_part == "":
+        return s, None
+    if window_part.isdigit():
+        return s, int(window_part)
+    raise Unknown("a new-window target the fake does not know: " + target)
+
+
+def free_index(state, s):
+    i = int(option(state, None, s, "base-index") or 0)
+    used = {w["index"] for w in windows_of(state, s)}
+    while i in used:
+        i += 1
+    return i
+
+
+# ---- commands ----
+
+def parse(spec, args):
+    valued, simple, j = set(), set(), 0
+    while j < len(spec):
+        if spec[j + 1:j + 2] == ":":
+            valued.add(spec[j])
+            j += 2
+        else:
+            simple.add(spec[j])
+            j += 1
+    flags, i = {}, 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if not arg.startswith("-") or arg == "-":
+            break
+        k = 1
+        while k < len(arg):
+            c = arg[k]
+            if c in valued:
+                if k + 1 < len(arg):
+                    value = arg[k + 1:]
+                elif i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+                else:
+                    raise Unknown("-%s with no value" % c)
+                flags.setdefault(c, []).append(value)
+                break
+            if c not in simple:
+                raise Unknown("the flag -%s" % c)
+            flags[c] = True
+            k += 1
+        i += 1
+    return flags, args[i:]
+
+
+def get(flags, c):
+    value = flags.get(c)
+    return value[-1] if isinstance(value, list) else None
+
+
+def command_name(command):
+    words = [os.path.basename(c) for c in command]
+    if "claude" in words:
+        return "claude"
+    if not command or not command[0].strip():
+        return "bash"
+    return os.path.basename(command[0].split()[0])
+
+
+def print_format(state, w, s, flags, default):
+    if "P" in flags:
+        print(expand(context(state, w, s), get(flags, "F") or default))
+
+
+def open_window(state, s, index, flags, command):
+    n = state.get("next", 1)
+    state["next"] = n + 1
+    w = {"id": "@%d" % n, "pane": "%%%d" % n, "session": s["name"], "index": index, "dead": 0,
+         "command": command_name(command), "cwd": get(flags, "c") or os.environ.get("HOME", "/"), "options": {},
+         "pane_options": {}, "first": command, "env": flags.get("e", []), "name": ""}
+    state["windows"].append(w)
+    name = get(flags, "n")
+    if name is not None:  # tmux expands -n as a format and turns automatic-rename off for a named window
+        w["name"] = expand(context(state, w, s), name)
+        w["options"]["automatic-rename"] = "off"
+    else:
+        w["name"] = w["command"]
+    return w
+
+
+def v_new_session(state, args):
+    flags, command = parse("Ac:dDe:EF:f:n:Ps:t:x:Xy:", args)
+    if "d" not in flags:
+        raise Unknown("new-session without -d (it would attach)")
+    for c in "ADEXft":
+        if c in flags:
+            raise Unknown("new-session -" + c)
+    name = get(flags, "s")
+    if name is None:
+        raise Unknown("new-session without -s")
+    if any(s["name"] == name for s in state["sessions"]):
+        raise TmuxError("duplicate session: " + name)
+    n = state.get("next_session", 0)
+    state["next_session"] = n + 1
+    s = {"name": name, "id": "$%d" % n, "options": {}, "active": None}
+    state["sessions"].append(s)
+    w = open_window(state, s, free_index(state, s), flags, command)
+    s["active"] = w["id"]
+    print_format(state, w, s, flags, "#{session_name}:")
+
+
+def v_new_window(state, args):
+    flags, command = parse("abc:de:F:kn:PSt:", args)
+    for c in "abkS":
+        if c in flags:
+            raise Unknown("new-window -" + c)
+    s, index = place(state, get(flags, "t"))
+    if index is not None and any(w["index"] == index for w in windows_of(state, s)):
+        raise TmuxError("create window failed: index %d in use" % index)
+    w = open_window(state, s, free_index(state, s) if index is None else index, flags, command)
+    if "d" not in flags:
+        s["active"] = w["id"]
+    print_format(state, w, s, flags, "#{session_name}:#{window_index}.#{pane_index}")
+
+
+def v_respawn_window(state, args):
+    flags, command = parse("c:e:kt:", args)
+    w = find_window(state, get(flags, "t"))
+    if not w["dead"] and "k" not in flags:
+        raise TmuxError("respawn window failed: pane %s still active" % w["pane"])
+    append(".respawns", {"wid": w["id"], "state": copy.deepcopy(state)})
+    w.update(dead=0, command=command_name(command), respawned=command)
+    if get(flags, "c"):
+        w["cwd"] = get(flags, "c")
+
+
+def v_kill_window(state, args):
+    flags, rest = parse("at:", args)
+    if "a" in flags or rest:
+        raise Unknown("kill-window " + " ".join(args))
+    w = find_window(state, get(flags, "t"))
+    state["windows"].remove(w)
+    s = session_of(state, w)
+    left = windows_of(state, s)
+    if not left:  # a session with no window ends
+        state["sessions"].remove(s)
+    elif s.get("active") == w["id"]:
+        s["active"] = left[0]["id"]
+
+
+def v_list_windows(state, args):
+    flags, rest = parse("aF:f:t:", args)
+    if rest:
+        raise Unknown("list-windows " + " ".join(args))
+    sessions = state["sessions"] if "a" in flags else [session_target(state, get(flags, "t"))]
+    fmt = get(flags, "F") or (("#{session_name}:" if "a" in flags else "") +
+                              "#{window_index}: #{window_name}#{window_raw_flags} (#{window_panes} panes)")
+    for s in sessions:
+        for w in windows_of(state, s):
+            ctx = context(state, w, s)
+            if "f" in flags and not true(expand(ctx, get(flags, "f"))):
+                continue
+            print(expand(ctx, fmt))
+
+
+def v_list_panes(state, args):
+    flags, rest = parse("aF:f:st:", args)
+    if rest:
+        raise Unknown("list-panes " + " ".join(args))
+    if "a" in flags:
+        windows = list(state["windows"])
+    elif "s" in flags:
+        windows = windows_of(state, session_target(state, get(flags, "t")))
+    else:
+        windows = [find_window(state, get(flags, "t"))]
+    for w in windows:
+        ctx = context(state, w, session_of(state, w))
+        if "f" in flags and not true(expand(ctx, get(flags, "f"))):
+            continue
+        print(expand(ctx, get(flags, "F") or "#{pane_index}: #{pane_id}"))
+
+
+def v_list_sessions(state, args):
+    flags, rest = parse("F:f:", args)
+    if rest:
+        raise Unknown("list-sessions " + " ".join(args))
+    for s in state["sessions"]:
+        ctx = context(state, None, s)
+        if "f" in flags and not true(expand(ctx, get(flags, "f"))):
+            continue
+        print(expand(ctx, get(flags, "F") or "#{session_name}: #{session_windows} windows"))
+
+
+def v_has_session(state, args):
+    flags, rest = parse("t:", args)
+    if rest:
+        raise Unknown("has-session " + " ".join(args))
+    session_target(state, get(flags, "t"))
+
+
+def scope_of(name, flags):
+    if name.startswith("@"):
+        return "server" if "s" in flags else "pane" if "p" in flags else "window" if "w" in flags else "session"
+    if name in PANE and "p" in flags:
+        return "pane"
+    for scope, names in (("window", WINDOW), ("session", SESSION), ("server", SERVER)):
+        if name in names:
+            return scope
+    raise Unknown("the option " + name)
+
+
+def store_for(state, scope, flags):
+    """(store, window, session) an option of scope is set in or shown from."""
+    if "g" in flags:
+        return state["globals"]["window" if scope == "pane" else scope], None, None
+    if scope == "server":
+        return state["globals"]["server"], None, None
+    if scope in ("window", "pane"):
+        w = find_window(state, get(flags, "t"))
+        return (w["pane_options"] if scope == "pane" else w["options"]), w, session_of(state, w)
+    s = session_target(state, get(flags, "t"))
+    return s["options"], None, s
+
+
+def v_set_option(state, args, window=False):
+    flags, rest = parse("aFgopqst:uUw" if not window else "aFgoqt:uU", args)
+    if window:
+        flags["w"] = True
+    if "U" in flags:
+        raise Unknown("set-option -U")
+    if not rest or len(rest) > 2:
+        raise Unknown("set-option " + " ".join(args))
+    name, value = rest[0], rest[1] if len(rest) > 1 else None
+    scope = scope_of(name, flags)
+    store, w, s = store_for(state, scope, flags)
+    if "u" in flags:
+        default = DEFAULTS["window" if scope == "pane" else scope].get(name)
+        if "g" in flags and default is not None:
+            store[name] = default
+        else:
+            store.pop(name, None)
+        return
+    if "o" in flags and name in store:
+        raise TmuxError("already set: " + name)
+    if value is None:
+        if name.startswith("@"):
+            raise TmuxError("empty value")
+        value = "off" if store.get(name, option(state, w, s, name)) == "on" else "on"
+    if "F" in flags:
+        value = expand(context(state, w, s), value)
+    if "a" in flags:
+        value = store.get(name, "") + value
+    store[name] = value
+
+
+def reads_formats(names):
+    return any(n in ("window-status-format", "window-status-current-format") for n in names)
+
+
+def v_show_options(state, args, window=False):
+    flags, rest = parse("AgHpqst:vw" if not window else "gvt:", args)
+    if window:
+        flags["w"] = True
+    if "A" in flags or "H" in flags or len(rest) > 1:
+        raise Unknown("show-options " + " ".join(args))
+    if state.get("fail_show") and (not rest or reads_formats(rest)):
+        raise TmuxError("server exited unexpectedly")
+    if rest:
+        name = rest[0]
+        try:
+            scope = scope_of(name, flags)
+        except Unknown:
+            if "q" in flags:
+                return
+            raise
+        store = store_for(state, scope, flags)[0]
+        if name not in store:
+            if name.startswith("@") and "q" not in flags:
+                raise TmuxError("invalid option: " + name)
+            return
+        items = [(name, store[name])]
+    else:
+        scope = "server" if "s" in flags else "window" if ("w" in flags or "p" in flags) else "session"
+        items = sorted(store_for(state, scope, flags)[0].items())
+    for name, value in items:
+        if "v" in flags:
+            print(value)
+        elif re.fullmatch(r"[A-Za-z0-9_./:=+-]+", value):
+            print(name, value)
+        else:
+            print(name, '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$") + '"')
+
+
+def v_display_message(state, args):
+    flags, rest = parse("aCc:d:lINpt:F:v", args)
+    if "p" not in flags or set(flags) & set("aCcdINv"):
+        raise Unknown("display-message " + " ".join(args))
+    fmt = get(flags, "F") if "F" in flags else (rest[0] if rest else "")
+    if state.get("fail_show") and "window-status" in fmt:
+        raise TmuxError("server exited unexpectedly")
+    target = get(flags, "t")
+    if target is None:
+        w = client_window(state)
+        s = session_of(state, w) if w else state["sessions"][0]
+        w = w or next((x for x in windows_of(state, s) if x["id"] == s.get("active")), None)
+    elif target.startswith(("@", "%")) or target.split(":", 1)[1:2] not in ([], [""]):
+        w = find_window(state, target)
+        s = session_of(state, w)
+    else:
+        s = session_target(state, target)
+        w = next((x for x in windows_of(state, s) if x["id"] == s.get("active")), None)
+    print(fmt if "l" in flags else expand(context(state, w, s), fmt))
+
+
+def v_rename_window(state, args):
+    flags, rest = parse("t:", args)
+    if len(rest) != 1:
+        raise Unknown("rename-window " + " ".join(args))
+    w = find_window(state, get(flags, "t"))
+    w["name"] = expand(context(state, w, session_of(state, w)), rest[0])
+    w["options"]["automatic-rename"] = "off"
+
+
+def v_select_window(state, args):
+    flags, rest = parse("lnpTt:", args)
+    if set(flags) & set("lnpT") or rest:
+        raise Unknown("select-window " + " ".join(args))
+    w = find_window(state, get(flags, "t"))
+    session_of(state, w)["active"] = w["id"]
+
+
+def v_move_window(state, args):
+    flags, rest = parse("abdkrs:t:", args)
+    if set(flags) & set("abkr") or rest:
+        raise Unknown("move-window " + " ".join(args))
+    w = find_window(state, get(flags, "s"))
+    s, index = place(state, get(flags, "t"))
+    index = free_index(state, s) if index is None else index
+    if any(x["index"] == index and x is not w for x in windows_of(state, s)):
+        raise TmuxError("index in use: %d" % index)
+    w["session"], w["index"] = s["name"], index
+
+
+def v_switch_client(state, args):
+    parse("c:EFlnO:pt:rT:Z", args)
+    if not os.environ.get("TMUX"):
+        raise TmuxError("no current client")
+
+
+def v_attach_session(state, args):
+    parse("c:dEf:rt:x", args)
+    if os.environ.get("TMUX"):
+        raise TmuxError("sessions should be nested with care, unset $TMUX to force")
+
+
+def v_fake_refresh(state, args):
+    """A status refresh: automatic renaming, then every window's entry, current and not, as JSON."""
+    jobs = "pending" if args == ["--pending"] else "run"
+    for w in state["windows"]:
+        s = session_of(state, w)
+        if option(state, w, s, "automatic-rename") == "on":
+            w["name"] = expand(context(state, w, s, None, jobs), option(state, w, s, "automatic-rename-format") or "")
+    entries = {}
+    for s in state["sessions"]:
+        for w in windows_of(state, s):
+            entry = {"session": s["name"], "name": w["name"], "index": w["index"], "dead": w["dead"]}
+            for variant, fmt, style in (("other", "window-status-format", "window-status-style"),
+                                        ("current", "window-status-current-format", "window-status-current-style")):
+                ctx = context(state, w, s, variant, jobs)
+                entry[variant] = draw(expand(ctx, option(state, w, s, fmt) or ""), option(state, w, s, style) or "")
+            entries[w["id"]] = entry
+    print(json.dumps(entries))
+
+
+def v_fake_program_rename(state, args):
+    """The program in a window renames it (an escape sequence): tmux allows it only with allow-rename on."""
+    w = find_window(state, args[0])
+    s = session_of(state, w)
+    if option(state, w, s, "allow-rename") == "on":
+        w["name"] = args[1]
+        w["options"]["automatic-rename"] = "off"
+
+
+VERBS = {"new-session": v_new_session, "new-window": v_new_window, "respawn-window": v_respawn_window,
+         "kill-window": v_kill_window, "list-windows": v_list_windows, "list-panes": v_list_panes,
+         "list-sessions": v_list_sessions, "has-session": v_has_session, "set-option": v_set_option,
+         "set-window-option": lambda state, args: v_set_option(state, args, window=True),
+         "show-options": v_show_options,
+         "show-window-options": lambda state, args: v_show_options(state, args, window=True),
+         "display-message": v_display_message, "rename-window": v_rename_window, "select-window": v_select_window,
+         "move-window": v_move_window, "switch-client": v_switch_client, "attach-session": v_attach_session,
+         "fake-refresh": v_fake_refresh, "fake-program-rename": v_fake_program_rename}
+
+
+def run(argv):
+    state = load()
+    i = 0
+    while i < len(argv) and argv[i].startswith("-"):
+        if argv[i] in ("-L", "-S", "-f"):
+            i += 2
+        elif argv[i] in ("-u", "-2", "-N"):
+            i += 1
+        else:
+            raise Unknown("the tmux option " + argv[i])
+    commands, current = [], []
+    for arg in argv[i:]:
+        if arg == ";":
+            commands.append(current)
+            current = []
+        else:
+            current.append(arg)
+    commands.append(current)
+    for command in commands:
+        if not command:
+            raise Unknown("an empty tmux command")
+        verb = VERB_ALIASES.get(command[0], command[0])
+        handler = VERBS.get(verb)
+        if handler is None:
+            raise Unknown("the command " + command[0])
+        if not state["sessions"] and verb not in ("new-session", "fake-refresh", "fake-program-rename"):
+            raise TmuxError("no server running on /fake/tmux-test/default")
+        handler(state, command[1:])
+    save(state)
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    argv = sys.argv[1:]
+    origin = os.environ.get("FAKE_ORIGIN", "")
+    if not argv or not argv[0].startswith("fake-"):
+        append(".calls", {"origin": origin, "argv": argv, "TMUX": os.environ.get("TMUX", "")})
+    try:
+        run(argv)
+    except Unknown as error:
+        append(".errors", {"origin": origin, "argv": argv, "error": str(error)})
+        print("fake tmux does not know: " + str(error), file=sys.stderr)
+        sys.exit(2)
+    except TmuxError as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+'''
+CLAUDE = """#!/usr/bin/env bash
+# Stub claude: `claude agents --json` lists no session; anything else is recorded.
+if [ "${1:-} ${2:-}" = "agents --json" ]; then echo '[]'; exit 0; fi
+printf '%s\\n' "$*" >> "$STAGE_TEST_OUT/claude-calls"
+"""
+NOTIFY = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$STAGE_TEST_OUT/notifications\"\n"
+failed = 0
+lock = threading.Lock()
+here = threading.local()  # the lines of the case this thread runs, printed in order at the end
+
+
+def report(ok, name, detail=""):
+    global failed
+    line = f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({str(detail)[:1500]})")
+    with lock:
+        failed += not ok
+    if getattr(here, "lines", None) is not None:
+        here.lines.append(line)
+    else:
+        print(line)
+
+
+def note(line):
+    if getattr(here, "lines", None) is not None:
+        here.lines.append(line)
+    else:
+        print(line)
+
+
+def write(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+def lines_of(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+    except OSError:
+        return []
+
+
+def places(text):
+    """Every title in a drawn entry: the texts between the theme's markers « »."""
+    return re.findall(r"«(.*?)»", text or "")
+
+
+def index_lines(output):
+    """{job id: (group heading, line)} from bin/jobs' index."""
+    group, found = None, {}
+    for line in output.splitlines():
+        heading = re.match(r"^([A-Z][A-Z ]+) \(\d+\)$", line)
+        if heading:
+            group = heading.group(1)
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            found[parts[1]] = (group, line)
+    return found
+
+
+class Factory:
+    """A throwaway factory root (a copy of bin/), job folders, stubs on PATH and a fake tmux server whose global
+    window-list formats are the developer's theme. dispatcher: run bin/factory first, as the developer does."""
+
+    def __init__(self, case, theme=THEME, folder="factory", jobs=(JOB,), dispatcher=True):
+        self.base = case
+        self.root = os.path.join(case, folder)
+        self.out = os.path.join(case, "out")
+        self.home = os.path.join(case, "home")
+        self.project = os.path.join(case, "project")
+        for path in (self.out, self.home, self.project, os.path.join(self.root, "jobs")):
+            os.makedirs(path, exist_ok=True)
+        shutil.copytree(os.path.join(root, "bin"), os.path.join(self.root, "bin"),
+                        ignore=shutil.ignore_patterns("__pycache__", "*-test", "*-test.py"))
+        self.stubs = os.path.join(case, "stubs")
+        self.bare = os.path.join(case, "stubs-no-tmux")
+        write(os.path.join(self.stubs, "tmux"), TMUX, 0o755)
+        for folder_ in (self.stubs, self.bare):
+            write(os.path.join(folder_, "claude"), CLAUDE, 0o755)
+            write(os.path.join(folder_, "notify-send"), NOTIFY, 0o755)
+        self.tools = os.path.join(case, "tools")
+        os.makedirs(self.tools)
+        os.symlink(os.path.realpath(sys.executable), os.path.join(self.tools, "python3"))
+        for tool in TOOLS:
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(self.tools, tool))
+        self.state_path = os.path.join(case, "tmux.json")
+        window = {"allow-rename": "on", "automatic-rename": "on"}  # the developer's tmux.conf
+        if theme is not None:
+            window.update({"window-status-format": theme[0], "window-status-current-format": theme[1]})
+        write(self.state_path, json.dumps({"sessions": [], "windows": [], "config": {"window": window}}))
+        self.marker = os.path.join(case, "marker")
+        self.snaps = 0
+        for job in jobs:
+            self.add_job(job)
+        self.first_factory = self.run("factory") if dispatcher else None
+
+    # -- running the factory's commands --
+    def env(self, origin, tmux=True, inside=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
+        env.update(PATH=(self.stubs if tmux else self.bare) + os.pathsep + self.tools, HOME=self.home,
+                   XDG_DATA_HOME=os.path.join(self.home, "xdg"), STAGE_TEST_TMUX=self.state_path,
+                   STAGE_TEST_OUT=self.out, FAKE_ORIGIN=origin, PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+        if inside:  # as if called from inside a tmux client, in the window whose pane is `inside`
+            env.update(TMUX=os.path.join(self.base, "no-such-socket") + ",4242,0", TMUX_PANE=inside)
+        return env
+
+    def run(self, script, *args, tmux=True, inside=None, origin=None):
+        try:
+            return subprocess.run([os.path.join(self.root, "bin", script), *args], cwd=self.out,
+                                  env=self.env(origin or script, tmux, inside), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=180)
+        except (OSError, subprocess.SubprocessError) as error:
+            return subprocess.CompletedProcess([script, *args], 127, "", f"could not run {script}: {error}")
+
+    def record(self, *pairs, job=JOB, **kw):
+        return self.run("foreman-state", job, *pairs, **kw)
+
+    def start(self, job=JOB, *options):
+        """(result, ids of the windows it opened)."""
+        before = self.window_ids()
+        done = self.run("start-foreman", job, *options)
+        return done, sorted(self.window_ids() - before, key=lambda w: int(w[1:]))
+
+    def tmux(self, *args, origin="developer"):
+        """Run the fake tmux directly: as the developer, or (fake-* verbs) as the server."""
+        return subprocess.run([os.path.join(self.stubs, "tmux"), *args], cwd=self.home, env=self.env(origin),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+
+    def refresh(self, pending=False):
+        """A status refresh: {window id: {name, index, dead, other: entry, current: entry}}."""
+        done = self.tmux("fake-refresh", *(["--pending"] if pending else []), origin="server")
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            return {"error": done.stderr}
+
+    def titles(self, wid, entries=None):
+        """(title when not current, title when current), each the one text between « », or None."""
+        entry = (self.refresh() if entries is None else entries).get(wid)
+        if not isinstance(entry, dict):
+            return None
+        found = tuple(places(entry[v]["text"]) for v in ("other", "current"))
+        return tuple(p[0] if len(p) == 1 else p for p in found)
+
+    def expect(self, wid, want, name, entries=None):
+        got = self.titles(wid, entries)
+        report(got == (want, want), name, f"got {got!r}, want {want!r}")
+
+    # -- the fake server --
+    def state(self):
+        with open(self.state_path, encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def put(self, state):
+        write(self.state_path, json.dumps(state))
+
+    def window_ids(self):
+        return {w["id"] for w in self.state()["windows"]}
+
+    def window(self, wid):
+        return next((w for w in self.state()["windows"] if w["id"] == wid), None)
+
+    def change(self, wid, **values):
+        state = self.state()
+        for w in state["windows"]:
+            if w["id"] == wid:
+                w.update(values)
+        self.put(state)
+
+    def drop(self, wid):
+        state = self.state()
+        state["windows"] = [w for w in state["windows"] if w["id"] != wid]
+        self.put(state)
+
+    def dispatcher_id(self):
+        return next((w["id"] for w in self.state()["windows"] if w["name"] == "dispatcher"), None)
+
+    def extra_window(self, name, session="factory", options=None, command="vim"):
+        """A window not opened by the factory (the developer's, or an earlier factory version's)."""
+        state = self.state()
+        s = next((x for x in state["sessions"] if x["name"] == session), None)
+        if s is None:
+            n = state.get("next_session", 0)
+            state["next_session"] = n + 1
+            s = {"name": session, "id": "$%d" % n, "options": {}, "active": None}
+            state["sessions"].append(s)
+        n = state.get("next", 1)
+        state["next"] = n + 1
+        used = [w["index"] for w in state["windows"] if w["session"] == session]
+        w = {"id": "@%d" % n, "pane": "%%%d" % n, "session": session, "index": max(used) + 1 if used else 0,
+             "dead": 0, "command": command, "cwd": self.home, "options": dict(options or {"automatic-rename": "off"}),
+             "pane_options": {}, "first": [command], "env": [], "name": name}
+        state["windows"].append(w)
+        if s["active"] is None:
+            s["active"] = w["id"]
+        self.put(state)
+        return w["id"]
+
+    def old_window(self, job, dead=0):
+        """A foreman window as an earlier factory version opened it: named by the job id, nothing else set."""
+        wid = self.extra_window(job, options={"remain-on-exit": "on", "automatic-rename": "off"}, command="claude")
+        self.change(wid, dead=dead)
+        write(self.job_file(job, "foreman.session"), f"window=factory:{job}\nsession_id=00000000-0000-4000-8000-"
+              f"000000000001\nname={job}\nstarted=2026-12-16 09:00\nmode=start\n")
+        return wid
+
+    def calls(self, origin):
+        return [c for c in lines_of(self.state_path + ".calls") if c["origin"] == origin]
+
+    def respawns(self):
+        return lines_of(self.state_path + ".respawns")
+
+    def check_fake(self, label):
+        errors = lines_of(self.state_path + ".errors")
+        report(not errors, f"{label}: the fake tmux met no verb, flag, option or format it does not know",
+               json.dumps(errors[:3]))
+
+    # -- job folders --
+    def job_file(self, job, *parts):
+        return os.path.join(self.root, "jobs", job, *parts)
+
+    def add_job(self, job, kind="feature", status="build"):
+        project = "" if kind == "improve" else f"- **Project:** shop\n- **Project path:** {self.project}\n"
+        write(self.job_file(job, "job.md"), f"# Job: {job}\n\n- **Type:** {kind}\n{project}- **Worktree:** /w\n"
+              f"- **Status:** {status}\n- **Opened:** 2026-12-17 09:00\n\n## Log\n")
+
+    def set_status(self, job, status):
+        path = self.job_file(job, "job.md")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        write(path, re.sub(r"^- \*\*Status:\*\* .*$", f"- **Status:** {status}", text, flags=re.M))
+
+    def read(self, *parts):
+        try:
+            with open(os.path.join(self.root, "jobs", *parts), encoding="utf-8") as handle:
+                return handle.read()
+        except OSError:
+            return None
+
+    def notifications(self):
+        try:
+            with open(os.path.join(self.out, "notifications"), encoding="utf-8") as handle:
+                return handle.read().splitlines()
+        except OSError:
+            return []
+
+    def snapshot(self):
+        """Save the jobs folder and the fake server, so each lookup starts from the same place."""
+        self.snaps += 1
+        snap = os.path.join(self.base, "snap-%d" % self.snaps)
+        shutil.copytree(os.path.join(self.root, "jobs"), os.path.join(snap, "jobs"), symlinks=True)
+        shutil.copy(self.state_path, os.path.join(snap, "tmux.json"))
+        return snap
+
+    def restore(self, snap):
+        shutil.rmtree(os.path.join(self.root, "jobs"))
+        shutil.copytree(os.path.join(snap, "jobs"), os.path.join(self.root, "jobs"), symlinks=True)
+        shutil.copy(os.path.join(snap, "tmux.json"), self.state_path)
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+# ---- lookups by job id (criteria 14 to 18) ----
+
+def live_lookups(f, job, wid, stage, label, index=True):
+    """[14] Every lookup by job id finds the live window wid of job."""
+    snap = f.snapshot()
+    if index:
+        done = f.run("jobs")
+        group, line = index_lines(done.stdout).get(job, (None, ""))
+        report(group == "RUNNING" and line.rstrip().endswith(stage) and "dead" not in line,
+               f"{label}: bin/jobs lists the job under RUNNING with its stage, not as dead", done.stdout + done.stderr)
+    session_before = f.read(job, "foreman.session")
+    for option in ("--resume", "--restart"):
+        f.restore(snap)
+        before = f.window_ids()
+        done = f.run("start-foreman", job, option)
+        report(done.returncode != 0 and "still running" in done.stderr and f.window_ids() == before
+               and f.read(job, "foreman.session") == session_before,
+               f"{label}: start-foreman {option} refuses, saying a foreman is still running, and starts nothing",
+               f"exit {done.returncode}: {done.stderr.strip()}")
+    f.restore(snap)
+    before = f.window_ids()
+    done = f.run("close-foreman", job)
+    report(done.returncode == 0 and done.stdout.strip() == f"close-foreman: {job}: closed 1 window(s)"
+           and f.window_ids() == before - {wid},
+           f"{label}: close-foreman closes it, exits 0 and reports 1 window closed",
+           f"exit {done.returncode}: {done.stdout.strip()} {done.stderr.strip()}")
+    f.restore(snap)
+    f.set_status(job, "merged")
+    done = f.run("cleanup")
+    report(re.search(rf"^  {re.escape(job)}  .*foreman window still live", done.stdout, re.M) is not None,
+           f"{label}: for a closed job, a cleanup dry run keeps it as 'foreman window still live'", done.stdout)
+    done = f.run("cleanup", "--yes", job)
+    report(os.path.isdir(f.job_file(job)) and wid in f.window_ids() and f"removed {job}" not in done.stdout,
+           f"{label}: for a closed job, cleanup --yes keeps it and removes nothing", done.stdout + done.stderr)
+    f.restore(snap)
+
+
+def dead_lookups(f, job, wid, stage, label, title):
+    """[15] Every lookup by job id finds the window wid of job once its pane is dead; [21] a recovered window shows
+    the recorded title at the first refresh."""
+    f.change(wid, dead=1)
+    snap = f.snapshot()
+    done = f.run("jobs")
+    group, line = index_lines(done.stdout).get(job, (None, ""))
+    report("dead: Claude process exited" in line, f"{label}: bin/jobs shows 'dead: Claude process exited'",
+           done.stdout + done.stderr)
+    for option in ("--resume", "--restart"):
+        f.restore(snap)
+        before = f.window_ids()
+        done, new = f.start(job, option)
+        after = f.window_ids()
+        live = len(new) == 1 and not f.window(new[0])["dead"]
+        report(done.returncode == 0 and wid not in after and live and after == (before - {wid}) | set(new),
+               f"{label}: start-foreman {option} closes the dead window and starts one new live window",
+               f"exit {done.returncode}: {done.stderr.strip()} new {new}")
+        if new:
+            f.expect(new[0], title, f"[21] {label}: after {option} the new window shows {title!r} at the first "
+                                    "refresh, with no further state recording")
+    f.restore(snap)
+    f.set_status(job, "merged")
+    done = f.run("cleanup", "--yes", job)
+    report(not os.path.exists(f.job_file(job)) and wid not in f.window_ids() and f"removed {job}" in done.stdout,
+           f"{label}: for a closed job, cleanup --yes removes the job and closes the window",
+           done.stdout + done.stderr)
+    f.restore(snap)
+
+
+# ---- the cases ----
+
+def test_title_follows_state(case):
+    f = Factory(case)
+    done, new = f.start(JOB)
+    report(done.returncode == 0 and len(new) == 1, "[20] start-foreman J (a fresh start) opens one window",
+           f"exit {done.returncode}: {done.stderr.strip()} new {new}")
+    if not new:
+        return
+    w = new[0]
+    f.expect(w, JOB, "[20][2] with no foreman state, the title is exactly J, with no empty brackets")
+    steps = [
+        (["stage=design"], f"{JOB} [design]", "[1][5] stage=design: the next refresh shows exactly 'J [design]'"),
+        (["stage=design"], f"{JOB} [design]", "[5] the same stage again: the title stays and nothing fails"),
+        (["stage=review"], f"{JOB} [review]", "[5] a new stage shows at the very next refresh (no cache, no delay)"),
+        (["waiting=review/01-gate.html"], f"{JOB} [review]", "[3][5] a waiting page adds no waiting marker"),
+        (["waiting_since=2026-12-17 10:00"], f"{JOB} [review]", "[5] waiting_since alone leaves the title"),
+        (["stage=gate", "waiting=review/02-gate.html"], f"{JOB} [gate]", "[5] stage and waiting in one call"),
+        (["waiting="], f"{JOB} [gate]", "[3] clearing the waiting page leaves the title"),
+        (["stage="], JOB, "[2][5] stage= after a stage goes back to the bare job id"),
+        (["waiting=review/03-gate.html"], JOB, "[3] a waiting page with an empty stage: the title is J"),
+        (["waiting=", "stage=build"], f"{JOB} [build]", "[5] waiting cleared and a stage in one call"),
+        (["finished=gate-answered"], f"{JOB} [finished]", "[4][5] finished set: 'J [finished]'"),
+        (["stage=docs"], f"{JOB} [finished]", "[4] finished set, whatever the stage: 'J [finished]'"),
+        (["finished="], f"{JOB} [docs]", "[5] finished cleared: the recorded stage shows again"),
+        (["stage=", "finished=escalated-stopped"], f"{JOB} [finished]", "[4] finished with an empty stage"),
+    ]
+    for pairs, want, name in steps:
+        done = f.record(*pairs)
+        got = f.titles(w)
+        report(done.returncode == 0 and got == (want, want), name,
+               f"exit {done.returncode}: {done.stderr.strip()} got {got!r}, want {want!r}")
+    f.check_fake("[1-5]")
+
+
+def test_job_types(case):
+    """[1] Feature, bug, release, incident and improvement jobs all get the title."""
+    kinds = {"20261217-a-bug": "bug", "20261217-a-release": "release", "20261217-an-incident": "incident",
+             "20261217-improve-x": "improve"}
+    f = Factory(case, jobs=())
+    for job, kind in kinds.items():
+        f.add_job(job, kind=kind)
+        done, new = f.start(job)
+        f.record("stage=build", job=job)
+        if done.returncode or len(new) != 1:
+            report(False, f"[1] a {kind} job's foreman starts", done.stderr)
+            continue
+        f.expect(new[0], f"{job} [build]", f"[1] a {kind} job's window is titled 'J [build]'")
+
+
+def test_no_job_folder(case):
+    """[2] Edge: the job folder removed while a window remains: the title falls back to J."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[2] start-foreman opens a window", done.stderr)
+        return
+    shutil.rmtree(f.job_file(JOB))
+    f.expect(new[0], JOB, "[2] with no job folder, the title is exactly J")
+
+
+def test_refusals_keep_title(case):
+    """[6] A call bin/foreman-state refuses leaves the title as it was."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[6] start-foreman opens a window", done.stderr)
+        return
+    want = f"{JOB} [build]"
+    calls = [((JOB, "colour=red"), "an unknown key"), ((JOB, "stage"), "an argument with no '='"),
+             ((JOB,), "no key=value pair"), ((JOB, "stage=a\nb"), "a value with a line break"),
+             (("../" + JOB, "stage=x"), "a job id with a path in it"),
+             ((JOB + "-missing", "stage=x"), "a job with no job folder")]
+    for args, name in calls:
+        done = f.run("foreman-state", *args)
+        got = f.titles(new[0])
+        report(done.returncode != 0 and got == (want, want), f"[6] {name} is refused and the title stays {want!r}",
+               f"exit {done.returncode} got {got!r}")
+
+
+def test_unwritable_keeps_title(case):
+    """[7] When the foreman state cannot be written, the title stays."""
+    if is_root():
+        note("SKIP [7] the state cannot be written: running as root, so permissions do not refuse writing")
+        return
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[7] start-foreman opens a window", done.stderr)
+        return
+    folder = f.job_file(JOB)
+    os.chmod(folder, 0o555)
+    try:
+        done = f.record("stage=docs")
+        got = f.titles(new[0])
+    finally:
+        os.chmod(folder, 0o755)
+    want = f"{JOB} [build]"
+    report(done.returncode != 0 and got == (want, want),
+           "[7] when the foreman state cannot be written, the title stays as before", f"exit {done.returncode} {got!r}")
+
+
+def test_own_job_only(case):
+    """[8] A recording for J changes only J's title."""
+    f = Factory(case, jobs=(JOB, OTHER, TWO))
+    started = {}
+    for job, stage in ((JOB, "design"), (OTHER, "review"), (TWO, "test")):
+        done, new = f.start(job)
+        f.record(f"stage={stage}", job=job)
+        started[job] = new[0] if new else None
+    if None in started.values():
+        report(False, "[8] three foremen start", str(started))
+        return
+    dispatcher = f.dispatcher_id()
+    pane = f.window(started[OTHER])["pane"]
+    done = f.record("stage=build", inside=pane)  # run from inside OTHER's window
+    entries = f.refresh()
+    report(done.returncode == 0, "[8] foreman-state succeeds from inside another job's window", done.stderr)
+    f.expect(started[JOB], f"{JOB} [build]", "[8] J's window shows the new stage", entries)
+    f.expect(started[OTHER], f"{OTHER} [review]",
+             "[8] the window the command was run from (another job's) keeps its title", entries)
+    f.expect(started[TWO], f"{TWO} [test]", "[8] the window of a job whose id starts with J keeps its title", entries)
+    f.expect(dispatcher, "dispatcher", "[8] the dispatcher window keeps its title", entries)
+
+
+def test_several_windows(case):
+    """[9] Every foreman window of J shows J's title; edge: close-foreman closes them all."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[9] start-foreman opens a window", done.stderr)
+        return
+    state = f.state()
+    first = next(w for w in state["windows"] if w["id"] == new[0])
+    n = state.get("next", 1)
+    second = json.loads(json.dumps(first))  # a second window of J, set up the same way
+    second.update(id="@%d" % n, pane="%%%d" % n, index=max(w["index"] for w in state["windows"]) + 1)
+    state["next"] = n + 1
+    state["windows"].append(second)
+    f.put(state)
+    f.record("stage=build")
+    entries = f.refresh()
+    for wid in (first["id"], second["id"]):
+        f.expect(wid, f"{JOB} [build]", f"[9] each of J's two windows ({wid}) shows 'J [build]'", entries)
+    done = f.run("close-foreman", JOB)
+    report(done.stdout.strip() == f"close-foreman: {JOB}: closed 2 window(s)"
+           and not {first["id"], second["id"]} & f.window_ids(),
+           "[9] edge: close-foreman closes every window of J", done.stdout + done.stderr)
+
+
+def test_stop_failed(case):
+    """[10] finished=stop-failed shows 'J [finished]' on a live or dead window; edge: a dead pane keeps its title
+    and computing it never revives or closes the window."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[10] start-foreman opens a window", done.stderr)
+        return
+    dispatcher = f.dispatcher_id()
+    f.record("finished=stop-failed", origin="dispatcher")
+    entries = f.refresh()
+    f.expect(new[0], f"{JOB} [finished]", "[10] after the dispatcher records finished=stop-failed, a live window "
+             "shows 'J [finished]'", entries)
+    f.expect(dispatcher, "dispatcher", "[10] the dispatcher window keeps 'dispatcher'", entries)
+    f.record("finished=")
+    f.change(new[0], dead=1)
+    f.expect(new[0], f"{JOB} [build]", "edge: a dead pane still shows its job's title")
+    f.record("finished=stop-failed", origin="dispatcher")
+    f.expect(new[0], f"{JOB} [finished]", "[10] finished=stop-failed on a dead window shows 'J [finished]'")
+    w = f.window(new[0])
+    report(w is not None and w["dead"] == 1, "edge: computing the title never revives or closes a dead window", w)
+
+
+REFUSALS = [
+    ((JOB, "colour=red"), "foreman-state: unknown key 'colour'; use stage, waiting, waiting_since, finished"),
+    ((JOB, "stage"), "foreman-state: 'stage' is not key=value"),
+    ((JOB,), "foreman-state: usage: foreman-state <job-id> key=value [key=value ...]"),
+    ((JOB, "stage=a\nb"), "foreman-state: the value of stage has a line break"),
+    (("../" + JOB, "stage=x"), f"foreman-state: '../{JOB}' is not a job id"),
+    ((JOB + "-missing", "stage=x"), f"foreman-state: no job folder with a job.md for {JOB}-missing"),
+]
+
+
+def test_foreman_state_never_touches_tmux(case):
+    """[11] bin/foreman-state is unchanged and makes no tmux call, whatever tmux's state; edge: caller inside or
+    outside tmux."""
+    def calls_made(f, label, inside=None):
+        before = f.state()
+        results = [f.record("stage=build", inside=inside), f.record("waiting=review/01-gate.html", inside=inside),
+                   f.record("waiting=", "stage=review", inside=inside)]
+        results += [f.run("foreman-state", *args, inside=inside) for args, _ in REFUSALS]
+        report(not f.calls("foreman-state"), f"[11] {label}: the fake tmux, first on PATH, records no call from "
+               "foreman-state (successes and refusals)", json.dumps(f.calls("foreman-state")[:3]))
+        report(f.state() == before, f"[11] {label}: no server started, no session created, no window opened",
+               "the fake server changed")
+        return results
+
+    f = Factory(os.path.join(case, "no-server"), dispatcher=False)
+    results = calls_made(f, "no tmux server running")
+    ok = [r.returncode == 0 and r.stdout == "" and r.stderr == "" for r in results[:3]]
+    report(all(ok), "[11] a successful call prints nothing and exits 0, as today", [r.stderr for r in results[:3]])
+    for result, (args, message) in zip(results[3:], REFUSALS):
+        report(result.returncode == 1 and result.stdout == "" and result.stderr.strip() == message,
+               f"[11] a refusal exits 1 with the same message as today: {message!r}",
+               f"exit {result.returncode}: {result.stderr.strip()!r}")
+    report(f.notifications() == [f"{JOB}: waiting on review/01-gate.html"],
+           "[11] a new waiting page still sends '<job-id>: waiting on <page>'", f.notifications())
+    report(f.state()["sessions"] == [], "[11] foreman-state never starts a tmux server", f.state()["sessions"])
+
+    f = Factory(os.path.join(case, "inside"))
+    done, new = f.start(JOB)
+    if new:
+        calls_made(f, "a server with session factory and J's window, called from inside a tmux client",
+                   inside=f.window(new[0])["pane"])
+    else:
+        report(False, "[11] start-foreman opens a window", done.stderr)
+
+    f = Factory(os.path.join(case, "other-session"), dispatcher=False)
+    f.extra_window("shell", session="work")
+    calls_made(f, "a server with no session factory")
+
+
+def test_no_tmux_on_path(case):
+    """[12] The title updates when foreman-state runs where tmux cannot be reached."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[12] start-foreman opens a window", done.stderr)
+        return
+    done = f.record("stage=build", tmux=False)
+    report(done.returncode == 0, "[12] foreman-state with no tmux on PATH and no tmux client succeeds", done.stderr)
+    f.expect(new[0], f"{JOB} [build]", "[12] the next status refresh shows 'J [build]'")
+
+
+def test_unreadable_state(case):
+    """[13] The title is computed from the keys that can be read the way foreman-state reads them, else J."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[13] start-foreman opens a window", done.stderr)
+        return
+    path = f.job_file(JOB, "foreman.state")
+    cases = [("stage=build\ncolour=red\na line without an equals sign\nwaiting=review/x.html\n", f"{JOB} [build]",
+              "unknown keys and lines without '=' are ignored"),
+             ("stage=spec\nstage=build\n", f"{JOB} [build]", "a key given twice: the last one counts"),
+             ("not a pair\nalso=not a key\n", JOB, "no key can be read: the title is J"),
+             ("rubbish\nfinished=done\n", f"{JOB} [finished]", "finished read among ignored lines")]
+    for text, want, name in cases:
+        write(path, text)
+        f.expect(new[0], want, f"[13] {name}")
+    if is_root():
+        note("SKIP [13] an unreadable foreman state: running as root, so permissions do not refuse reading")
+    else:
+        write(path, "stage=build\n")
+        os.chmod(path, 0)
+        try:
+            f.expect(new[0], JOB, "[13] a foreman state whose permissions refuse reading gives J, no error message")
+        finally:
+            os.chmod(path, 0o644)
+    os.remove(path)
+    os.mkdir(path)
+    f.expect(new[0], JOB, "[13] a foreman state that is a folder gives J, no error message")
+
+
+def test_lookups_retitled(case):
+    """[14][15][21] Lookups by job id find a window titled 'J [build]', live or dead."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[14] start-foreman opens a window", done.stderr)
+        return
+    f.expect(new[0], f"{JOB} [build]", "[14] the live window is titled 'J [build]'")
+    live_lookups(f, JOB, new[0], "build", "[14] a live window titled 'J [build]'")
+    dead_lookups(f, JOB, new[0], "build", "[15] a dead window titled 'J [build]'", f"{JOB} [build]")
+    f.check_fake("[14][15]")
+
+
+def test_lookups_prefix(case):
+    """[16] Lookups for J ignore J-two's window and the other way round."""
+    f = Factory(case, jobs=(JOB, TWO))
+    done, one = f.start(JOB)
+    f.record("stage=build")
+    done2, two = f.start(TWO)
+    f.record("stage=review", job=TWO)
+    if not one or not two:
+        report(False, "[16] both foremen start", done.stderr + done2.stderr)
+        return
+    one, two = one[0], two[0]
+    entries = f.refresh()
+    f.expect(one, f"{JOB} [build]", "[16] J's window is titled 'J [build]'", entries)
+    f.expect(two, f"{TWO} [review]", "[16] J-two's window is titled 'J-two [review]'", entries)
+    snap = f.snapshot()
+
+    done = f.run("close-foreman", JOB)
+    report(f.window_ids() >= {two} and one not in f.window_ids() and "closed 1 window(s)" in done.stdout,
+           "[16] close-foreman J leaves J-two's window open", done.stdout + done.stderr)
+    f.restore(snap)
+    done = f.run("close-foreman", TWO)
+    report(f.window_ids() >= {one} and two not in f.window_ids() and "closed 1 window(s)" in done.stdout,
+           "[16] close-foreman J-two leaves J's window open", done.stdout + done.stderr)
+    f.restore(snap)
+    done = f.run("close-foreman", JOB[:-3])
+    report(done.returncode == 0 and f.window_ids() >= {one, two} and "closed 0 window(s)" in done.stdout,
+           "[16] close-foreman given a prefix of J closes nothing", done.stdout + done.stderr)
+
+    for gone, live, how in ((one, two, "dead"), (one, two, "gone"), (two, one, "dead")):
+        f.restore(snap)
+        job, other = (JOB, TWO) if gone == one else (TWO, JOB)
+        if how == "dead":
+            f.change(gone, dead=1)
+        else:
+            f.drop(gone)
+        done = f.run("jobs")
+        found = index_lines(done.stdout)
+        want = "dead: window gone" if how == "gone" else "dead: Claude process exited"
+        report(want in found.get(job, ("", ""))[1] and found.get(other, ("", ""))[0] == "RUNNING",
+               f"[16] bin/jobs: {job}'s window {how} shows '{want}' and {other}'s live window does not count for it",
+               done.stdout)
+        done, new = f.start(job, "--resume")
+        report(done.returncode == 0 and len(new) == 1 and live in f.window_ids() and not f.window(live)["dead"],
+               f"[16] start-foreman {job} --resume ({how}) is not blocked by {other}'s live window and leaves it",
+               f"exit {done.returncode}: {done.stderr.strip()}")
+
+    f.restore(snap)
+    f.drop(one)
+    f.set_status(JOB, "merged")
+    done = f.run("cleanup", "--yes", JOB)
+    report(not os.path.exists(f.job_file(JOB)) and two in f.window_ids(),
+           "[16] cleanup --yes J with J's window gone: J-two's live window does not keep J, and stays open",
+           done.stdout + done.stderr)
+    f.restore(snap)
+    f.change(two, dead=1)
+    f.set_status(TWO, "merged")
+    done = f.run("cleanup", "--yes", TWO)
+    report(not os.path.exists(f.job_file(TWO)) and two not in f.window_ids() and one in f.window_ids(),
+           "[16] cleanup --yes J-two closes only J-two's dead window, not J's", done.stdout + done.stderr)
+    f.restore(snap)
+    f.set_status(TWO, "merged")
+    done = f.run("cleanup")
+    report(re.search(rf"^  {re.escape(TWO)}  .*foreman window still live", done.stdout, re.M) is not None
+           and re.search(rf"^  {re.escape(JOB)}  ", done.stdout, re.M) is None,
+           "[16] cleanup dry run: J-two kept for its own live window, J (open) not listed", done.stdout)
+    f.check_fake("[16]")
+
+
+def test_lookups_old_window(case):
+    """[17][Q1] A window of J titled J, opened by an earlier factory version, is found by every lookup and keeps the
+    bare title until its foreman is next started or recovered."""
+    f = Factory(case)
+    old = f.old_window(JOB)
+    f.expect(old, JOB, "[17] the earlier version's window is titled J")
+    done = f.record("stage=build")
+    f.expect(old, JOB, "[17][Q1] after foreman-state J stage=build its title stays J")
+    report(done.returncode == 0 and not f.calls("foreman-state"), "[17] foreman-state touches no window to adopt it",
+           done.stderr)
+    live_lookups(f, JOB, old, "build", "[17] a live window of J from an earlier factory version")
+    dead_lookups(f, JOB, old, "build", "[17] a dead window of J from an earlier factory version", f"{JOB} [build]")
+
+
+def test_lookups_after_sequence(case):
+    """[18] After any sequence of state recordings, and after a rename by hand (edge), every lookup finds J's
+    window."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[18] start-foreman opens a window", done.stderr)
+        return
+    for pairs in (["stage=spec"], ["stage=design", "waiting=review/01.html"], ["waiting="],
+                  ["finished=gate-answered"]):
+        f.record(*pairs)
+    live_lookups(f, JOB, new[0], "build", "[18] after stage changes, waiting set and cleared, and finished set",
+                 index=False)
+    for pairs in (["finished="], ["stage=build"]):
+        f.record(*pairs)
+    live_lookups(f, JOB, new[0], "build", "[18] after finished is cleared and a new stage recorded")
+    done = f.tmux("rename-window", "-t", new[0], "my notes")
+    report(done.returncode == 0, "[18] the developer renames the window by hand", done.stderr)
+    live_lookups(f, JOB, new[0], "build", "[18] edge: a foreman window renamed by hand")
+    dead_lookups(f, JOB, new[0], "build", "[18] edge: a dead foreman window renamed by hand", f"{JOB} [build]")
+
+
+def test_non_foreman_window(case):
+    """Edge: a window the developer opened and titled 'J [notes]' is not J's foreman window, and is left alone."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "edge: start-foreman opens a window", done.stderr)
+        return
+    f.drop(new[0])
+    notes = f.extra_window(f"{JOB} [notes]")
+    snap = f.snapshot()
+    before = f.window(notes)
+    done = f.run("jobs")
+    report("dead: window gone" in index_lines(done.stdout).get(JOB, ("", ""))[1],
+           "edge: bin/jobs does not take the 'J [notes]' window for J's foreman", done.stdout)
+    done = f.run("close-foreman", JOB)
+    report("closed 0 window(s)" in done.stdout and f.window(notes) == before,
+           "edge: close-foreman J leaves the 'J [notes]' window open", done.stdout + done.stderr)
+    done, started = f.start(JOB, "--resume")
+    report(done.returncode == 0 and len(started) == 1 and f.window(notes) == before,
+           "edge: start-foreman J --resume is not refused by it and leaves its name and settings alone",
+           f"exit {done.returncode}: {done.stderr.strip()}")
+    f.restore(snap)
+    f.set_status(JOB, "merged")
+    done = f.run("cleanup")
+    report("foreman window still live" not in done.stdout and re.search(rf"^  {re.escape(JOB)}  ", done.stdout, re.M),
+           "edge: a cleanup dry run does not keep J for the 'J [notes]' window", done.stdout)
+
+
+def test_session_record(case):
+    """[19] foreman.session records window=factory:J, the session id, name=J, the start time and the mode."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    record = dict(line.split("=", 1) for line in (f.read(JOB, "foreman.session") or "").splitlines() if "=" in line)
+    report(record.get("window") == f"factory:{JOB}" and re.fullmatch(UUID, record.get("session_id", ""))
+           and record.get("name") == JOB and re.fullmatch(STAMP, record.get("started", ""))
+           and record.get("mode") == "start", "[19] foreman.session records window, session_id, name, started and "
+           "mode as today", record)
+    if new:
+        f.change(new[0], dead=1)
+    f.run("start-foreman", JOB, "--resume")
+    again = dict(line.split("=", 1) for line in (f.read(JOB, "foreman.session") or "").splitlines() if "=" in line)
+    report(again.get("window") == f"factory:{JOB}" and again.get("session_id") == record.get("session_id")
+           and again.get("name") == JOB and again.get("mode") == "resume",
+           "[19] after --resume it still records window=factory:J and name=J, the same session id, mode resume", again)
+
+
+def test_recovery_shows_stage(case):
+    """[21][22] A recovered window shows the recorded stage at the first refresh, with no further recording."""
+    for option in ("--resume", "--restart"):
+        f = Factory(os.path.join(case, "waiting" + option))
+        done, new = f.start(JOB)
+        f.record("stage=gate", "waiting=review/02-gate.html")
+        if not new:
+            report(False, "[21] start-foreman opens a window", done.stderr)
+            continue
+        f.change(new[0], dead=1)
+        done, again = f.start(JOB, option)
+        if len(again) == 1:
+            f.expect(again[0], f"{JOB} [gate]", f"[21] with a waiting page recorded, {option} shows 'J [gate]'")
+        else:
+            report(False, f"[21] {option} with a waiting page recorded opens one window", done.stderr)
+
+        f = Factory(os.path.join(case, "gone" + option))
+        done, new = f.start(JOB)
+        f.record("stage=build")
+        if new:
+            f.drop(new[0])
+        done, again = f.start(JOB, option)
+        report(done.returncode == 0 and len(again) == 1, f"[22] {option} with no window of J left is not refused",
+               done.stderr)
+        if again:
+            f.expect(again[0], f"{JOB} [build]", f"[22] {option}: the new window shows 'J [build]'")
+
+        f = Factory(os.path.join(case, "no-server" + option))
+        f.start(JOB)
+        f.record("stage=build")
+        f.put(dict(f.state(), sessions=[], windows=[]))  # the tmux server has gone
+        done, again = f.start(JOB, option)
+        report(done.returncode == 0 and len(again) == 1,
+               f"[22] {option} with no tmux server running is not refused and opens one window", done.stderr)
+        if again:
+            f.expect(again[0], f"{JOB} [build]", f"[22] {option} with no server: the new window shows 'J [build]'")
+
+
+def test_set_up_before_respawn(case):
+    """[23] Before the foreman's command starts, J's window takes its title from the factory's title source, and
+    neither the program in it nor automatic renaming can replace it."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[23] start-foreman opens a window", done.stderr)
+        return
+    at = [r for r in f.respawns() if r["wid"] == new[0]]
+    report(len(at) == 1, "[23] the window is respawned once with the foreman's command", len(at))
+    if not at:
+        return
+    live = f.state()
+    f.put(at[-1]["state"])  # the server as it was when the respawn began
+    f.expect(new[0], JOB, "[23] as the respawn begins, the window is titled J")
+    f.record("stage=design")
+    f.expect(new[0], f"{JOB} [design]", "[23] as the respawn begins, the title already comes from the title source")
+    f.tmux("fake-program-rename", new[0], "vim", origin="server")
+    f.expect(new[0], f"{JOB} [design]", "[23] as the respawn begins, the program in the window cannot rename it")
+    f.put(live)
+    f.record("stage=build")
+    f.tmux("fake-program-rename", new[0], "htop", origin="server")
+    f.expect(new[0], f"{JOB} [build]", "[23] once the foreman runs, neither the program in the window nor automatic "
+             "renaming (on globally) replaces the title")
+
+
+def test_stage_never_a_format(case):
+    """[27] Stage text is never a format, a style or a command; edge: stage text verbatim, a long stage in full."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[27] start-foreman opens a window", done.stderr)
+        return
+    first = "a #{b} #(touch %s) #W %%d [e] #[fg=red] é" % f.marker
+    for stage, name in ((first, "the stage with #{}, #(), #W, %d, [e] and #[fg=red]"),
+                        (STAGE_HASH, "the stage with ## and ##[fg=blue]"),
+                        ("x; y % [z] é ### w #", "edge: spaces, runs of #, brackets, %, ; and non-ASCII"),
+                        ("long-" * 80 + "end", "edge: a long stage, in full")):
+        done = f.record(f"stage={stage}")
+        entries = f.refresh()
+        title = f"{JOB} [{stage}]"
+        entry = entries.get(new[0], {})
+        report(done.returncode == 0 and f.titles(new[0], entries) == (title, title),
+               f"[27] {name}: the title is exactly 'J [<stage>]'", f.titles(new[0], entries))
+        report(entry.get("other", {}).get("segments") == [["fg=green", f"«{title}»"]]
+               and entry.get("current", {}).get("segments") == [["fg=red", f"«{title}»"]],
+               f"[27] {name}: no colour or style change", entry)
+    report(not os.path.exists(f.marker), "[27] the #(touch M) in the stage is never run", f.marker)
+
+
+def test_root_with_quote(case):
+    """[28] The title is right when the factory root's path has a space and a single quote."""
+    f = Factory(case, folder="fac tory's root")
+    done, new = f.start(JOB)
+    report(done.returncode == 0 and len(new) == 1, "[28] start-foreman runs from a root with a space and a quote",
+           done.stderr)
+    if not new:
+        return
+    f.expect(new[0], JOB, "[28] the fresh window is titled J")
+    f.record("stage=build")
+    f.expect(new[0], f"{JOB} [build]", "[28] the title source runs through a shell: 'J [build]'")
+
+
+def test_dispatcher_and_status_line(case):
+    """[29][30] The dispatcher keeps 'dispatcher'; bin/factory finds it again; the status line is unchanged."""
+    f = Factory(case, jobs=(JOB, OTHER))
+    report(f.first_factory.returncode == 0 and f.dispatcher_id() is not None, "[29] bin/factory opens the dispatcher",
+           f.first_factory.stderr)
+    dispatcher = f.dispatcher_id()
+    session = next((s for s in f.state()["sessions"] if s["name"] == "factory"), {"options": {}})
+    status = dict(session["options"])
+    f.start(JOB)
+    f.start(OTHER)
+    for job, pairs in ((JOB, ["stage=design"]), (OTHER, ["stage=review", "waiting=review/01.html"]),
+                       (JOB, ["finished=gate-answered"]), (OTHER, ["finished=stop-failed"])):
+        f.record(*pairs, job=job)
+        f.expect(dispatcher, "dispatcher", f"[29] after {job} records {' '.join(pairs)}, the dispatcher keeps "
+                 "'dispatcher'")
+    before = f.window_ids()
+    respawned = len(f.respawns())
+    done = f.run("factory")
+    report(done.returncode == 0 and f.window_ids() == before and len(f.respawns()) == respawned
+           and [w["name"] for w in f.state()["windows"]].count("dispatcher") == 1,
+           "[29] bin/factory again finds the live dispatcher and starts no second one", done.stderr)
+    session = next((s for s in f.state()["sessions"] if s["name"] == "factory"), {"options": {}})
+    report(session["options"].get("status-interval") == "30" and session["options"].get("status-right-length") == "80"
+           and session["options"].get("status-right") == f"#('{f.root}/bin/jobs' --summary)",
+           "[30] the status line is bin/jobs --summary, refreshed every 30 seconds", session["options"])
+    report(session["options"] == status, "[30] starting foremen and recording state leave the status line as it was",
+           f"{status} -> {session['options']}")
+
+
+def entry_of(f, wid, entries=None):
+    return (f.refresh() if entries is None else entries).get(wid) or {}
+
+
+def test_theme_spliced(case):
+    """[32] J's entries are what the global formats give for a window named by J's title, everything else kept;
+    edge: the developer's own commands and styles are copied unchanged."""
+    other = "#[fg=colour33,bg=black]‹#I› #W#F #{session_name} #(printf own)#[default]|"
+    current = "#[fg=yellow,bold]«#I:#{window_name}#F#{?window_active,(on),(off)}» #(printf mine)"
+    f = Factory(case, theme=(other, current))
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[32] start-foreman opens a window", done.stderr)
+        return
+
+    def check(wid, how):
+        entry = entry_of(f, wid)
+        i = (f.window(wid) or {}).get("index")
+        title = f"{JOB} [build]"
+        report(entry.get("other", {}).get("segments") == [["bg=black,fg=colour33", f"‹{i}› {title} factory own"],
+                                                          ["", "|"]],
+               f"[32] {how}: not current, the entry is the global format's with the title for the name", entry)
+        report(entry.get("current", {}).get("segments") == [["bold,fg=yellow", f"«{i}:{title}*(on)» mine"]],
+               f"[32] {how}: current, the entry is the global current format's with the title for the name", entry)
+    check(new[0], "a fresh start")
+    for option in ("--resume", "--restart"):
+        wid = sorted(f.window_ids() - {f.dispatcher_id()})[0]
+        f.change(wid, dead=1)
+        done, again = f.start(JOB, option)
+        if again:
+            check(again[0], option)
+        else:
+            report(False, f"[32] {option} opens a window", done.stderr)
+    f.check_fake("[32]")
+
+
+def test_both_reference_forms(case):
+    """[33] Both #W and #{window_name} are replaced, in either format."""
+    for name, theme in (("F uses #W, C uses #{window_name}", ("#[fg=green]«#W»", "#[fg=red]«#{window_name}»")),
+                        ("F uses #{window_name}, C uses #W", ("#[fg=green]«#{window_name}»", "#[fg=red]«#W»"))):
+        f = Factory(os.path.join(case, "swapped" if name.startswith("F uses #{") else "plain"), theme=theme)
+        done, new = f.start(JOB)
+        f.record("stage=build")
+        if not new:
+            report(False, "[33] start-foreman opens a window", done.stderr)
+            continue
+        entry = entry_of(f, new[0])
+        title = f"{JOB} [build]"
+        report(entry.get("other", {}).get("segments") == [["fg=green", f"«{title}»"]]
+               and entry.get("current", {}).get("segments") == [["fg=red", f"«{title}»"]],
+               f"[33] {name}: both entries show J's title in place of the name", entry)
+
+
+def test_every_reference(case):
+    """[34] Every reference is replaced, including inside a conditional's branch and a comparison (edge)."""
+    other = "«#W»|#{?window_active,A«#W»,B«#{window_name}»}|#{?#{==:#{window_name}," + JOB + " [build]},EQ,NE}"
+    current = "«#{window_name}»#{?window_active,+«#W»,-}"
+    f = Factory(case, theme=(other, current))
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[34] start-foreman opens a window", done.stderr)
+        return
+    entry = entry_of(f, new[0])
+    report(entry.get("other", {}).get("text") == f"«{JOB}»|B«{JOB}»|NE",
+           "[34] before a stage: every reference shows J, and the comparison compares the title", entry)
+    f.record("stage=build")
+    entry = entry_of(f, new[0])
+    t = f"{JOB} [build]"
+    report(entry.get("other", {}).get("text") == f"«{t}»|B«{t}»|EQ",
+           "[34] not current: the plain reference, the one in a branch and the one in a comparison all show the title",
+           entry)
+    report(entry.get("current", {}).get("text") == f"«{t}»+«{t}»",
+           "[34] current: both references show the title", entry)
+
+
+def test_escaped_not_reference(case):
+    """[35] ##W and ##{window_name} are literal text; ###W is a # then the title."""
+    f = Factory(case, theme=("«#W» ##W ##{window_name} ###W", "«#{window_name}»"))
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[35] start-foreman opens a window", done.stderr)
+        return
+    t = f"{JOB} [build]"
+    entry = entry_of(f, new[0])
+    report(entry.get("other", {}).get("text") == f"«{t}» #W #{{window_name}} #{t}",
+           "[35] ##W and ##{window_name} show as #W and #{window_name}; ###W shows # then the title", entry)
+
+
+def test_no_reference_default(case):
+    """[36] A global format with no window-name reference gives tmux's default entry with the title; edge: modified
+    forms are not references; edge: global formats that cannot be read."""
+    green = "#[fg=green]«#W»"
+    red = "#[fg=red]«#{window_name}»"
+    cases = [("no-ref", ("#[fg=green]plain text", red), "a format with no reference"),
+             ("empty", ("", red), "an empty format"),
+             ("modified", ("#[fg=green]«#{=10:window_name}»", red), "a format naming the window only as #{=10:...}"),
+             ("current", (green, "#[fg=red]no name here"), "a current format with no reference")]
+    t = f"{JOB} [build]"
+    for folder, theme, name in cases:
+        f = Factory(os.path.join(case, folder), theme=theme)
+        done, new = f.start(JOB)
+        f.record("stage=build")
+        if not new:
+            report(False, "[36] start-foreman opens a window", done.stderr)
+            continue
+        entry = entry_of(f, new[0])
+        i = (f.window(new[0]) or {}).get("index")
+        if folder == "current":
+            report(entry.get("current", {}).get("segments") == [["", f"{i}:{t}*"]]
+                   and entry.get("other", {}).get("segments") == [["fg=green", f"«{t}»"]],
+                   f"[36] {name}: that entry is tmux's default (index, colon, title, flags); the other keeps its own",
+                   entry)
+        else:
+            report(entry.get("other", {}).get("segments") == [["", f"{i}:{t} "]]
+                   and entry.get("current", {}).get("segments") == [["fg=red", f"«{t}»"]],
+                   f"[36] {name}: that entry is tmux's default (index, colon, title, flags); the other keeps its own",
+                   entry)
+
+    f = Factory(os.path.join(case, "modified-and-reference"), theme=("«#W»#{=8:window_name}", red))
+    f.start(JOB)
+    f.record("stage=build")
+    wid = sorted(f.window_ids() - {f.dispatcher_id()})
+    entry = entry_of(f, wid[0]) if wid else {}
+    report(entry.get("other", {}).get("text") == f"«{t}»{JOB[:8]}",
+           "edge: a modified form beside a reference is left as it is and acts on the name, still the job id", entry)
+
+    f = Factory(os.path.join(case, "unreadable"))
+    state = f.state()
+    state["fail_show"] = True  # reading the global window-list formats fails
+    f.put(state)
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    report(done.returncode == 0 and len(new) == 1, "edge: when the global formats cannot be read, the start does not "
+           "fail", done.stderr)
+    if new:
+        entry = entry_of(f, new[0])
+        i = (f.window(new[0]) or {}).get("index")
+        report(entry.get("other", {}).get("text") == f"{i}:{t} " and entry.get("current", {}).get("text") == f"{i}:{t}*",
+               "edge: when the global formats cannot be read, both entries are tmux's default with the title", entry)
+
+
+def test_globals_and_others_unchanged(case):
+    """[37][38][23] start-foreman changes no global or session option and no other window."""
+    f = Factory(case, jobs=(JOB, OTHER, OLD))
+    done, k = f.start(OTHER)
+    f.record("stage=review", job=OTHER)
+    old = f.old_window(OLD)
+    dev = f.extra_window("notes")
+    far = f.extra_window("shell", session="work")
+    if not k:
+        report(False, "[38] another job's foreman starts", done.stderr)
+        return
+    before = f.refresh()
+    state_before = f.state()
+    done, new = f.start(JOB)
+    state_after = f.state()
+    after = f.refresh()
+    report(done.returncode == 0 and len(new) == 1, "[37] start-foreman J opens one window", done.stderr)
+    report(state_after["globals"] == state_before["globals"],
+           "[37] both global formats and every other global option are exactly as before", "globals changed")
+    report([(s["name"], s["options"]) for s in state_after["sessions"]]
+           == [(s["name"], s["options"]) for s in state_before["sessions"]],
+           "[37][23] no session option changed, in session factory or any other", "session options changed")
+    windows_before = {w["id"]: w for w in state_before["windows"]}
+    for wid, label in ((f.dispatcher_id(), "the dispatcher window"), (k[0], "another job's foreman window"),
+                       (old, "a window of a job opened by an earlier factory version"),
+                       (dev, "a window the developer opened in session factory"), (far, "a window in another session")):
+        report(after.get(wid) == before.get(wid), f"[38] {label}: its entries are as before", f"{before.get(wid)} -> "
+               f"{after.get(wid)}")
+        now = next((w for w in state_after["windows"] if w["id"] == wid), {})
+        was = windows_before.get(wid, {})
+        report(now.get("options") == was.get("options") and now.get("pane_options") == was.get("pane_options")
+               and now.get("name") == was.get("name"), f"[23] {label} keeps its settings", f"{was} -> {now}")
+
+
+def test_later_theme_changes(case):
+    """[39] A theme change reaches only foreman windows opened after it; edge: windows without their own formats
+    follow it."""
+    f = Factory(case, jobs=(JOB, OTHER))
+    done, new = f.start(JOB)
+    f.record("stage=build")
+    if not new:
+        report(False, "[39] start-foreman opens a window", done.stderr)
+        return
+    dispatcher = f.dispatcher_id()
+    f.tmux("set-option", "-gw", "window-status-format", "#[fg=blue]«#W»")
+    entries = f.refresh()
+    t = f"{JOB} [build]"
+    report(entry_of(f, new[0], entries).get("other", {}).get("segments") == [["fg=green", f"«{t}»"]],
+           "[39] an open foreman window keeps the format as it was when the window opened", entries.get(new[0]))
+    report(entry_of(f, dispatcher, entries).get("other", {}).get("segments") == [["fg=blue", "«dispatcher»"]],
+           "[39] edge: the dispatcher window (no formats of its own) follows the change", entries.get(dispatcher))
+    done, k = f.start(OTHER)
+    if k:
+        report(entry_of(f, k[0]).get("other", {}).get("segments") == [["fg=blue", f"«{OTHER}»"]],
+               "[39] a foreman window opened afterwards for another job is built from the changed format",
+               entry_of(f, k[0]))
+    for option, colour in (("--resume", "blue"), ("--restart", "magenta")):
+        if colour == "magenta":
+            f.tmux("set-option", "-gw", "window-status-format", "#[fg=magenta]«#W»")
+        mine = sorted(w["id"] for w in f.state()["windows"] if w["id"] not in (dispatcher, *(k or [])))
+        for wid in mine:
+            f.change(wid, dead=1)
+        done, again = f.start(JOB, option)
+        if again:
+            report(entry_of(f, again[0]).get("other", {}).get("segments") == [[f"fg={colour}", f"«{t}»"]],
+                   f"[39] J's window opened with {option} after the change is built from the changed format",
+                   entry_of(f, again[0]))
+        else:
+            report(False, f"[39] {option} opens a window", done.stderr)
+
+
+def test_title_rules_in_theme(case):
+    """[40][Q2] The title rules hold in every place the title appears in a themed entry; edge: the title command
+    missing or failing."""
+    other = "#[fg=green]«#W»#[fg=yellow]·#[fg=green]«#{window_name}»"
+    current = "#[fg=red]«#{window_name}»#[fg=yellow]·#[fg=red]«#W»"
+    f = Factory(case, theme=(other, current))
+    done, new = f.start(JOB)
+    if not new:
+        report(False, "[40] start-foreman opens a window", done.stderr)
+        return
+    w = new[0]
+
+    def check(want, name, pending=False):
+        entry = entry_of(f, w, f.refresh(pending=pending))
+        report(entry.get("other", {}).get("segments") == [["fg=green", f"«{want}»"], ["fg=yellow", "·"],
+                                                          ["fg=green", f"«{want}»"]]
+               and entry.get("current", {}).get("segments") == [["fg=red", f"«{want}»"], ["fg=yellow", "·"],
+                                                                ["fg=red", f"«{want}»"]],
+               f"[40] {name}: every place shows {want!r}, in the theme's own styles", entry)
+    check(JOB, "[Q2] before the title command has first run", pending=True)
+    check(JOB, "[2] no stage yet")
+    f.record("stage=build")
+    check(f"{JOB} [build]", "[1] stage build")
+    check(JOB, "[Q2] stage build recorded, before the title command has first run", pending=True)
+    f.record(f"stage={STAGE_HASH}")
+    check(f"{JOB} [{STAGE_HASH}]", "[27] the stage 'p ## q ##[fg=blue] r', verbatim, styles unchanged")
+    first = "a #{b} #(touch %s) #W %%d [e] #[fg=red] é" % f.marker
+    f.record(f"stage={first}")
+    check(f"{JOB} [{first}]", "[27] the stage with #{}, #(), #W, %d and #[fg=red], verbatim, styles unchanged")
+    report(not os.path.exists(f.marker), "[40][27] the #(touch M) in the stage is never run", f.marker)
+    f.record("stage=review", "waiting=review/01.html")
+    check(f"{JOB} [review]", "[3] a waiting page")
+    f.record("finished=gate-answered")
+    check(f"{JOB} [finished]", "[4] finished")
+    f.record("finished=", "stage=build", "waiting=")
+    title = os.path.join(f.root, "bin", "foreman-title")
+    if os.path.exists(title):
+        os.chmod(title, 0o644)
+        check(JOB, "edge: when the title command cannot run (not executable)")
+        moved = title + ".away"
+        os.rename(title, moved)
+        check(JOB, "edge: when the title command is missing (as during a reinstall)")
+        os.rename(moved, title)
+        os.chmod(title, 0o755)
+        check(f"{JOB} [build]", "the title command back in place")
+    else:
+        report(False, "[40] bin/foreman-title exists in the copied root", title)
+
+
+def test_escalated(case):
+    """Edge: an escalated job (a job.md status) shows its recorded stage as usual."""
+    f = Factory(case)
+    done, new = f.start(JOB)
+    f.record("stage=review")
+    f.set_status(JOB, "escalated")
+    if new:
+        f.expect(new[0], f"{JOB} [review]", "edge: an escalated job's title shows the recorded stage")
+    else:
+        report(False, "edge: start-foreman opens a window", done.stderr)
+
+
+def test_isolation():
+    """[31] (automated part) every test environment puts the fake tmux first on PATH and drops the tmux client."""
+    base = os.path.realpath(tempfile.mkdtemp(prefix="stage-title-test-env-"))
+    try:
+        f = Factory(base, dispatcher=False)
+        env = f.env("check")
+        report(shutil.which("tmux", path=env["PATH"]) == os.path.join(f.stubs, "tmux")
+               and "TMUX" not in env and "TMUX_PANE" not in env,
+               "[31] scripts run with the fake tmux first on PATH and no tmux client in their environment", env["PATH"])
+        report(shutil.which("tmux", path=f.env("check", tmux=False)["PATH"]) is None,
+               "[31] the 'no tmux' environment finds no tmux at all", f.env("check", tmux=False)["PATH"])
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+TESTS = [test_title_follows_state, test_job_types, test_no_job_folder, test_refusals_keep_title,
+         test_unwritable_keeps_title, test_own_job_only, test_several_windows, test_stop_failed,
+         test_foreman_state_never_touches_tmux, test_no_tmux_on_path, test_unreadable_state, test_lookups_retitled,
+         test_lookups_prefix, test_lookups_old_window, test_lookups_after_sequence, test_non_foreman_window,
+         test_session_record, test_recovery_shows_stage, test_set_up_before_respawn, test_stage_never_a_format,
+         test_root_with_quote, test_dispatcher_and_status_line, test_theme_spliced, test_both_reference_forms,
+         test_every_reference, test_escaped_not_reference, test_no_reference_default,
+         test_globals_and_others_unchanged, test_later_theme_changes, test_title_rules_in_theme, test_escalated]
+
+
+def restore_permissions(path):
+    for here, dirs, files in os.walk(path):
+        for name in dirs + files:
+            full = os.path.join(here, name)
+            if not os.path.islink(full):
+                os.chmod(full, stat.S_IRWXU)
+
+
+def run_case(test, base):
+    """Run one case in its own folder; returns its lines. A crash is a failed case, not the end of the run."""
+    here.lines = []
+    try:
+        test(os.path.join(base, test.__name__))
+    except Exception as error:
+        report(False, f"{test.__name__} runs", "".join(traceback.format_exception(type(error), error,
+                                                                                  error.__traceback__)))
+    return here.lines
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="stage-title-test-"))
+try:
+    test_isolation()
+    # The cases share nothing (each has its own root, stubs and fake server), so they run side by side.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 2)) as pool:
+        for lines in pool.map(lambda test: run_case(test, base), TESTS):
+            print("\n".join(lines))
+finally:
+    restore_permissions(base)
+    shutil.rmtree(base, ignore_errors=True)
+print(f"stage-title-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
