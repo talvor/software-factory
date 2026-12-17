@@ -9,6 +9,12 @@
 #   destination of cp, install, ln and rsync (-t / --target-directory, else the last operand); mv's sources and
 #   destination (a move out of jobs/ deletes there); the operands of touch, truncate, rm, rmdir and mkdir; dd of=.
 #   Reads (<, cat, grep, sed without -i, ...), fd duplication (2>&1, >&2) and /dev/null are not writes.
+#   Inline code of python*, perl, ruby or node (-c, -e, -E, --eval, -p, or a heredoc or here-string it reads as
+#   its script) is refused when it has a write operation (a w/a/x/+ mode literal, a Perl open with > or +<,
+#   write_text, write_bytes, writeFile, appendFile, File.write, rename, replace, remove, unlink, rmtree, copy or
+#   move) and a path with a jobs segment; code that only reads is allowed. The command inside sh/bash/zsh -c '...'
+#   and eval ... is judged too, one level deep. A plain cd or pushd to a literal directory moves the base for
+#   later relative targets in the same command; cd -, popd or a directory that can't be resolved makes it unknown.
 #   Targets are resolved as the shell would before comparing real paths: a leading ~ and $HOME,
 #   $CLAUDE_PROJECT_DIR, $XDG_DATA_HOME and $TMPDIR (as $X or ${X}) are expanded, a relative path is joined to the
 #   payload's cwd (else the install directory), . and .. are normalised and symlinks are followed. A target that
@@ -23,6 +29,13 @@
 # bin/observe-event. Any other exit is an internal error, which does not block the call: only a decided refusal
 # exits 2. A payload that is not JSON or has no command is allowed. Nothing is ever printed on stdout, so the hook
 # can only add refusals, never allow what another hook or the settings refuse.
+#
+# Limits: bash parsing here is approximate. It doesn't see commands hidden in scripts, aliases, functions, xargs
+# input or find -exec, nor paths built in variables set earlier in the same command (unless the text still names
+# a jobs segment), nor a script that bash or sh reads from a heredoc, nor sh -c nested two levels deep. Quotes are
+# removed before expansion, so a single-quoted '$HOME/...' is read as expanded. The cd base ignores subshell
+# scope. A replace call or a one-letter string such as 'a' in inline code that names a jobs path can over-refuse.
+# A `<<` inside arithmetic is read as a heredoc. Writes by specialists, and writes outside jobs/, are not judged.
 
 input="$(cat)"
 
@@ -250,8 +263,58 @@ def command_targets(name, args):
     return []
 
 
-def judge(text, base):
-    """Yield (target, base) for each write target of a command, in order. base resolves a relative target (None: unknown)."""
+INTERPRETER = re.compile(r"python[0-9.]*|perl|ruby|node")
+# For each interpreter: (option letters whose value is inline code, letters taking a value, letters taking only
+# the rest of their word, long options whose value is inline code).
+INTERPRETER_OPTIONS = {"python": ("c", "WXm", "", ()), "perl": ("eE", "", "iIMmCl0xdD", ()),
+                       "ruby": ("e", "Ir", "iKWT0lFCx", ()), "node": ("ep", "r", "", ("--eval", "--print"))}
+WRITE_CODE = re.compile(r"""["'][rbtU]*[wax+][rwabxtU+]*["']|\bopen\b[^;\n]*?["']\s*(?:\+<|>)|"""
+                        r"\b(?:write_text|write_bytes|writeFile\w*|appendFile\w*|File\.write|rename\w*|replace|remove"
+                        r"|unlink\w*|rmtree|copy\w*|move)\b")
+PATH_RUN = re.compile(r"[\w.~$/{}%@+=:,-]+")
+BARE_JOBS = re.compile(r"""(?<=["'])jobs(?=["'])""")
+
+
+def inline_targets(name, args, stdin):
+    """(target, unresolvable) for each path with a jobs segment in an interpreter's inline code (-c, -e, --eval, or a
+    heredoc or here-string it reads as its script), when that code has a write operation."""
+    code_letters, values, attached, long_code = INTERPRETER_OPTIONS["python" if name.startswith("python") else name]
+    operands, options = parse(args, values=code_letters + values, attached=attached, long_values=long_code + ("--require",),
+                              stop_at_operand=True)
+    code = [v for key in ["-" + c for c in code_letters] + list(long_code) for v in options.get(key, []) if v]
+    if not code and "-m" not in options and (not operands or operands[0] == "-"):
+        code = stdin
+    found = []
+    for text in code:
+        if WRITE_CODE.search(text):
+            # A path is a run with a slash and a jobs segment, or a whole "jobs" string literal (as in a path join).
+            runs = [run.strip(",:=+") for run in PATH_RUN.findall(text) if "/" in run] + BARE_JOBS.findall(text)
+            found += [(run, "%" in run) for run in runs if JOBS_SEGMENT.search(run)]
+    return found
+
+
+def nested_command(name, args):
+    """The command text inside sh/bash/zsh -c '...' or eval ..., or None."""
+    if name == "eval":
+        return " ".join(args)
+    if name not in ("sh", "bash", "zsh"):
+        return None
+    i, has_c = 0, False
+    while i < len(args) and args[i][:1] in ("-", "+") and len(args[i]) > 1:
+        option = args[i]
+        i += 1
+        if option == "--":
+            break
+        if not option.startswith("--") and "c" in option[1:]:
+            has_c = True
+        if option in ("-o", "+o", "-O", "+O"):  # takes an option name
+            i += 1
+    return args[i] if has_c and i < len(args) else None
+
+
+def judge(text, base, depth=0):
+    """Yield (target, base) for each write target of a command, in order. base resolves a relative target (None:
+    unknown). A plain cd or pushd moves base for the later parts; depth 0 also judges one level of sh -c and eval."""
     try:
         tokens, bodies = lex(text)
     except ValueError:  # unbalanced quotes: can't tell words apart, so every piece is an unresolved target
@@ -264,8 +327,25 @@ def judge(text, base):
         words = command_words(segment["words"])
         if not words:
             continue
-        for target in command_targets(os.path.basename(words[0]), words[1:]):
+        name, args = os.path.basename(words[0]), words[1:]
+        if name in ("cd", "pushd"):
+            rest = [a for a in args if not (a.startswith("-") and a != "-")]
+            if not rest:
+                base = os.environ.get("HOME") or None
+            else:
+                base = None if rest[0] == "-" or rest[0].startswith("+") else resolve(rest[0], base)
+            continue
+        if name == "popd":
+            base = None
+            continue
+        for target in command_targets(name, args):
             yield target, base
+        if INTERPRETER.fullmatch(name):
+            for target, unresolvable in inline_targets(name, args, segment["stdin"]):
+                yield target, None if unresolvable else base
+        inner = nested_command(name, args) if depth == 0 else None
+        if inner is not None:
+            yield from judge(inner, base, 1)
 
 
 def resolve(word, base):
