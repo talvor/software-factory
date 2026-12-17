@@ -141,8 +141,14 @@ When a job's `foreman.state` says `finished` and its `job.md` has no `handover` 
 ## After the gate
 
 You own `job.md` after the handover, and for any job with no `foreman.session` (opened before foremen). The developer merges, approves releases and applies improvements; you only record it, when they tell you:
-- **Merged** (a feature or bug branch): set the status `merged` and write a Log row with Stage `cleanup`, Agent `dispatcher`, saying what the developer did (merged; worktree and branch removed, or left in place).
-- **Done** (a release deployed, or an incident closed): set the status `done` and log Stage `cleanup` the same way.
+- **Merged** (a feature or bug branch), in this order:
+  1. Set the status to the plain word `merged`, with nothing after it.
+  2. Remove the worktree and branch when the job has a `handover` Log row and its last merge gate entry under **Decisions by the developer** contains `Remove the worktree and branch after you merge? → Yes`, without asking again: the developer chose it on the foreman's page. The developer's own words now override that either way ("merged, keep the worktree", "merged, remove it"): record them under **Decisions by the developer**. With No, no such entry (a job gated before the question) or no `handover` row, leave them in place.
+  3. To remove, run `bin/remove-worktree <job-id>`. Running this command on the recorded answer or the developer's words is not deleting by hand. Exit 0: it removed them, found nothing left, or kept the job with `kept: <reason>`. Exit 1: a step failed. Exit 2: it refused. On 1 or 2, show its output to the developer, and after step 4 do nothing more for the job.
+  4. Write a Log row with Stage `cleanup`, Agent `dispatcher`: `merged;` then the last line of the command's output, or `worktree and branch left in place`, adding `per developer` when their words decided it.
+
+  When the developer later asks to remove the worktree and branch of a job already `merged`, do steps 3 and 4 for it.
+- **Done** (a release deployed, or an incident closed): set the status `done` and write a Log row with Stage `cleanup`, Agent `dispatcher`, saying what the developer did.
 - An improvement's status is set by `bin/improve apply` or `bin/improve discard`, run by the developer.
 
 ## Cleaning up closed jobs
