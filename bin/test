@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, project-test, install-test and a syntax check of the scripts.
+# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, project-test, foreman-title-test, stage-title-test, install-test and a syntax check of the scripts.
 # usage: bin/test   (works from any directory; runs all steps even if one fails)
 # Works from the source repository or an install directory; steps that need the source repository skip with a reason in an install.
 set -u
@@ -65,6 +65,8 @@ step_src skill-check-test python3 -I -B "$root/bin/skill-check-test"
 step slots-test python3 -I -B "$root/bin/slots-test"
 step cleanup-test python3 -I -B "$root/bin/cleanup-test"
 step project-test python3 -I -B "$root/bin/project-test"
+step foreman-title-test python3 -I -B "$root/bin/foreman-title-test"
+step stage-title-test python3 -I -B "$root/bin/stage-title-test"
 [ ! -f "$root/bin/install-test" ] || step_src install-test python3 -I -B "$root/bin/install-test"
 step syntax syntax
 step sandbox-untouched sandbox_untouched
