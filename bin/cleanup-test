@@ -636,6 +636,42 @@ def live_window(f):
 case("live foreman window", live_window)
 
 
+def window_identity(f):
+    """A window is the job's by its @factory_job option whatever its title or name; an older one by its exact name."""
+    jid = "20261201-titled"
+    job = f.job(jid, status="merged")
+    for name in (f"{jid} [build]", "renamed by hand"):
+        f.tmux((name, "claude", jid))
+        code, out, _ = f.run()
+        check(f"[identity] dry run keeps a closed job whose live window carrying it is named '{name}'",
+              any(jid in l and "foreman window still live" in l for l in out.splitlines()), out)
+        code, out, _ = f.run("--yes", jid)
+        check(f"[identity] --yes keeps that job and its window '{name}', and removes nothing",
+              code == 0 and f.exists(job) == {"folder": True, "tree": True, "branch": True} and f.windows() == [name],
+              f"{out} {f.exists(job)} {f.windows()}")
+    f.tmux((f"{jid}-two [review]", "claude", f"{jid}-two"), (f"{jid} [notes]", "bash"))
+    code, out, _ = f.run()
+    check("[identity] neither J-two's live window nor a developer window titled 'J [notes]' keeps J",
+          not any(jid in l and "foreman window still live" in l for l in out.splitlines()), out)
+    f.tmux(("renamed by hand", "dead", jid), (f"{jid}-two [review]", "claude", f"{jid}-two"))
+    code, out, _ = f.run("--yes", jid)
+    check("[identity] a dead window carrying the job is closed with it, and J-two's window is left",
+          code == 0 and f.gone(job) and f.windows() == [f"{jid}-two [review]"], f"{out} {f.exists(job)} {f.windows()}")
+
+    older = f.job("20261201-older", status="merged")
+    f.tmux(("20261201-older", "claude"))
+    code, out, _ = f.run()
+    check("[identity] an older live window named by the job id, with no job option, still keeps the job",
+          any("20261201-older" in l and "foreman window still live" in l for l in out.splitlines()), out)
+    f.tmux(("20261201-older", "dead"))
+    code, out, _ = f.run("--yes", "20261201-older")
+    check("[identity] an older dead window named by the job id is closed with the job",
+          code == 0 and f.gone(older) and f.windows() == [], f"{out} {f.windows()}")
+
+
+case("window identity", window_identity)
+
+
 def no_tmux_session(f):
     job = f.job("20261201-nosess", status="merged")
     if os.path.exists(f.state):

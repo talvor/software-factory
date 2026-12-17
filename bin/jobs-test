@@ -393,6 +393,43 @@ def test_stage_label(base):
            "--summary is unchanged by the label (criterion 8)", repr(done.stdout))
 
 
+def test_window_identity(base):
+    """A window belongs to the job in its @factory_job option whatever its name; an older one by its exact name."""
+    f = Factory(base)
+    retitled, renamed, short, older, notes = ("20261217-retitled", "20261217-renamed", "20261217-short",
+                                              "20261217-older", "20261217-notes")
+    f.job(retitled, state={"stage": "build"}, session=True, agent=("busy", None))
+    f.windows["factory"].append([f"{retitled} [build]", 0, retitled])
+    f.job(renamed, state={"stage": "review"}, session=True, agent=("busy", None))
+    f.windows["factory"].append(["renamed by hand", 1, renamed])
+    f.job(short, state={"stage": "build"}, session=True, agent=("busy", None))
+    f.job(short + "-two", state={"stage": "review"}, session=True, agent=("busy", None))
+    f.windows["factory"].append([f"{short}-two [review]", 0, short + "-two"])
+    f.job(older, state={"stage": "plan"}, session=True, window=0, agent=("busy", None))
+    f.job(notes, state={"stage": "spec"}, session=True, agent=("busy", None))
+    f.windows["factory"].append([f"{notes} [notes]", 0])
+    done = f.run()
+    found, _ = groups(done.stdout)
+    title, line = line_of(found, retitled)
+    report(title == "RUNNING" and re.search(r"feature shop  build\s*$", line or "") is not None,
+           "a live window titled 'J [build]' carrying J lists J under running with its stage", f"{title}: {line}")
+    title, line = line_of(found, renamed)
+    report(title == "NEEDS ATTENTION" and "dead: Claude process exited" in (line or ""),
+           "a dead window carrying J under another name shows J as 'dead: Claude process exited'", f"{title}: {line}")
+    title, line = line_of(found, short)
+    report(title == "NEEDS ATTENTION" and "dead: window gone" in (line or ""),
+           "J-two's live window does not count for J", f"{title}: {line}")
+    title, line = line_of(found, short + "-two")
+    report(title == "RUNNING" and re.search(r"feature shop  review\s*$", line or "") is not None,
+           "J-two's retitled window counts for J-two", f"{title}: {line}")
+    title, line = line_of(found, older)
+    report(title == "RUNNING" and re.search(r"feature shop  plan\s*$", line or "") is not None,
+           "an older window named by the job id, with no job option, still counts", f"{title}: {line}")
+    title, line = line_of(found, notes)
+    report(title == "NEEDS ATTENTION" and "dead: window gone" in (line or ""),
+           "a developer window titled 'J [notes]' is not J's window", f"{title}: {line}")
+
+
 def test_header_comment(base):
     with open(os.path.join(root, "bin", "jobs"), encoding="utf-8") as handle:
         text = handle.read()
@@ -430,6 +467,7 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="jobs-test-"))
 try:
     for name, test in [("index", test_index), ("degraded", test_no_tmux_no_agents),
                        ("queue", test_queue_and_version), ("stage", test_stage_label),
+                       ("identity", test_window_identity),
                        ("header", test_header_comment), ("foreman", test_foreman_sets_stage_on_handoff), ("empty", test_empty)]:
         os.makedirs(os.path.join(base, name))
         test(os.path.join(base, name))
