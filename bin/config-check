@@ -8,7 +8,8 @@ match the agent files, agents that don't load the factory-rules skill, reference
 do not exist, hook scripts that are missing, a settings.json that is not plain (a default agent or hooks),
 and expected job output files that no instruction produces. It also keeps the PR-title rule (kind pr-title):
 pr-shepherd never mentions a "request line" and its Output block keeps a `Title:` line, and the foreman's
-**Brief for pr-shepherd:** bullet names the PR title. Read-only: it writes nothing and runs nothing.
+**Brief for pr-shepherd:** bullet names the PR title. The foreman's frontmatter must run message-guard.sh on
+every SendMessage (kind message-guard). Read-only: it writes nothing and runs nothing.
 Prints a FAIL line per problem and exits non-zero if any, otherwise one OK line."""
 import ast, json, os, re, sys
 
@@ -390,6 +391,9 @@ NEVER_PUSHERS = MANAGERS + [DISPATCHER]  # must say "you never push", name pr-sh
 PUSH_GUARDED = NEVER_PUSHERS + ["pr-shepherd"]  # agents whose frontmatter runs push-guard on every Bash call
 GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?(?:Bash|\*)[\"']?\s*\n\s*hooks:\s*\n(?:\s*- type: command\s*\n\s*command:.*\n)*?"
                          r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(PUSH_GUARD), re.M)
+MESSAGE_GUARD = "message-guard.sh"  # the managers' SendMessage may carry only the dispatcher nudge
+MESSAGE_GUARD_ENTRY = re.compile(r"^\s*- matcher:\s*[\"']?SendMessage[\"']?\s*\n\s*hooks:\s*\n(?:\s*- type: command\s*\n\s*command:.*\n)*?"
+                                 r"\s*- type: command\s*\n\s*command:[^\n]*" + re.escape(MESSAGE_GUARD), re.M)
 
 
 def pre_tool_use_block(rows):
@@ -519,6 +523,17 @@ def check_gate_layout():
              f"the follow-up.md fields differ from foreman.md's: {', '.join(diff)}")
 
 
+def check_message_guard():
+    """Each manager's frontmatter runs message-guard.sh on every SendMessage (PreToolUse)."""
+    for name in MANAGERS:
+        rel = os.path.join(AGENTS, name + ".md")
+        text = read(rel)
+        if text is None:
+            continue  # a missing file is already reported by the roster checks
+        if not MESSAGE_GUARD_ENTRY.search(pre_tool_use_block([row for _, row in frontmatter(text)[1]])):
+            fail(rel, 1, "message-guard", f"{name}'s frontmatter has no PreToolUse hook on SendMessage that runs {MESSAGE_GUARD}")
+
+
 SHEPHERD = os.path.join(AGENTS, "pr-shepherd.md")
 SHEPHERD_BRIEF = "- **Brief for pr-shepherd:**"
 
@@ -574,6 +589,7 @@ def main():
     run("push rules", lambda: check_push_rules(tools))
     run("gate layout", check_gate_layout)
     run("pr title", check_pr_title)
+    run("message guard", check_message_guard)
     counts["types"] = run("expected files", check_expected) or 0
     if fails:
         sys.exit(1)
