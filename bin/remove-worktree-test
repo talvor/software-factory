@@ -36,6 +36,12 @@ import os, sys
 state, args = os.environ["STUB_TMUX_STATE"], sys.argv[1:]
 with open(os.environ["STUB_TMUX_CALLS"], "a") as log:
     log.write("\t".join(args) + "\n")
+# A failing tmux: the file $STUB_TMUX_FAIL holds its exit code on the first line and its stderr after it.
+fail = os.environ.get("STUB_TMUX_FAIL", "")
+if fail and os.path.exists(fail):
+    code, _, message = open(fail).read().partition("\n")
+    sys.stderr.write(message)
+    sys.exit(int(code))
 if not os.path.exists(state):
     sys.stderr.write("can't find session: factory\n")
     sys.exit(1)
@@ -113,6 +119,8 @@ class Factory:
         self.elsewhere = os.path.join(self.base, "elsewhere")
         self.state = os.path.join(self.base, "tmux.state")
         self.calls = os.path.join(self.base, "tmux.calls")
+        self.fail = os.path.join(self.base, "tmux.fail")
+        self.no_tmux = False  # True: no tmux on PATH at all (neither the stub nor a real one)
         self.projects = {}
         self.changed_jobs = []  # runs of the command after which jobs/ was not byte-identical ([3])
         os.makedirs(self.elsewhere)
@@ -259,9 +267,32 @@ class Factory:
             snap["branch " + job["branch"]] = git(job["repo"], "rev-parse", "--verify", "-q", job["branch"], check=False)
         return snap
 
+    def tmux_fails(self, code, stderr):
+        """From now on every tmux call exits `code` and prints `stderr` (job 20261218-part-b-developer-built, B)."""
+        write(self.fail, f"{code}\n{stderr}")
+
+    def tmux_calls(self):
+        return open(self.calls).read().splitlines() if os.path.exists(self.calls) else []
+
+    def path(self):
+        if not self.no_tmux:
+            return self.stub + os.pathsep + os.environ.get("PATH", "")
+        # No tmux anywhere: drop every PATH directory that holds one, and link in what the command needs.
+        tools = os.path.join(self.base, "tools")
+        if not os.path.isdir(tools):
+            os.makedirs(tools)
+            for name in ("git", "python3", "env"):
+                found = shutil.which(name)
+                if found:
+                    os.symlink(found, os.path.join(tools, name))
+        dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep)
+                if d and not os.path.exists(os.path.join(d, "tmux"))]
+        return os.pathsep.join([tools, *dirs])
+
     def env(self):
-        return {**BASE_ENV, **GIT_ENV, "PATH": self.stub + os.pathsep + os.environ.get("PATH", ""),
-                "STUB_TMUX_STATE": self.state, "STUB_TMUX_CALLS": self.calls, "PYTHONDONTWRITEBYTECODE": "1",
+        return {**BASE_ENV, **GIT_ENV, "PATH": self.path(),
+                "STUB_TMUX_STATE": self.state, "STUB_TMUX_CALLS": self.calls, "STUB_TMUX_FAIL": self.fail,
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "HOME": os.path.join(self.base, "home"), "XDG_DATA_HOME": os.path.join(self.base, "xdg")}
 
     def run(self, *args, cwd=None, exe=None):
@@ -853,6 +884,148 @@ def factory_check_after(f):
 
 
 case("factory-check after the command", factory_check_after)
+
+
+# --- fail-closed tmux guard (job 20261218-part-b-developer-built, AC B1-B7, B12) ------------------------------
+# Case names carry that spec's criterion as [Bn]. The stub tmux fails every call with a given exit code and stderr,
+# or tmux is not on PATH at all. A timeout case is not tested (B12: it would add the full timeout to the suite).
+SANDBOX_ERROR = "error connecting to /private/tmp/tmux-501/default (Operation not permitted)"
+NOT_READ = "can't read tmux windows: "
+
+
+def result_line(job, rest):
+    return f"remove-worktree: {job['id']}: {rest}"
+
+
+def part_lines(out):
+    return [l for l in out.splitlines() if l.startswith(("worktree ", "branch "))]
+
+
+def no_window_closed(f):
+    return not any(c.startswith("kill-window") for c in f.tmux_calls())
+
+
+def tmux_says_no_session(f):
+    for n, (label, message) in enumerate((("B1", "no server running on /private/tmp/tmux-501/default\n"),
+                                          ("B2", "can't find session: factory\n"))):
+        job = f.job(f"20261218-nosess{n}", commits=1)
+        f.tmux_fails(1, message)
+        fixed = {"metrics": digest(os.path.join(f.root, "metrics")), "tsv": digest(f.projects_tsv)}
+        code, out, _ = f.run(job["id"])
+        check(f"[{label}] tmux says '{message.strip()}': the job counts as having no window and is removed",
+              f.removed(job), f"{f.exists(job)} {out}")
+        check(f"[{label}] ... exit 0", code == 0, f"exit {code}: {out}")
+        check(f"[{label}] ... the result line says removed",
+              any(l.startswith(result_line(job, "removed")) for l in out.splitlines()), out)
+        check(f"[{label}] ... no 'can't read tmux windows'", NOT_READ not in out, out)
+        check(f"[B6] {label}: no window closed, metrics/ and projects.tsv unchanged",
+              no_window_closed(f) and fixed == {"metrics": digest(os.path.join(f.root, "metrics")),
+                                                "tsv": digest(f.projects_tsv)}, f.tmux_calls())
+
+
+case("tmux reports no session", tmux_says_no_session)
+
+
+def assert_kept_unread(f, job, label, before, code, out, detail=None):
+    """B3's 'kept': untouched, both part lines kept, the result line (exact when detail is given), exit 0."""
+    check(f"[B3] {label}: worktree and branch untouched", f.snapshot(job) == before and f.intact(job),
+          f"{f.exists(job)} {out}")
+    parts = part_lines(out)
+    check(f"[B3] {label}: both part lines say kept",
+          len(parts) == 2 and all(p.rstrip().endswith("kept") for p in parts), out)
+    lines = out.splitlines()
+    if detail is not None:
+        want = result_line(job, "kept: " + NOT_READ + detail)
+        check(f"[B3] {label}: result line is '{want}'", want in lines, out)
+    else:
+        prefix = result_line(job, "kept: " + NOT_READ)
+        check(f"[B3] {label}: result line is '{prefix}<detail>' with a detail",
+              any(l.startswith(prefix) and l[len(prefix):].strip() for l in lines), out)
+    check(f"[B3] {label}: exit 0", code == 0, f"exit {code}: {out}")
+    check(f"[B6] {label}: no window closed", no_window_closed(f), f.tmux_calls())
+
+
+def tmux_unreadable(f):
+    for n, (label, status, message, detail) in enumerate((
+            ("the sandbox's 'Operation not permitted'", 1, SANDBOX_ERROR + "\n", SANDBOX_ERROR),
+            ("an older tmux's 'No such file or directory' (Q6)", 1,
+             "error connecting to /tmp/tmux-501/default (No such file or directory)\n",
+             "error connecting to /tmp/tmux-501/default (No such file or directory)"),
+            ("another message on several lines: the first line is the detail", 1,
+             "server exited unexpectedly\nsecond line\n", "server exited unexpectedly"),
+            ("non-zero exit with empty stderr", 3, "", "tmux exited 3 with no message"))):
+        job = f.job(f"20261218-unread{n}", commits=1)
+        f.tmux_fails(status, message)
+        before = f.snapshot(job)
+        code, out, _ = f.run(job["id"])
+        assert_kept_unread(f, job, label, before, code, out, detail)
+
+
+case("tmux unreadable", tmux_unreadable)
+
+
+def tmux_missing(f):
+    job = f.job("20261218-notmux", commits=1)
+    f.no_tmux = True
+    before = f.snapshot(job)
+    code, out, _ = f.run(job["id"])
+    assert_kept_unread(f, job, "tmux not on PATH", before, code, out)
+
+
+case("tmux not on PATH", tmux_missing)
+
+
+def unread_first(f):
+    dirty = f.job("20261218-dirty-unread", dirty="tracked", commits=1)
+    f.project("gone")
+    unreg = f.job("20261218-unreg-unread", project="gone")
+    f.unregister("gone")
+    f.tmux_fails(1, SANDBOX_ERROR + "\n")
+    for job, other, label in ((dirty, "uncommitted changes", "uncommitted changes"),
+                              (unreg, "regist", "an unregistered project")):
+        before = f.snapshot(job)
+        code, out, _ = f.run(job["id"])
+        check(f"[B4] {label} and a tmux failure: kept with reason 'can't read tmux windows'",
+              result_line(job, "kept: " + NOT_READ + SANDBOX_ERROR) in out.splitlines(), out)
+        check(f"[B4] {label} and a tmux failure: the later reason is not the one given",
+              other not in out, out)
+        check(f"[B4] {label}: nothing removed, exit 0", f.snapshot(job) == before and code == 0, f"exit {code}: {out}")
+
+
+case("tmux reason comes first", unread_first)
+
+
+def refusals_whatever_tmux(f):
+    jobs = [f.job("20261218-ref-awaiting", status="awaiting-human-merge"), f.job("20261218-ref-build", status="build"),
+            f.job("20261218-rel", kind="release"), f.job("20261218-inc", kind="incident"),
+            f.job("20261218-improve-x", kind="improve")]
+    for how in ("a tmux failure", "no tmux on PATH"):
+        if how == "a tmux failure":
+            f.tmux_fails(1, SANDBOX_ERROR + "\n")
+        else:
+            f.no_tmux = True
+        for job in jobs:
+            before = f.snapshot(*jobs)
+            code, out, _ = f.run(job["id"])
+            check(f"[B5] {job['id']} with {how}: refused with exit 2, nothing removed",
+                  code == 2 and f.snapshot(*jobs) == before, f"exit {code}: {out}")
+        for label, args in (("no job id", []), ("an option", ["--force", jobs[0]["id"]]), ("not a job id", ["../x"])):
+            code, out, err = f.run(*args)
+            check(f"[B5] usage error ({label}) with {how}: exit 2 with usage on stderr",
+                  code == 2 and "usage" in err.lower(), f"exit {code}: {out}")
+
+
+case("refusals whatever tmux does", refusals_whatever_tmux)
+
+
+def usage_text_lists_reason(f):
+    import ast
+    text = ast.get_docstring(ast.parse(open(os.path.join(root, "bin", "remove-worktree"), encoding="utf-8").read())) or ""
+    check("[B7] the command's usage text lists the kept reason 'can't read tmux windows'",
+          "can't read tmux windows" in text, text[:400])
+
+
+case("usage text", usage_text_lists_reason)
 
 
 if failed:
