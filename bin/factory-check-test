@@ -522,8 +522,6 @@ def run_job(job_id, job):
     put(os.path.join(folder, "job.md"), text)
     if "ci" in job:
         put(os.path.join(folder, "ci.md"), job["ci"])
-    if "plan" in job:
-        put(os.path.join(folder, "plan.md"), job["plan"])
     for key, name in (("session", "foreman.session"), ("state", "foreman.state"), ("instructions", "instructions.md")):
         if key in job:
             put(os.path.join(folder, name), fill(job[key], ids))
@@ -533,6 +531,10 @@ def run_job(job_id, job):
                 put(os.path.join(folder, output), "content\n")
     if "summary" in job:  # the text of summary.md, written last (no file when absent; "" gives an empty file)
         put(os.path.join(folder, "summary.md"), job["summary"])
+    if "plan" in job:  # the text of plan.md, written after the outputs so it replaces their placeholder
+        put(os.path.join(folder, "plan.md"), job["plan"])
+    elif job.get("no_plan") and os.path.exists(os.path.join(folder, "plan.md")):
+        os.remove(os.path.join(folder, "plan.md"))
     env = dict(GIT_ENV, PATH=no_git_path) if job.get("nogit") else GIT_ENV
     if job.get("no_tmpdir"):  # the throwaway root sits in the temp area; keep TMPDIR from making it a scratch area
         env = {k: v for k, v in env.items() if k != "TMPDIR"}
@@ -731,8 +733,9 @@ def f1(name, checks, plan_text, **job):
     settings = dict(status="build", worktree="factory-real", outputs=True, log=[STACK, IMPL], no_tmpdir=True,
                     plan=plan_text)
     settings.update(job)
-    if settings["plan"] is None:
+    if settings["plan"] is None:  # no plan.md at all
         del settings["plan"]
+        settings["no_plan"] = True
     return case(name, checks, **settings)
 
 
