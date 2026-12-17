@@ -299,5 +299,43 @@ except OSError:
 for (event, agent), n in sorted(counts.items()):
     report("WARN" if event in ("PathGuardBlock", "PushGuardBlock") else "INFO", event, f"{agent} x{n}")
 
+def retried_blocks(job_id):
+    """WARN once per chain of the job's PathGuardBlock events with the same agent and target (exactly as recorded),
+    each 10 s or less after the one before: the agent retried a refused write instead of reporting it. Reads the
+    events record in its own pass; lines that aren't JSON events, empty targets and unreadable times are skipped."""
+    groups = {}
+    try:
+        with open(os.path.join(root, "metrics", "events.jsonl"), encoding="utf-8", errors="replace") as events:
+            for line in events:
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict) or event.get("event") != "PathGuardBlock" or event.get("job") != job_id:
+                        continue
+                    target, stamp = event.get("target"), event.get("time")
+                    if not isinstance(target, str) or not target:
+                        continue
+                    when = datetime.datetime.fromisoformat(stamp).timestamp()  # a naive time counts as local
+                except (ValueError, TypeError, OverflowError, OSError):
+                    continue
+                groups.setdefault((str(event.get("agent")), target), []).append((when, stamp))
+    except OSError:
+        return
+    shown = lambda text: re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)  # a target can't forge a line of this output
+    found = []
+    for (agent, target), times in groups.items():
+        times.sort()
+        chain = [times[0]]
+        for item in times[1:] + [None]:
+            if item is not None and item[0] - chain[-1][0] <= 10.0:
+                chain.append(item)
+                continue
+            if len(chain) > 1:
+                found.append((agent, target, chain[0][0], len(chain), chain[0][1], chain[-1][1]))
+            chain = [item]
+    for agent, target, _, n, first, last in sorted(found):
+        report("WARN", "guard-retry", f"{shown(agent)} refused on {shown(target)} {n} times within 10 s ({first}, {last})")
+
+retried_blocks(job_id)
+
 print("RESULT: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)
