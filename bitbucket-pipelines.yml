@@ -1,0 +1,25 @@
+# Runs bin/test, the factory's own checks, on Bitbucket Pipelines.
+# Keep the bin/test line in step with commands: test: in .no-mistakes.yaml
+image: atlassian/default-image:5
+
+definitions:
+  steps:
+    - step: &test
+        name: test
+        max-time: 10
+        script:
+          # As root, bin/test skips its permission checks, so it runs as a plain user.
+          - useradd --create-home ci
+          - chown -R ci:ci "$BITBUCKET_CLONE_DIR"
+          - runuser -u ci -- bash bin/test
+
+pipelines:
+  pull-requests:
+    '**':
+      - step: *test
+  branches:
+    main:
+      - step: *test
+  custom:
+    test:
+      - step: *test

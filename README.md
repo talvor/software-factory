@@ -101,7 +101,7 @@ What the improver can't change (`bin/improve check` rejects it): scripts, hooks,
 
 Assessment data is local and not committed. Each assessment costs two extra agent runs per job.
 
-To check the factory itself, run `bin/test` from the source repository or a worktree of it. It also runs from the install directory, where the steps that need the source repository (`claude-config/`) skip with a visible `SKIP` line. It writes nothing under the real `XDG_DATA_HOME`: it runs every step with a throwaway `XDG_DATA_HOME` and `HOME`, and fails if one writes there. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
+To check the factory itself, run `bin/test` from the source repository or a worktree of it. It also runs from the install directory, where the steps that need the source repository (`claude-config/`) skip with a visible `SKIP` line. It writes nothing under the real `XDG_DATA_HOME`: it runs every step with a throwaway `XDG_DATA_HOME` and `HOME`, and fails if one writes there. It is also the command the no-mistakes test stage runs, through `.no-mistakes.yaml`, so that file must be present in the checkout the gate watches. CI runs it too, so keep the `run:` line in `.github/workflows/ci.yml` and the `bash bin/test` line in `bitbucket-pipelines.yml` in step with `commands: test:` in `.no-mistakes.yaml`.
 
 ## No stack assumptions
 
@@ -146,6 +146,7 @@ bin/job-open-test.py      checks that a job opened by bin/new-job or bin/improve
 bin/config-check          checks that agents, skills, hooks and settings agree with each other
 jobs/_template/job.md     the template bin/new-job copies (code, replaced on install)
 .github/workflows/ci.yml  (source repository only) GitHub Actions workflow that runs bin/test on every pull request and on pushes to main
+bitbucket-pipelines.yml   (source repository only) Bitbucket Pipelines config that runs bin/test, as a plain user, on every pull request, on pushes to main and by hand (custom: test)
 ```
 
 ### State
