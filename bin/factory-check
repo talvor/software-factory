@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Mechanical checks on a job: things that can be verified without judgment.
-usage: factory-check <job-id>      exit 1 if any check FAILs
+usage: factory-check <job-id>          exit 1 if any check FAILs
+       factory-check --plan <job-id>   only the test-writer-files check: no git, nothing run in the worktree
 
 Prints one `LEVEL check: detail` line per finding (FAIL, WARN or INFO), then `RESULT: OK` or `RESULT: FAILED`.
 pr-title: WARN lines for a finished feature or bug job whose ci.md (unless it starts `NO PR`) has no `Title:` line,
 or a title over 65 characters, holding an http:// or https:// URL, or equal to the job's Request. WARN only.
 test-writer-files: for a feature job with a plan.md, at any status, one FAIL per backticked path on a
 `[owner: test-writer]` task's Files line that path-guard.sh's tests mode would refuse as a write in the job's
-worktree (the hook itself judges, from claude-config/hooks/ or .claude/hooks/), and a WARN for such a task whose
-Files line names no backticked path.
+worktree (the hook itself judges: the installed .claude/hooks/ copy, else claude-config/hooks/), and a WARN for such
+a task whose Files line names no backticked path. The worktree's path is only the text each path is judged at.
+`--plan` runs this check alone, for plan-guard.sh.
+git in the job's worktree runs with the repository config that can run a command switched off: fsmonitor, hooks,
+external diffs and diff drivers, textconv, clean and process filters, and submodule recursion.
 Events: the job's rows in metrics/events.jsonl, counted per event and agent; the guard blocks (PathGuardBlock,
 PushGuardBlock, MessageGuardBlock) are WARN, other events INFO."""
 import datetime, json, os, re, subprocess, sys
@@ -37,6 +41,25 @@ def git(repo, *args):
     done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
 
+# Config that would make git run a command in a job's worktree is switched off there: fsmonitor, hooks (git status
+# may write the index, which runs post-index-change), submodule recursion and summaries, external diffs and diff
+# drivers (--no-ext-diff), textconv (--no-textconv), and every clean, smudge or process filter the config names.
+NO_COMMANDS = ["-c", "core.fsmonitor=", "-c", f"core.hooksPath={os.devnull}", "-c", "diff.submodule=short",
+               "-c", "status.submoduleSummary=false", "--no-optional-locks"]
+FILTER_KEY = re.compile(r"filter\.(.+)\.(clean|smudge|process)", re.S | re.I)
+
+def no_command_config(repo):
+    """git's leading options that switch off repo's command-running config, or None when a filter's name can't be
+    given as a -c option (it holds '=')."""
+    names = git(repo, "config", "-z", "--name-only", "--get-regexp", r"^filter\..+\.(clean|smudge|process)$") or ""
+    options = list(NO_COMMANDS)
+    for name in dict.fromkeys(m.group(1) for m in map(FILTER_KEY.fullmatch, names.split("\0")) if m):
+        if "=" in name:
+            return None
+        options += ["-c", f"filter.{name}.clean=", "-c", f"filter.{name}.smudge=", "-c", f"filter.{name}.process=",
+                    "-c", f"filter.{name}.required=false"]
+    return options
+
 def source_repo():
     """The directory whose git history holds the grades' versions: the install's `source` file, else root."""
     try:
@@ -61,9 +84,13 @@ def shepherd_at(version):
     except OSError:  # git cannot be run
         return None
 
-if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
-    sys.exit("usage: factory-check <job-id>")
-job_id = sys.argv[1]
+args = sys.argv[1:]
+plan_only = args[:1] == ["--plan"]
+if plan_only:
+    args = args[1:]
+if len(args) != 1 or not re.fullmatch(r"[\w-]+", args[0]):
+    sys.exit("usage: factory-check [--plan] <job-id>")
+job_id = args[0]
 job_dir = os.path.join(root, "jobs", job_id)
 try:
     job = open(os.path.join(job_dir, "job.md")).read()
@@ -79,9 +106,105 @@ def request_text():
     section = re.search(r"^## Request\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
     return section.group(1) if section else None
 
+# A feature job's plan may give test-writer only paths path-guard's tests mode lets it write in the job's worktree.
+# path-guard.sh itself gives each verdict, so the two can't disagree. It runs with PATH_GUARD_NO_LOG (no event for a
+# refused plan path), no TMPDIR and no session id (so a temp path in a plan is refused). An install's own
+# .claude/hooks/ copy judges, even where a claude-config/ folder was added; claude-config/ judges only where there
+# is no installed copy (the source repository or a worktree of it). The worktree's path is only the text each path
+# is judged at: nothing runs there. plan-guard.sh runs this check alone (`--plan`) to show these lines to the
+# foreman when it saves plan.md.
+TASK_HEAD = re.compile(r"^\s*(\d+)\.\s+\[owner:\s*([^\]]*)\]")
+FILES_LINE = re.compile(r"^\s*-\s*Files:(.*)$")
+
+def test_writer_tasks(text):
+    """[(task number, text after 'Files:' or None)] for each task whose owner tag names test-writer, alone or among others."""
+    tasks, current = [], None
+    for line in text.splitlines():
+        head = TASK_HEAD.match(line)
+        if head or line.startswith("#"):
+            owners = re.split(r"[|,\s]+|\band\b", head.group(2)) if head else []
+            current = [head.group(1), None] if "test-writer" in owners else None
+            if current:
+                tasks.append(current)
+            continue
+        files = FILES_LINE.match(line)
+        if files and current is not None and current[1] is None:
+            current[1] = files.group(1)
+    return [tuple(task) for task in tasks]
+
+def backticked_paths(line):
+    """The backticked spans of a Files line that open outside parentheses, as written. Parentheses inside
+    backticks don't count, so notes such as '(about 90 lines: `ID`)' name no path."""
+    spans, depth, tick, keep, span = [], 0, False, False, ""
+    for char in line:
+        if tick:
+            if char == "`":
+                tick = False
+                if keep and span.strip():
+                    spans.append(span)
+            else:
+                span += char
+        elif char == "`":
+            tick, keep, span = True, depth == 0, ""
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+    return spans
+
+def guard_verdict(hook, path):
+    """(allowed, reason): what `path-guard.sh tests test-writer` says to a Write at path in the job's worktree."""
+    target = path if os.path.isabs(path) else os.path.join(worktree, path)
+    payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": target}, "agent_type": "test-writer"})
+    env = {"PATH": os.environ.get("PATH", ""), "CLAUDE_PROJECT_DIR": root, "FACTORY_JOB": job_id, "PATH_GUARD_NO_LOG": "1"}
+    try:
+        done = subprocess.run(["bash", hook, "tests", "test-writer"], input=payload, capture_output=True, text=True, env=env)
+    except OSError as error:
+        return False, f"path-guard could not run: {error}"
+    if done.returncode == 0:
+        return True, ""
+    if done.returncode != 2:
+        return False, f"path-guard exited {done.returncode}"
+    found = re.search(r"\(([^()]*)\)\. Write your output", done.stderr)
+    if found:
+        return False, found.group(1)
+    message = (done.stderr.strip().splitlines() or [""])[0]
+    return False, message[len("path-guard: "):] if message.startswith("path-guard: ") else message
+
+def check_plan():
+    plan_text = None
+    if kind == "feature" and os.path.isabs(worktree):
+        try:
+            plan_text = open(os.path.join(job_dir, "plan.md"), encoding="utf-8", errors="replace").read()
+        except OSError:
+            plan_text = None  # a missing plan.md is the output check's finding
+    if not (plan_text and plan_text.strip()):
+        return
+    hooks = [os.path.join(root, place, "hooks", "path-guard.sh") for place in (".claude", "claude-config")]
+    hook = next((h for h in hooks if os.path.isfile(h)), None)
+    unjudged = False
+    for number, files in test_writer_tasks(plan_text):
+        paths = backticked_paths(files or "")
+        if not paths:
+            report("WARN", "test-writer-files", f"task {number}: Files line names no backticked path")
+            continue
+        if hook is None:
+            if not unjudged:
+                report("FAIL", "test-writer-files", "cannot judge: no path-guard.sh under .claude/hooks/ or claude-config/hooks/")
+            unjudged = True
+            continue
+        for path in paths:
+            allowed, reason = guard_verdict(hook, path)
+            if not allowed:
+                report("FAIL", "test-writer-files", f"task {number}: {path} ({reason})")
+
 kind, status, worktree, branch = field("Type"), field("Status"), field("Worktree"), field("Branch")
 if kind not in EXPECTED:
     sys.exit(f"factory-check: unsupported job type '{kind}'")
+if plan_only:
+    check_plan()
+    print("RESULT: " + ("FAILED" if failed else "OK"))
+    sys.exit(1 if failed else 0)
 finished = status.startswith("awaiting-human") or status in ("done", "merged")
 project_path = field("Project path")
 if os.path.isabs(project_path) and os.path.realpath(project_path) in (root, os.path.realpath(source_repo())):
@@ -142,108 +265,29 @@ for name in ["stack.md", *EXPECTED[kind]]:
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         report("FAIL" if finished else "WARN", "output", f"{name} is missing or empty")
 
-# A feature job's plan may give test-writer only paths path-guard's tests mode lets it write in the job's worktree.
-# path-guard.sh itself gives each verdict, so the two can't disagree. It runs with PATH_GUARD_NO_LOG (no event for a
-# refused plan path), no TMPDIR and no session id (so a temp path in a plan is refused). plan-guard.sh shows these
-# lines to the foreman when it saves plan.md.
-TASK_HEAD = re.compile(r"^\s*(\d+)\.\s+\[owner:\s*([^\]]*)\]")
-FILES_LINE = re.compile(r"^\s*-\s*Files:(.*)$")
-
-def test_writer_tasks(text):
-    """[(task number, text after 'Files:' or None)] for each task whose owner tag names test-writer, alone or among others."""
-    tasks, current = [], None
-    for line in text.splitlines():
-        head = TASK_HEAD.match(line)
-        if head or line.startswith("#"):
-            owners = re.split(r"[|,\s]+|\band\b", head.group(2)) if head else []
-            current = [head.group(1), None] if "test-writer" in owners else None
-            if current:
-                tasks.append(current)
-            continue
-        files = FILES_LINE.match(line)
-        if files and current is not None and current[1] is None:
-            current[1] = files.group(1)
-    return [tuple(task) for task in tasks]
-
-def backticked_paths(line):
-    """The backticked spans of a Files line that open outside parentheses, as written. Parentheses inside
-    backticks don't count, so notes such as '(about 90 lines: `ID`)' name no path."""
-    spans, depth, tick, keep, span = [], 0, False, False, ""
-    for char in line:
-        if tick:
-            if char == "`":
-                tick = False
-                if keep and span.strip():
-                    spans.append(span)
-            else:
-                span += char
-        elif char == "`":
-            tick, keep, span = True, depth == 0, ""
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth = max(0, depth - 1)
-    return spans
-
-def guard_verdict(hook, path):
-    """(allowed, reason): what `path-guard.sh tests test-writer` says to a Write at path in the job's worktree."""
-    target = path if os.path.isabs(path) else os.path.join(worktree, path)
-    payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": target}, "agent_type": "test-writer"})
-    env = {"PATH": os.environ.get("PATH", ""), "CLAUDE_PROJECT_DIR": root, "FACTORY_JOB": job_id, "PATH_GUARD_NO_LOG": "1"}
-    try:
-        done = subprocess.run(["bash", hook, "tests", "test-writer"], input=payload, capture_output=True, text=True, env=env)
-    except OSError as error:
-        return False, f"path-guard could not run: {error}"
-    if done.returncode == 0:
-        return True, ""
-    if done.returncode != 2:
-        return False, f"path-guard exited {done.returncode}"
-    found = re.search(r"\(([^()]*)\)\. Write your output", done.stderr)
-    if found:
-        return False, found.group(1)
-    message = (done.stderr.strip().splitlines() or [""])[0]
-    return False, message[len("path-guard: "):] if message.startswith("path-guard: ") else message
-
-plan_text = None
-if kind == "feature" and os.path.isabs(worktree):
-    try:
-        plan_text = open(os.path.join(job_dir, "plan.md"), encoding="utf-8", errors="replace").read()
-    except OSError:
-        plan_text = None  # a missing plan.md is the output check's finding
-if plan_text and plan_text.strip():
-    hooks = [os.path.join(root, place, "hooks", "path-guard.sh") for place in ("claude-config", ".claude")]
-    hook = next((h for h in hooks if os.path.isfile(h)), None)
-    unjudged = False
-    for number, files in test_writer_tasks(plan_text):
-        paths = backticked_paths(files or "")
-        if not paths:
-            report("WARN", "test-writer-files", f"task {number}: Files line names no backticked path")
-            continue
-        if hook is None:
-            if not unjudged:
-                report("FAIL", "test-writer-files", "cannot judge: no path-guard.sh under claude-config/hooks/ or .claude/hooks/")
-            unjudged = True
-            continue
-        for path in paths:
-            allowed, reason = guard_verdict(hook, path)
-            if not allowed:
-                report("FAIL", "test-writer-files", f"task {number}: {path} ({reason})")
+check_plan()
 
 base = field("Base").split("@")[-1].strip()
 cleaned = status in ("merged", "done") and any(row[1].lower() == "cleanup" for row in rows)
+safe = no_command_config(worktree) if os.path.isdir(worktree) else None
 if not os.path.isdir(worktree):
     if cleaned:
         report("INFO", "worktree", "removed after merge (Log has a cleanup row)")
     else:
         report("FAIL", "worktree", f"{worktree or '(none recorded)'} does not exist")
+elif safe is None:
+    report("FAIL", "worktree", "its git config names a filter with '=' in its name, which factory-check can't switch off, so git is not run there")
 else:
-    current = (git(worktree, "branch", "--show-current") or "").strip()
+    wt_git = lambda *args: git(worktree, *safe, *args)
+    current = (wt_git("branch", "--show-current") or "").strip()
     expected = branch if branch.startswith("factory/") else ""
     if current != expected:
         report("FAIL", "branch", f"worktree is on '{current or 'detached'}', expected '{expected or 'detached'}'")
-    if git(worktree, "status", "--porcelain"):
+    if wt_git("status", "--porcelain", "--ignore-submodules=dirty"):
         report("WARN", "uncommitted", "worktree has uncommitted changes")
-    changes = git(worktree, "diff", "--name-status", "--no-renames", base)
+    # --end-of-options: Base comes from job.md, so it must never be read as an option such as --ext-diff.
+    changes = wt_git("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-status", "--no-renames",
+                     "--end-of-options", base)
     if changes is None:
         report("FAIL", "base", f"cannot diff against base '{base}'")
     else:
@@ -256,7 +300,8 @@ else:
             if state != "D" and SECRET.search(path):
                 report("FAIL", "secret-file", path)
         current_file = ""
-        for line in (git(worktree, "diff", "-U0", base) or "").splitlines():
+        for line in (wt_git("diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "-U0",
+                            "--end-of-options", base) or "").splitlines():
             if line.startswith("+++ "):
                 current_file = line[6:]
             elif line.startswith("+") and TEST_PATH.search(current_file) and SKIP.search(line):
@@ -271,8 +316,8 @@ if kind in ("feature", "bug") and finished:
     pr_url = re.search(r"https://\S+/pull/\d+", recorded)
     if not pr_url and "no PR:" not in recorded:
         report("WARN", "pr", "no PR URL and no 'no PR: <reason>' recorded in job.md or summary.md")
-    if pr_url and branch.startswith("factory/") and os.path.isdir(worktree) \
-            and git(worktree, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") is None:
+    if pr_url and branch.startswith("factory/") and safe is not None \
+            and git(worktree, *safe, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}") is None:
         report("WARN", "pr-branch", f"a PR is recorded but origin/{branch} is not known locally (run git fetch, or check the push)")
     # A Request that names an issue needs a closing line in summary.md, so the PR body closes it. A missing or
     # empty summary is the output check's FAIL, so it is skipped here.
