@@ -626,6 +626,94 @@ def test_title(base):
     report(leftovers == ["foreman.state", "job.md"], "foreman-title writes no file", str(leftovers))
 
 
+def title_source(factory_root, job=JOB):
+    """S, the #() that runs the factory's title command: its root quoted for /bin/sh."""
+    script = os.path.join(factory_root, "bin", "foreman-title").replace("'", "'\\''")
+    return f"#('{script}' {job} 2>/dev/null)"
+
+
+def title_expression(factory_root, job=JOB):
+    """T, the never-blank title that stands where the window name stood."""
+    s = title_source(factory_root, job)
+    return "#{?" + s + "," + s + "," + job + "}"
+
+
+def default_entry(title):
+    return "#I:" + title + "#{?window_flags,#{window_flags}, }"
+
+
+def test_window_format(base):
+    """bin/foreman-window-format, called directly: the splice of the title into a global format."""
+    f = Factory(os.path.join(base, "it's a root"))
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(f.base, "tools"))
+    script = os.path.join(f.root, "bin", "foreman-window-format")
+
+    def splice(*args):
+        done = subprocess.run([script, *args], cwd=base, env=env, capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    t = title_expression(f.root)
+    d = default_entry(t)
+    cases = [
+        ("#W is replaced", "#W", t),
+        ("#{window_name} is replaced", "#{window_name}", t),
+        ("##W is the literal text #W, not a reference", "##W #W", "##W " + t),
+        ("##{window_name} is literal, not a reference", "##{window_name} #{window_name}", "##{window_name} " + t),
+        ("###W is a literal # followed by a reference", "###W", "##" + t),
+        ("a format whose only mention is ##W has no reference: the default entry", "##W", d),
+        ("every reference is replaced, one inside a conditional branch included",
+         "#[fg=red]#I:#W#{?window_active,(#{window_name}),-}#[default]",
+         "#[fg=red]#I:" + t + "#{?window_active,(" + t + "),-}#[default]"),
+        ("a reference inside a comparison is replaced", "#{?#{==:#{window_name},x},yes,no} #W",
+         "#{?#{==:" + t + ",x},yes,no} " + t),
+        ("a nested reference inside a modifier is replaced", "#{=10:#{window_name}}", "#{=10:" + t + "}"),
+        ("a modified form alone (#{=10:window_name}) is no reference: the default entry", "#{=10:window_name}", d),
+        ("an empty format gives the default entry", "", d),
+        ("the developer's own #() commands, styles and other variables are copied as they are",
+         "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H #W ,}", "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H "
+         + t + " ,}"),
+        ("a result ending in ; gets a \\ before it", "#W;", t + "\\;"),
+        ("a ; elsewhere is copied as it is", "a;#W;b", "a;" + t + ";b"),
+    ]
+    for name, value, expected in cases:
+        code, out, err = splice(JOB, value)
+        report((code, out) == (0, expected.encode()) and err == b"", f"foreman-window-format: {name}",
+               f"{code} {out!r} {err!r} want {expected!r}")
+    code, out, err = splice(JOB.encode(), b"\xff#[fg=red]\xfe#W\x80")
+    report((code, out) == (0, b"\xff#[fg=red]\xfe" + t.encode() + b"\x80"),
+           "foreman-window-format: bytes that are not UTF-8 are copied byte for byte", f"{code} {out!r} {err!r}")
+
+    # The title source, run the way the tmux server runs #(): through /bin/sh, from a root with a space and a '.
+    write(os.path.join(f.root, "jobs", JOB, "foreman.state"), "stage=build\n")
+    code, out, _ = splice(JOB, "#W")
+    source = out.decode()[len("#{?"):].split(",", 1)[0]
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(source == title_source(f.root) and sh.returncode == 0 and sh.stdout == f"{JOB} [build]\n",
+           "foreman-window-format: the title source quotes a root holding a space and a ' for /bin/sh",
+           f"{source!r} {sh.returncode} {sh.stdout!r} {sh.stderr!r}")
+    os.remove(os.path.join(f.root, "bin", "foreman-title"))
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(sh.stdout == "" and sh.stderr == "",
+           "with bin/foreman-title missing the title source prints nothing (the title falls back to the job id)",
+           f"{sh.stdout!r} {sh.stderr!r}")
+
+    for args, name in [([JOB], "one argument"), ([JOB, "#W", "x"], "three arguments"), (["../x", "#W"], "a path"),
+                       (["", "#W"], "an empty job id"), (["a..b", "#W"], "'..' in the job id")]:
+        code, out, err = splice(*args)
+        report(code == 2 and out == b"" and b"usage" in err,
+               f"foreman-window-format: {name} is refused with nothing on stdout", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-window-format runs no other program", recorded)
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -671,7 +759,7 @@ try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
                        ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
                        ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
-                       ("identity", test_identity), ("title", test_title)]:
+                       ("identity", test_identity), ("title", test_title), ("window-format", test_window_format)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)
