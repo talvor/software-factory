@@ -6,6 +6,9 @@ Refused (exit 2, nothing removed): a job whose Type is not feature or bug, or wh
 A usage error (exit 2): no job id, more than one argument, any option, a name that is not a job id, no job folder (or
 a symlink), or a job.md with no readable Status. The worktree path (worktrees/<project>/<id>) and the branch
 (factory/<id>) are worked out from the job id and project, never read from job.md.
+Kept (exit 0, nothing removed), with the first reason found:
+  foreman window still live                    a tmux window in session factory named exactly <id> has a live process
+  project not registered or checkout missing   (whatever the worktree's state)
 Removal order: the worktree (`git worktree remove`, never --force; a directory already deleted by hand only loses its
 entry in git's worktree list), then the branch (`git branch -D`). A part already gone is skipped. The first failure
 stops the run, so a rerun after the cause is fixed removes the rest. Ignored files in the worktree go with it.
@@ -16,7 +19,8 @@ remote (the pushed branch is read from the local remote-tracking ref)."""
 import os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # same as bin/cleanup
+SESSION = "factory"
+ID =re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # same as bin/cleanup
 KINDS = {"feature", "bug"}
 USAGE = "usage: remove-worktree <job-id>"
 
@@ -48,6 +52,23 @@ def first_line(text):
 def git(repo, *args):
     """Same as bin/cleanup: CompletedProcess of `git -C repo ...`; never raises on a non-zero exit."""
     return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+
+def windows():
+    """Same as bin/cleanup: {window name: pane dead (bool)} for the tmux session `factory`, or {} when there is none."""
+    try:
+        done = subprocess.run(["tmux", "list-windows", "-t", f"={SESSION}", "-F", "#{window_name}\t#{pane_dead}"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if done.returncode:
+        return {}
+    found = {}
+    for line in done.stdout.splitlines():
+        name, _, dead = line.partition("\t")
+        # A window counts as live if any window of that name is live.
+        found[name] = found.get(name, True) and dead.strip() == "1"
+    return found
 
 
 def registered(project):
@@ -133,14 +154,25 @@ def locate(job):
     return None
 
 
+def judge(job, live):
+    """The first reason the job is kept, or None when it can go. Reads only."""
+    if job["id"] in live:
+        return "foreman window still live"
+    if not job["repo"]:
+        return "project not registered or checkout missing"
+    return None
+
+
+def parts_now(job):
+    """{part: result} before anything is removed: kept when present, already gone otherwise."""
+    return {"worktree": "kept" if job["known"] or job["has_dir"] else "already gone",
+            "branch": "kept" if job["has_branch"] or not job["repo"] else "already gone"}
+
+
 def remove(job):
     """Remove the worktree, then the branch, skipping parts already gone. Returns ({part: result}, error line or None).
     Stops at the first failure. Raises nothing."""
-    parts = {"worktree": "already gone", "branch": "already gone"}
-    if job["has_branch"]:
-        parts["branch"] = "kept"
-    if job["known"] or job["has_dir"]:
-        parts["worktree"] = "kept"
+    parts = parts_now(job)
     try:
         if job["known"]:
             done = git(job["repo"], "worktree", "remove", job["tree"])
@@ -162,13 +194,21 @@ def remove(job):
 def main(argv):
     job = load(argv)
     name = job["id"]
+    live = {window for window, dead in windows().items() if not dead}
     try:
         error = locate(job)
+        reason = None if error else judge(job, live)
     except (OSError, subprocess.SubprocessError) as problem:
         error = first_line(str(problem))
     if error:
         print(f"remove-worktree: {name}: failed: {error}")
         return 1
+    if reason:
+        parts = parts_now(job)
+        print(f"worktree  {job['tree']}  {parts['worktree']}")
+        print(f"branch    {job['branch']}  {parts['branch']}")
+        print(f"remove-worktree: {name}: kept: {reason}")
+        return 0
     parts, error = remove(job)
     print(f"worktree  {job['tree']}  {parts['worktree']}")
     print(f"branch    {job['branch']}  {parts['branch']}")
