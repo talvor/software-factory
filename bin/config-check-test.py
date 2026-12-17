@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/config-check against the pr-shepherd rules, on throwaway copies of the factory's instructions.
 usage: config-check-test.py        exit 1 if any case fails
 

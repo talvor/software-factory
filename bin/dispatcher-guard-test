@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test claude-config/hooks/dispatcher-guard.sh, the hooks that leave only one working dispatcher.
 usage: dispatcher-guard-test        exit 1 if any case fails
 

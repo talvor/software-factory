@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test the path guard hook's factory mode and its job-folder rule.
 usage: path-guard-test        exit 1 if any case fails
 
