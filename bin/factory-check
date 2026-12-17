@@ -8,7 +8,9 @@ or a title over 65 characters, holding an http:// or https:// URL, or equal to t
 test-writer-files: for a feature job with a plan.md, at any status, one FAIL per backticked path on a
 `[owner: test-writer]` task's Files line that path-guard.sh's tests mode would refuse as a write in the job's
 worktree (the hook itself judges, from claude-config/hooks/ or .claude/hooks/), and a WARN for such a task whose
-Files line names no backticked path."""
+Files line names no backticked path.
+Events: the job's rows in metrics/events.jsonl, counted per event and agent; the guard blocks (PathGuardBlock,
+PushGuardBlock, MessageGuardBlock) are WARN, other events INFO."""
 import datetime, json, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -385,7 +387,7 @@ try:
 except OSError:
     pass
 for (event, agent), n in sorted(counts.items()):
-    report("WARN" if event in ("PathGuardBlock", "PushGuardBlock") else "INFO", event, f"{agent} x{n}")
+    report("WARN" if event in ("PathGuardBlock", "PushGuardBlock", "MessageGuardBlock") else "INFO", event, f"{agent} x{n}")
 
 print("RESULT: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)
