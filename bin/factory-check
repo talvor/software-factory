@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Mechanical checks on a job: things that can be verified without judgment.
-usage: factory-check <job-id>      exit 1 if any check FAILs"""
+usage: factory-check <job-id>      exit 1 if any check FAILs
+
+Prints one `LEVEL check: detail` line per finding (FAIL, WARN or INFO), then `RESULT: OK` or `RESULT: FAILED`.
+pr-title: WARN lines for a finished feature or bug job whose ci.md (unless it starts `NO PR`) has no `Title:` line,
+or a title over 65 characters, holding an http:// or https:// URL, or equal to the job's Request. WARN only."""
 import datetime, json, os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -36,19 +40,20 @@ def source_repo():
         return root
     return path if os.path.isabs(path) and os.path.isdir(path) else root
 
-def has_pr_shepherd(version):
-    """True only if version is a commit id in the source repository's history (root's own when run in place) whose tree has the pr-shepherd agent.
+def shepherd_at(version):
+    """The pr-shepherd agent's text at version, or None unless version is a commit id in the source repository's history
+    (root's own when run in place) whose tree has that agent.
     The hex check comes first, so an agent-written version never reaches git as an option or a path."""
     if not re.fullmatch(r"[0-9a-fA-F]{4,40}", version):
-        return False
+        return None
     try:
         repo = source_repo()
         top = git(repo, "rev-parse", "--show-toplevel")  # git walks up: a directory that is not a repo must not read a parent's
         if top is None or os.path.realpath(top.strip()) != os.path.realpath(repo):
-            return False
-        return git(repo, "cat-file", "-e", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md") is not None
+            return None
+        return git(repo, "cat-file", "-p", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md")
     except OSError:  # git cannot be run
-        return False
+        return None
 
 if len(sys.argv) != 2 or not re.fullmatch(r"[\w-]+", sys.argv[1]):
     sys.exit("usage: factory-check <job-id>")
@@ -62,6 +67,11 @@ except OSError:
 def field(name):
     found = re.search(rf"^- \*\*{name}:\*\* (.*)$", job, re.M)
     return found.group(1).strip() if found else ""
+
+def request_text():
+    """The text of job.md's `## Request` section, or None when it has none."""
+    section = re.search(r"^## Request\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
+    return section.group(1) if section else None
 
 kind, status, worktree, branch = field("Type"), field("Status"), field("Worktree"), field("Branch")
 if kind not in EXPECTED:
@@ -173,8 +183,7 @@ if kind in ("feature", "bug") and finished:
         report("WARN", "pr-branch", f"a PR is recorded but origin/{branch} is not known locally (run git fetch, or check the push)")
     # A Request that names an issue needs a closing line in summary.md, so the PR body closes it. A missing or
     # empty summary is the output check's FAIL, so it is skipped here.
-    section = re.search(r"^## Request\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
-    request = section.group(1) if section else ""
+    request = request_text() or ""
     numbers = list(dict.fromkeys(re.findall(r"(?:issues/|#)(\d+)", request, re.ASCII)))
     if numbers and summary != "" and not any(
             re.search(rf"^(?:Closes|Fixes|Resolves) #{re.escape(n)}\b", summary, re.I | re.M) for n in numbers):
@@ -182,20 +191,44 @@ if kind in ("feature", "bug") and finished:
 
 # The pr-shepherd stage leaves ci.md (first line a verdict) and a 'pr-shepherd:' Log line. Jobs opened on a factory
 # version without pr-shepherd are skipped. WARN only: ci.md is not an expected output.
+# The PR title (the first line of ci.md starting 'Title:') is checked under its own name, pr-title, unless ci.md
+# starts 'NO PR'; a factory version whose pr-shepherd writes no 'Title:' line skips it with one INFO line.
+TITLE_LIMIT = 65
+
+def pr_title_warnings(ci, request):
+    title = next((line[len("Title:"):].strip() for line in ci.splitlines() if line.startswith("Title:")), "")
+    if not title:
+        report("WARN", "pr-title", "ci.md records no PR title (no 'Title:' line)")
+        return
+    if len(title) > TITLE_LIMIT:
+        report("WARN", "pr-title", f"title is {len(title)} characters; the limit is {TITLE_LIMIT}")
+    if re.search(r"https?://", title, re.I):
+        report("WARN", "pr-title", "title contains a URL")
+    normal = lambda text: re.sub(r"[ \t\r\n]+", " ", text).strip()
+    if request is not None and normal(title) == normal(request):
+        report("WARN", "pr-title", "title is the job's request")
+
 if kind in ("feature", "bug") and finished:
     version = field("Factory version")
-    if not has_pr_shepherd(version):
+    shepherd = shepherd_at(version)
+    if shepherd is None:
         report("INFO", "ci-record", f"skipped, factory version '{version}' has no pr-shepherd")
     else:
         path = os.path.join(job_dir, "ci.md")
+        ci = ""
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             report("WARN", "ci-record", "ci.md is missing")
         else:
-            first = open(path, encoding="utf-8", errors="replace").read().split("\n", 1)[0]
+            ci = open(path, encoding="utf-8", errors="replace").read()
+            first = ci.split("\n", 1)[0]
             if not first.startswith(VERDICTS):
                 report("WARN", "ci-record", f"ci.md first line '{first}' is not a verdict")
         if "pr-shepherd:" not in log:
             report("WARN", "ci-record", "the Log has no 'pr-shepherd:' line")
+        if not re.search(r"^Title:", shepherd, re.M):
+            report("INFO", "pr-title", f"skipped, factory version '{version}' has no Title: line in pr-shepherd")
+        elif ci and not ci.startswith("NO PR"):
+            pr_title_warnings(ci, request_text())
 
 # A job run by a foreman has foreman.session (written by bin/start-foreman). A job opened before foremen has none,
 # so these four checks are skipped for it.
