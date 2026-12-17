@@ -4,8 +4,12 @@ usage: improve-test        exit 1 if any case fails
 
 Each case opens an improvement job in a temporary git repo, makes one change, commits it and
 runs `improve check`. Proposals that widen an agent's inputs (skill list, vendored skill) must be
-rejected; ordinary instruction edits must pass. Writes only to a temporary directory."""
-import datetime, os, pty, re, shutil, subprocess, sys, tempfile
+rejected; ordinary instruction edits must pass. Writes only to a temporary directory.
+
+`improve apply` runs on a pty. Each such child gets IMPROVE_TEST_CHILD_TIMEOUT seconds (default 60) to reach
+its [y/N] prompts and exit; past that it is stopped and its case FAILs, and the run goes on. A child that ends
+before a prompt is never waited on again (no busy-wait), and no child is left running when improve-test ends."""
+import atexit, datetime, os, pty, re, select, shutil, signal, subprocess, sys, tempfile, time
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 AGENT = "---\nname: helper\ndescription: Helps.\ntools: Read\nmodel: inherit\n{extra}---\n\nYou help.\n"
@@ -29,6 +33,94 @@ INSTALL_OK = "#!/bin/sh\nexit 0\n"
 INSTALL_FAIL = "#!/bin/sh\nexit 1\n"
 APPLY_ENV = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
              "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+def child_limit():
+    value = os.environ.get("IMPROVE_TEST_CHILD_TIMEOUT", "")
+    if value == "":
+        return 60
+    if not re.fullmatch(r"[1-9][0-9]*", value):
+        sys.exit(f"improve-test: IMPROVE_TEST_CHILD_TIMEOUT must be a positive whole number of seconds, got '{value}'")
+    return int(value)
+
+CHILD_LIMIT = child_limit()
+LIVE = set()  # pids of pty children not yet reaped; stopped at exit
+
+class ChildProblem(Exception):
+    """A pty child ran past CHILD_LIMIT, or ended where a prompt was needed. Not an OSError, so the
+    helpers' `except OSError` blocks don't swallow it."""
+
+class EndedBeforePrompt(ChildProblem):
+    """The child closed its terminal before printing [y/N]. `output` holds what it printed."""
+    def __init__(self, output):
+        super().__init__("the program ended before the [y/N] prompt")
+        self.output = output
+
+def fork_child(cwd, file, argv, env):
+    """pty.fork() a child that runs argv in cwd. Returns (pid, pty fd, deadline for this child)."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(cwd)
+            os.execvpe(file, argv, env)
+        finally:
+            os._exit(127)
+    LIVE.add(pid)
+    return pid, fd, time.monotonic() + CHILD_LIMIT
+
+def stop(pid):
+    """Kill the child and everything it started (a pty.fork() child leads its own process group), then reap it."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    LIVE.discard(pid)
+
+def read_pty(pid, fd, output, deadline, until_prompt):
+    """Read the child's terminal onto output and return it. With until_prompt, return once output ends with
+    [y/N] (raising EndedBeforePrompt if the terminal closes first); without it, return when the terminal closes.
+    An empty read (macOS) and an OSError (Linux) both mean the terminal closed. Past the deadline the child is
+    stopped and ChildProblem raised. select() blocks, so nothing busy-waits."""
+    while not (until_prompt and output.rstrip().endswith(b"[y/N]")):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            stop(pid)
+            wanted = "no [y/N] prompt" if until_prompt else "the program did not exit"
+            raise ChildProblem(f"{wanted} within {CHILD_LIMIT} s (IMPROVE_TEST_CHILD_TIMEOUT); stopped it")
+        if not select.select([fd], [], [], remaining)[0]:
+            continue
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            if until_prompt:
+                raise EndedBeforePrompt(output)
+            return output
+        output += chunk
+    return output
+
+def reap(pid, deadline):
+    """The child's exit code, once it exits; stopped (ChildProblem) if it is still running at the deadline."""
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            LIVE.discard(pid)
+            return os.waitstatus_to_exitcode(status)
+        if time.monotonic() >= deadline:
+            stop(pid)
+            raise ChildProblem(f"the program did not exit within {CHILD_LIMIT} s (IMPROVE_TEST_CHILD_TIMEOUT); stopped it")
+        time.sleep(0.05)
+
+def stop_all():
+    for pid in list(LIVE):
+        stop(pid)
+
+atexit.register(stop_all)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # sys.exit runs stop_all through atexit
 
 def run(repo, *cmd, check=True):
     done = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -140,28 +232,17 @@ def apply_case(unfinished, answers):
         run(tree, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "proposal")
         run(repo, "git", "add", "-A")
         run(repo, "git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "jobs")
-        pid, fd = pty.fork()
-        if pid == 0:
-            os.chdir(repo)
-            os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
+        pid, fd, deadline = fork_child(repo, "python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
         output = b""
         for answer in answers:
-            while True:  # read until the program waits on a prompt
-                chunk = os.read(fd, 4096)
-                output += chunk
-                if output.rstrip().endswith(b"[y/N]"):
-                    break
+            # read until the program waits on a prompt (at least one read, so a prompt already answered doesn't count)
+            output += read_pty(pid, fd, b"", deadline, True)
             os.write(fd, answer.encode() + b"\n")
         try:
-            while True:
-                chunk = os.read(fd, 4096)
-                if not chunk:
-                    break
-                output += chunk
+            output = read_pty(pid, fd, output, deadline, False)
         except OSError:
             pass
-        status = os.waitpid(pid, 0)[1]
-        return os.waitstatus_to_exitcode(status), output.decode(errors="replace"), repo
+        return reap(pid, deadline), output.decode(errors="replace"), repo
     except Exception:
         shutil.rmtree(repo, ignore_errors=True)
         raise
@@ -173,7 +254,12 @@ for name, unfinished, answers, merged, expect in [
      "Merge improve/"),
     ("apply with no foreman running does not ask about foremen", [], ["n"], False, "Merge improve/"),
 ]:
-    code, output, repo = apply_case(unfinished, answers)
+    try:
+        code, output, repo = apply_case(unfinished, answers)
+    except (ChildProblem, OSError) as problem:  # one broken case doesn't stop the run
+        failed += 1
+        print(f"FAIL {name}: {problem}")
+        continue
     try:
         listed = "20261201-run" in output and "still running" in output
         ok = (code != 0 and expect in output and listed == bool(unfinished) and "20261201-done" not in output
@@ -222,25 +308,19 @@ def read_bytes(repo, job):
 def pty_apply(repo, job, answers):
     """Run `improve apply` on a pty. Each answer is typed at a [y/N] prompt; None sends end of input.
     Returns (exit code, output)."""
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(repo)
-        os.execvpe("python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
+    pid, fd, deadline = fork_child(repo, "python3", ["python3", "-I", "-B", "bin/improve", "apply", job], APPLY_ENV)
     output = b""
     try:
         for answer in answers:
-            while not output.rstrip().endswith(b"[y/N]"):
-                output += os.read(fd, 4096)
+            output = read_pty(pid, fd, output, deadline, True)
             output = output.rstrip() + b"\n"  # the prompt is answered: wait for the next one
             os.write(fd, b"\x04" if answer is None else answer.encode() + b"\n")
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            output += chunk
+        output = read_pty(pid, fd, output, deadline, False)
+    except EndedBeforePrompt as gone:  # a refusal before any prompt: the case judges the exit code
+        output = gone.output + b"\n" + str(gone).encode() + b"\n"
     except OSError:
         pass
-    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace")
+    return reap(pid, deadline), output.decode(errors="replace")
 
 def improve(repo, *args):
     done = run(repo, "python3", "-I", "-B", "bin/improve", *args, check=False)
@@ -601,25 +681,20 @@ def diff_and_discard(src, inst, env):
 installed_scenario("improve diff and discard from an install work on the source repository (19)", diff_and_discard)
 
 def pty_install_apply(inst, env, job, answers):
-    pid, fd = pty.fork()
-    if pid == 0:
-        os.chdir(inst)
-        os.execvpe(os.path.join(inst, "bin", "improve"), [os.path.join(inst, "bin", "improve"), "apply", job], env)
+    improve = os.path.join(inst, "bin", "improve")
+    pid, fd, deadline = fork_child(inst, improve, [improve, "apply", job], env)
     output = b""
     try:
         for answer in answers:
-            while not output.rstrip().endswith(b"[y/N]"):
-                output += os.read(fd, 4096)
+            output = read_pty(pid, fd, output, deadline, True)
             output = output.rstrip() + b"\n"
             os.write(fd, answer.encode() + b"\n")
-        while True:
-            chunk = os.read(fd, 4096)
-            if not chunk:
-                break
-            output += chunk
+        output = read_pty(pid, fd, output, deadline, False)
+    except EndedBeforePrompt as gone:  # a refusal before any prompt: the case judges the exit code
+        output = gone.output + b"\n" + str(gone).encode() + b"\n"
     except OSError:
         pass
-    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), output.decode(errors="replace")
+    return reap(pid, deadline), output.decode(errors="replace")
 
 def apply_merges_and_reinstalls(src, inst, env):
     job, _ = start_in_install(inst, env, src, "benign", note="A proposed benign note.")
