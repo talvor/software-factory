@@ -4,8 +4,9 @@ usage: observe-event-test        exit 1 if any case fails
 
 Each case copies observe-event into a throwaway factory root with two job folders, feeds it a hook payload, and
 reads the line it appends to metrics/events.jsonl. The agent is the payload's agent_type, or `unknown` when there
-is none. The job is FACTORY_JOB when it is set, else a job id found in the payload. Writes only to a temporary
-directory."""
+is none. The job is FACTORY_JOB when it is set, else a job id found in the payload. The target is the recipient for
+a SendMessage call (never the message text), the file path for a write and the first word of a command. Writes only
+to a temporary directory."""
 import json, os, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -42,7 +43,7 @@ try:
         if os.path.exists(events):
             os.remove(events)
         subprocess.run([sys.executable, "-I", "-B", os.path.join(base, "bin", "observe-event")],
-                       input=json.dumps(payload), capture_output=True, text=True, env=env)
+                       input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=60)
         try:
             record = json.loads(open(events).read().splitlines()[-1])
         except (OSError, IndexError, ValueError):
@@ -51,6 +52,41 @@ try:
         ok = got == (want_agent, want_job, "s-1")
         failed += not ok
         print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": got {got}"))
+
+    # The event's target (spec of job 20261217-improvement-checks-hooks, Q9 and F2.8): for SendMessage the recipient,
+    # never the message text; other tools keep the file path or the command's first word.
+    SECRET = "job `20261211-mine`: reread `foreman.state` and also the secret plan"
+    TARGETS = [  # (name, tool, tool_input, expected target)
+        ("Q9: a SendMessage event's target is the 'to' recipient", "SendMessage",
+         {"to": "ad6cd16f8386af460", "message": SECRET, "summary": SECRET}, "ad6cd16f8386af460"),
+        ("Q9: a SendMessage event's target is the 'recipient' field when there is no 'to'", "SendMessage",
+         {"recipient": "factory-dispatcher", "content": SECRET, "type": "message"}, "factory-dispatcher"),
+        ("a Write event's target is still the file path", "Write", {"file_path": "/w/x/a.py", "content": SECRET}, "/w/x/a.py"),
+        ("a Bash event's target is still the command's first word", "Bash", {"command": "git status --short"}, "git"),
+    ]
+    for name, tool, tool_input, want in TARGETS:
+        payload = {"hook_event_name": "PreToolUse", "session_id": "s-1", "cwd": "/x", "agent_type": "foreman",
+                   "tool_name": tool, "tool_input": tool_input}
+        env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+        env["FACTORY_JOB"] = MINE
+        if os.path.exists(events):
+            os.remove(events)
+        subprocess.run([sys.executable, "-I", "-B", os.path.join(base, "bin", "observe-event"), "MessageGuardBlock"],
+                       input=json.dumps(payload), capture_output=True, text=True, env=env, timeout=60)
+        try:
+            raw = open(events).read().splitlines()[-1]
+            record = json.loads(raw)
+        except (OSError, IndexError, ValueError):
+            raw, record = "", {}
+        problems = []
+        if record.get("target") != want:
+            problems.append(f"target {record.get('target')!r}, expected {want!r}")
+        if record.get("tool") != tool or record.get("event") != "MessageGuardBlock":
+            problems.append(f"tool {record.get('tool')!r}, event {record.get('event')!r}")
+        if "secret plan" in raw:
+            problems.append("the record holds the message text")
+        failed += bool(problems)
+        print(f"{'FAIL' if problems else 'ok  '} {name}" + (": " + "; ".join(problems) if problems else ""))
 finally:
     shutil.rmtree(base, ignore_errors=True)
 print(f"observe-event-test: {'FAILED' if failed else 'OK'}")

@@ -7,7 +7,7 @@ Feeds claude-config/hooks/path-guard.sh the JSON a PreToolUse hook receives, wit
 throwaway factory root, and checks the exit code (0 allows, 2 blocks). The root has no bin/, so a block logs
 nothing. It holds a few job folders in each foreman state, for the dispatcher's job.md rule. Writes only to a
 temporary directory."""
-import json, os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile, uuid
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 GUARD = os.path.join(root, "claude-config", "hooks", "path-guard.sh")
@@ -120,12 +120,14 @@ def exit_code(mode, agent, job, path):
     payload = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}}
     if agent is not UNSET:
         payload["agent_type"] = agent
-    env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+    # No TMPDIR: the throwaway root F is made in the temp area, and code and tests modes may write under TMPDIR (F4),
+    # so a runner's TMPDIR must not decide these cases. The payload has no session_id, so no scratchpad applies.
+    env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_JOB", "TMPDIR")}
     env["CLAUDE_PROJECT_DIR"] = F
     if job is not None:
         env["FACTORY_JOB"] = job
     done = subprocess.run(["bash", GUARD, mode, "agent"], input=json.dumps(payload), capture_output=True,
-                          text=True, env=env, cwd="/")
+                          text=True, env=env, cwd="/", timeout=60)
     return done.returncode
 
 
@@ -177,7 +179,7 @@ def installed_cases():
             env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
             env.update(CLAUDE_PROJECT_DIR=inst, FACTORY_JOB=J)
             done = subprocess.run(["bash", "-c", command], input=json.dumps(payload), capture_output=True, text=True,
-                                  env=env, cwd=inst if not path.startswith("jobs/") else os.path.join(inst))
+                                  env=env, cwd=inst if not path.startswith("jobs/") else os.path.join(inst), timeout=60)
             results.append((name, done.returncode == want, f"exit {done.returncode}: {done.stderr}"))
     finally:
         shutil.rmtree(area, ignore_errors=True)
@@ -185,6 +187,164 @@ def installed_cases():
 
 
 for name, ok, detail in installed_cases():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+# --- Scratch writes for code and tests modes (spec of job 20261217-improvement-checks-hooks, F4.1 to F4.10; "edge"
+# is one of its edge cases). Real folders in the system temp area: a session scratchpad
+# <temp>/claude-<uid>/<folder>/<session id>/scratchpad for two sessions, a TMPDIR folder, and links out of both.
+# TMPDIR is set (or left out) per case, and the payload carries the session id (or none). Everything made is removed.
+def scratch_cases():
+    results = []
+    uid = os.getuid()
+    claude_tmp = os.path.join("/tmp", f"claude-{uid}")
+    made_claude_tmp = not os.path.isdir(claude_tmp)
+    os.makedirs(claude_tmp, exist_ok=True)
+    made = []
+    try:
+        try:
+            tmpdir = tempfile.mkdtemp(prefix="path-guard-tmpdir-", dir="/tmp")
+        except OSError:  # /tmp itself may be closed to writes (a sandbox); the per-user Claude folder is in /tmp too
+            tmpdir = tempfile.mkdtemp(prefix="path-guard-tmpdir-", dir=claude_tmp)
+        made.append(tmpdir)
+        slug = tempfile.mkdtemp(prefix="path-guard-test-", dir=claude_tmp)  # the one folder before the session id
+        made.append(slug)
+        s1, s2 = str(uuid.uuid4()), str(uuid.uuid4())
+        pad1, pad2 = os.path.join(slug, s1, "scratchpad"), os.path.join(slug, s2, "scratchpad")
+        odd_pad = os.path.join(slug, "not-a-session", "scratchpad")
+        deep_pad = os.path.join(slug, "extra", s1, "scratchpad")
+        for folder in (pad1, pad2, odd_pad, deep_pad):
+            os.makedirs(folder)
+        factory = os.path.realpath(tempfile.mkdtemp(prefix="path-guard-scratch-root-"))
+        made.append(factory)
+        os.makedirs(os.path.join(factory, "bin"))
+        shutil.copy(os.path.join(root, "bin", "observe-event"), os.path.join(factory, "bin", "observe-event"))
+        other_wt = os.path.join(factory, "worktrees", "proj", K)
+        main_checkout = os.path.join(factory, "projects", "proj")
+        for folder in (other_wt, main_checkout, os.path.join(factory, "jobs", J)):
+            os.makedirs(folder)
+        os.symlink(other_wt, os.path.join(pad1, "to-worktree"))
+        os.symlink(main_checkout, os.path.join(pad1, "to-checkout"))
+        os.symlink(factory, os.path.join(pad1, "to-install"))
+        os.symlink("/usr", os.path.join(tmpdir, "to-usr"))
+        os.symlink(other_wt, os.path.join(tmpdir, "to-worktree"))
+        tmp_link = tmpdir + "-link"
+        os.symlink(tmpdir, tmp_link)
+        made.append(tmp_link)
+        usr_link = tmpdir + "-usr"
+        os.symlink("/usr", usr_link)
+        made.append(usr_link)
+        relative = os.path.relpath(tmpdir, "/")
+
+        def guard(mode, agent, path, tmp=None, session=None, tool="Write"):
+            key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+            payload = {"tool_name": tool, "tool_input": {key: path, "content": "x"}, "agent_type": agent}
+            if session is not None:
+                payload["session_id"] = session
+            env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_JOB", "TMPDIR")}
+            env.update(CLAUDE_PROJECT_DIR=factory, FACTORY_JOB=J)
+            if tmp is not None:
+                env["TMPDIR"] = tmp
+            done = subprocess.run(["bash", GUARD, mode, agent], input=json.dumps(payload), capture_output=True,
+                                  text=True, env=env, cwd="/", timeout=60)
+            return done.returncode
+
+        # (name, mode, agent, path, TMPDIR or None, session id or None, tool, expected exit)
+        cases = [
+            ("F4.2: code mode writes a file in its own session scratchpad", "code", "implementer", f"{pad1}/verify.py", None, s1, "Write", 0),
+            ("F4.3: tests mode writes any name in its own session scratchpad", "tests", "test-writer", f"{pad1}/notes.txt", None, s1, "Write", 0),
+            ("F4.3: bug-reproducer (tests mode) too", "tests", "bug-reproducer", f"{pad1}/repro.sh", None, s1, "Write", 0),
+            ("edge: a new file in a scratchpad folder that does not exist yet", "code", "implementer", f"{pad1}/new/deeper/x.py", None, s1, "Write", 0),
+            ("edge: a NotebookEdit with notebook_path in the scratchpad", "code", "implementer", f"{pad1}/nb.ipynb", None, s1, "NotebookEdit", 0),
+            ("F4.5: another session's scratchpad", "code", "implementer", f"{pad2}/x.py", None, s1, "Write", 2),
+            ("F4.5: tests mode, another session's scratchpad", "tests", "test-writer", f"{pad2}/x.py", None, s1, "Write", 2),
+            ("F4.5: a scratchpad when the payload has no session id", "code", "implementer", f"{pad1}/x.py", None, None, "Write", 2),
+            ("F4.5: a scratchpad of a session id that is not session-id shaped", "code", "implementer", f"{odd_pad}/x.py", None, "not-a-session", "Write", 2),
+            ("F4.1: a 'scratchpad' two folders below claude-<uid> is not the session scratchpad", "code", "implementer", f"{deep_pad}/x.py", None, s1, "Write", 2),
+            ("F4.1: a 'scratchpad' under another user's claude-<uid> folder", "code", "implementer", f"/tmp/claude-{uid + 1}/x/{s1}/scratchpad/x.py", None, s1, "Write", 2),
+            ("F4.6 / edge: a link in the scratchpad to another job's worktree", "code", "implementer", f"{pad1}/to-worktree/a.py", None, s1, "Write", 2),
+            ("F4.6 / edge: a link in the scratchpad to a project's main checkout", "code", "implementer", f"{pad1}/to-checkout/a.py", None, s1, "Write", 2),
+            ("F4.6 / edge: a link in the scratchpad to the install directory", "code", "implementer", f"{pad1}/to-install/bin/x", None, s1, "Write", 2),
+            ("F4.6: '..' in a scratchpad path stays refused", "code", "implementer", f"{pad1}/../../{s2}/scratchpad/x.py", None, s1, "Write", 2),
+            ("F4.6: a '.' segment in a scratchpad path stays refused", "code", "implementer", f"{pad1}/./x.py", None, s1, "Write", 2),
+            ("F4.6: '//' in a scratchpad path stays refused", "code", "implementer", f"{pad1}//x.py", None, s1, "Write", 2),
+            ("F4.4: code mode writes under TMPDIR", "code", "implementer", f"{tmpdir}/a.py", tmpdir, None, "Write", 0),
+            ("F4.4 / Q13: tests mode writes any name under TMPDIR", "tests", "test-writer", f"{tmpdir}/notes.txt", tmpdir, None, "Write", 0),
+            ("edge: TMPDIR with a trailing slash", "code", "implementer", f"{tmpdir}/a.py", tmpdir + "/", None, "Write", 0),
+            ("edge: TMPDIR that is itself a link into the temp area", "code", "implementer", f"{tmp_link}/a.py", tmp_link, None, "Write", 0),
+            ("F4.5: TMPDIR unset", "code", "implementer", f"{tmpdir}/a.py", None, None, "Write", 2),
+            ("F4.5: TMPDIR empty", "code", "implementer", f"{tmpdir}/a.py", "", None, "Write", 2),
+            ("F4.5: TMPDIR relative", "code", "implementer", f"{tmpdir}/a.py", relative, None, "Write", 2),
+            ("F4.5: TMPDIR '/'", "code", "implementer", f"{tmpdir}/a.py", "/", None, "Write", 2),
+            ("F4.5 / Q12: TMPDIR outside a system temp area", "code", "implementer", "/usr/path-guard-test.txt", "/usr", None, "Write", 2),
+            ("F4.4 / Q12: TMPDIR a link in the temp area whose real location is outside it", "code", "implementer", f"{usr_link}/x.txt", usr_link, None, "Write", 2),
+            ("F4.6: a link under TMPDIR to a folder outside the temp area", "code", "implementer", f"{tmpdir}/to-usr/x.txt", tmpdir, None, "Write", 2),
+            ("F4.6: a link under TMPDIR to another job's worktree", "code", "implementer", f"{tmpdir}/to-worktree/a.py", tmpdir, None, "Write", 2),
+            ("F4.6: '..' in a TMPDIR path stays refused", "code", "implementer", f"{tmpdir}/../x.py", tmpdir, None, "Write", 2),
+            ("F4.8: docs mode still refuses TMPDIR", "docs", "architect", f"{tmpdir}/notes.md", tmpdir, s1, "Write", 2),
+            ("F4.8: docs mode still refuses its scratchpad", "docs", "architect", f"{pad1}/notes.md", None, s1, "Write", 2),
+            ("F4.8: no-tests mode still refuses TMPDIR", "no-tests", "bug-fixer", f"{tmpdir}/a.py", tmpdir, s1, "Write", 2),
+            ("F4.8: no-tests mode still refuses its scratchpad", "no-tests", "pr-shepherd", f"{pad1}/a.py", None, s1, "Write", 2),
+            ("F4.8: instructions mode still refuses TMPDIR", "instructions", "improver", f"{tmpdir}/a.md", tmpdir, s1, "Write", 2),
+            ("F4.8: instructions mode still refuses its scratchpad", "instructions", "improver", f"{pad1}/a.md", None, s1, "Write", 2),
+            ("F4.8: factory mode still refuses TMPDIR for the foreman", "factory", "foreman", f"{tmpdir}/a.md", tmpdir, s1, "Write", 2),
+            ("F4.8: factory mode still refuses the foreman's scratchpad", "factory", "foreman", f"{pad1}/a.md", None, s1, "Write", 2),
+            ("F4.8: factory mode still refuses the dispatcher's scratchpad", "factory", "dispatcher", f"{pad1}/a.md", None, s1, "Write", 2),
+        ]
+        if os.path.realpath("/tmp") == "/private/tmp":  # F4.7: macOS spells one temp location two ways
+            private_pad, private_tmp = "/private" + pad1, os.path.realpath(tmpdir)
+            plain_tmp = tmpdir if tmpdir.startswith("/tmp/") else None
+            cases += [
+                ("F4.7: the scratchpad spelled /private/tmp/...", "code", "implementer", f"{private_pad}/x.py", None, s1, "Write", 0),
+                ("F4.7: TMPDIR spelled /tmp, path spelled /private/tmp", "code", "implementer", f"{private_tmp}/a.py", tmpdir, None, "Write", 0),
+                ("F4.7: TMPDIR spelled /private/tmp, path spelled /tmp", "code", "implementer", f"{tmpdir}/a.py", private_tmp, None, "Write", 0),
+                ("F4.7: TMPDIR and path both spelled /private/tmp", "code", "implementer", f"{private_tmp}/a.py", private_tmp, None, "Write", 0),
+            ]
+            darwin = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True, text=True, timeout=30).stdout.strip()
+            if darwin.startswith("/var/folders/") and os.path.isdir(darwin):
+                darwin = darwin.rstrip("/")
+                cases += [
+                    ("F4.7: TMPDIR in /var/folders", "code", "implementer", f"{darwin}/path-guard-test.py", darwin, None, "Write", 0),
+                    ("F4.7: TMPDIR in /var/folders, path spelled /private/var/folders", "code", "implementer",
+                     f"/private{darwin}/path-guard-test.py", darwin, None, "Write", 0),
+                    ("F4.7: TMPDIR spelled /private/var/folders, path spelled /var/folders", "code", "implementer",
+                     f"{darwin}/path-guard-test.py", "/private" + darwin, None, "Write", 0),
+                ]
+            else:
+                print("skip F4.7 /var/folders: no per-user temp folder under /var/folders here")
+        else:
+            print("skip F4.7: /tmp is not /private/tmp here (not macOS); the /tmp cases above are the Linux temp area")
+        for name, mode, agent, path, tmp, session, tool, want in cases:
+            got = guard(mode, agent, path, tmp, session, tool)
+            results.append((f"{'allow' if want == 0 else 'block'}: {name}", got == want, f"exit {got}"))
+
+        # F4.9: a refused write still logs PathGuardBlock.
+        events = os.path.join(factory, "metrics", "events.jsonl")
+        if os.path.exists(events):  # the refusals above logged theirs
+            os.remove(events)
+        guard("code", "implementer", f"{pad2}/x.py", None, s1)
+        try:
+            logged = [json.loads(l) for l in open(events, encoding="utf-8") if l.strip()]
+        except OSError:
+            logged = []
+        results.append(("F4.9: a refused scratch write logs one PathGuardBlock",
+                        [e.get("event") for e in logged] == ["PathGuardBlock"], str(logged)))
+    finally:
+        for path in reversed(made):
+            if os.path.islink(path):
+                os.remove(path)
+            else:
+                shutil.rmtree(path, ignore_errors=True)
+        if made_claude_tmp:
+            try:
+                os.rmdir(claude_tmp)
+            except OSError:
+                pass
+    return results
+
+
+for name, ok, detail in scratch_cases():
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
 print(f"path-guard-test: {'FAILED' if failed else 'OK'} ({len(CASES)} cases)")
