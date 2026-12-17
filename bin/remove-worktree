@@ -6,8 +6,14 @@ Refused (exit 2, nothing removed): a job whose Type is not feature or bug, or wh
 A usage error (exit 2): no job id, more than one argument, any option, a name that is not a job id, no job folder (or
 a symlink), or a job.md with no readable Status. The worktree path (worktrees/<project>/<id>) and the branch
 (factory/<id>) are worked out from the job id and project, never read from job.md.
-Never writes the job folder, metrics/ or projects.tsv, never closes a window, never forces and contacts no remote."""
-import os, re, sys
+Removal order: the worktree (`git worktree remove`, never --force; a directory already deleted by hand only loses its
+entry in git's worktree list), then the branch (`git branch -D`). A part already gone is skipped. The first failure
+stops the run, so a rerun after the cause is fixed removes the rest. Ignored files in the worktree go with it.
+Output: one line per part (removed, already gone, kept or failed), then one result line.
+Exit 0 when removed, nothing left to remove, or kept on purpose; 1 when a removal step failed; 2 on a usage error or
+a refusal. Never writes the job folder, metrics/ or projects.tsv, never closes a window, never forces and contacts no
+remote (the pushed branch is read from the local remote-tracking ref)."""
+import os, re, subprocess, sys
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # same as bin/cleanup
@@ -37,6 +43,25 @@ def valid_id(name):
 def first_line(text):
     """Same as bin/cleanup."""
     return (text or "").strip().splitlines()[0] if (text or "").strip() else "failed"
+
+
+def git(repo, *args):
+    """Same as bin/cleanup: CompletedProcess of `git -C repo ...`; never raises on a non-zero exit."""
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+
+
+def registered(project):
+    """Same as bin/cleanup."""
+    for line in (read(os.path.join(root, "projects.tsv")) or "").splitlines():
+        columns = line.split("\t")
+        if len(columns) >= 2 and columns[0].strip() == project:
+            return columns[1].strip()
+    return None
+
+
+def canonical(path):
+    """The path with its parent directories' symlinks resolved, as git records a worktree; the last part is kept."""
+    return os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
 
 
 def usage(reason):
@@ -79,8 +104,81 @@ def load(argv):
     return {"id": name, "type": kind, "status": status, "project": project}
 
 
+def locate(job):
+    """Fill job with repo, tree, branch (computed, not read from job.md) and the git state, read once.
+    Returns an error line when git's worktree list can't be read, or None."""
+    name = job["id"]
+    job["tree"] = os.path.join(root, "worktrees", job["project"], name)
+    job["branch"] = f"factory/{name}"
+    repo = registered(job["project"])
+    job["repo"] = repo if repo and os.path.isdir(repo) and git(repo, "rev-parse", "--git-dir").returncode == 0 else None
+    job["has_dir"] = os.path.isdir(job["tree"]) and not os.path.islink(job["tree"])
+    job.update(known=False, has_branch=False, pushed=False, checked_out_at=None)
+    if not job["repo"]:
+        return None
+    listing = git(job["repo"], "worktree", "list", "--porcelain")
+    if listing.returncode:
+        return "git worktree list: " + first_line(listing.stderr)
+    tree, ref = canonical(job["tree"]), f"refs/heads/{job['branch']}"
+    for block in listing.stdout.split("\n\n"):
+        entry = dict(line.partition(" ")[::2] for line in block.splitlines())
+        if "worktree" not in entry:
+            continue
+        if canonical(entry["worktree"]) == tree:
+            job["known"] = True
+        elif entry.get("branch") == ref:
+            job["checked_out_at"] = entry["worktree"]
+    job["has_branch"] = git(job["repo"], "show-ref", "--verify", "-q", ref).returncode == 0
+    job["pushed"] = git(job["repo"], "show-ref", "--verify", "-q", f"refs/remotes/origin/{job['branch']}").returncode == 0
+    return None
+
+
+def remove(job):
+    """Remove the worktree, then the branch, skipping parts already gone. Returns ({part: result}, error line or None).
+    Stops at the first failure. Raises nothing."""
+    parts = {"worktree": "already gone", "branch": "already gone"}
+    if job["has_branch"]:
+        parts["branch"] = "kept"
+    if job["known"] or job["has_dir"]:
+        parts["worktree"] = "kept"
+    try:
+        if job["known"]:
+            done = git(job["repo"], "worktree", "remove", job["tree"])
+            if done.returncode:
+                parts["worktree"] = "failed: " + first_line(done.stderr)
+                return parts, first_line(done.stderr)
+            parts["worktree"] = "removed"
+        if job["has_branch"]:
+            done = git(job["repo"], "branch", "-D", job["branch"])
+            if done.returncode:
+                parts["branch"] = "failed: " + first_line(done.stderr)
+                return parts, first_line(done.stderr)
+            parts["branch"] = "removed"
+    except (OSError, subprocess.SubprocessError) as error:
+        return parts, first_line(str(error))
+    return parts, None
+
+
 def main(argv):
-    load(argv)
+    job = load(argv)
+    name = job["id"]
+    try:
+        error = locate(job)
+    except (OSError, subprocess.SubprocessError) as problem:
+        error = first_line(str(problem))
+    if error:
+        print(f"remove-worktree: {name}: failed: {error}")
+        return 1
+    parts, error = remove(job)
+    print(f"worktree  {job['tree']}  {parts['worktree']}")
+    print(f"branch    {job['branch']}  {parts['branch']}")
+    if error:
+        print(f"remove-worktree: {name}: failed: {error}")
+        return 1
+    if "removed" in parts.values():
+        print(f"remove-worktree: {name}: removed; job folder left for bin/cleanup")
+    else:
+        print(f"remove-worktree: {name}: nothing left to remove; job folder left for bin/cleanup")
     return 0
 
 
