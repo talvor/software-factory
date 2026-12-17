@@ -49,12 +49,6 @@ class ChildProblem(Exception):
     """A pty child ran past CHILD_LIMIT, or ended where a prompt was needed. Not an OSError, so the
     helpers' `except OSError` blocks don't swallow it."""
 
-class EndedBeforePrompt(ChildProblem):
-    """The child closed its terminal before printing [y/N]. `output` holds what it printed."""
-    def __init__(self, output):
-        super().__init__("the program ended before the [y/N] prompt")
-        self.output = output
-
 def fork_child(cwd, file, argv, env):
     """pty.fork() a child that runs argv in cwd. Returns (pid, pty fd, deadline for this child)."""
     pid, fd = pty.fork()
@@ -81,7 +75,8 @@ def stop(pid):
 
 def read_pty(pid, fd, output, deadline, until_prompt):
     """Read the child's terminal onto output and return it. With until_prompt, return once output ends with
-    [y/N] (raising EndedBeforePrompt if the terminal closes first); without it, return when the terminal closes.
+    [y/N] (if the terminal closes first, the child is reaped and ChildProblem raised); without it, return when the
+    terminal closes.
     An empty read (macOS) and an OSError (Linux) both mean the terminal closed. Past the deadline the child is
     stopped and ChildProblem raised. select() blocks, so nothing busy-waits."""
     while not (until_prompt and output.rstrip().endswith(b"[y/N]")):
@@ -98,7 +93,8 @@ def read_pty(pid, fd, output, deadline, until_prompt):
             chunk = b""
         if not chunk:
             if until_prompt:
-                raise EndedBeforePrompt(output)
+                stop(pid)
+                raise ChildProblem("the program ended before the [y/N] prompt")
             return output
         output += chunk
     return output
@@ -316,8 +312,6 @@ def pty_apply(repo, job, answers):
             output = output.rstrip() + b"\n"  # the prompt is answered: wait for the next one
             os.write(fd, b"\x04" if answer is None else answer.encode() + b"\n")
         output = read_pty(pid, fd, output, deadline, False)
-    except EndedBeforePrompt as gone:  # a refusal before any prompt: the case judges the exit code
-        output = gone.output + b"\n" + str(gone).encode() + b"\n"
     except OSError:
         pass
     return reap(pid, deadline), output.decode(errors="replace")
@@ -428,9 +422,10 @@ def conflict(repo, job):
     run(repo, *GIT, "commit", "-q", "-am", "main moves")
 
 refused("no terminal", plain=True)
-refused("failed check", ["y"], bad_proposal=True)
+# These two refuse before any [y/N] prompt, so no answer is typed: a prompt there would hang and fail the case.
+refused("failed check", [], bad_proposal=True)
 refused("running-foremen prompt declined", ["n"], unfinished=["20261201-run"])
-refused("uncommitted changes", ["y"], prep=dirty)
+refused("uncommitted changes", [], prep=dirty)
 refused("merge prompt declined", ["n"])
 refused("end of input at the merge prompt", [None])
 refused("end of input at the foremen prompt", [None], unfinished=["20261201-run"])
@@ -690,8 +685,6 @@ def pty_install_apply(inst, env, job, answers):
             output = output.rstrip() + b"\n"
             os.write(fd, answer.encode() + b"\n")
         output = read_pty(pid, fd, output, deadline, False)
-    except EndedBeforePrompt as gone:  # a refusal before any prompt: the case judges the exit code
-        output = gone.output + b"\n" + str(gone).encode() + b"\n"
     except OSError:
         pass
     return reap(pid, deadline), output.decode(errors="replace")
