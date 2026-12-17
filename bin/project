@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Manage the factory's registry of projects (projects.tsv: name<TAB>path).
+# Manage the factory's registry of projects (projects.tsv: name<TAB>path). An install uses its own projects.tsv;
+# the source repository's copy uses the install directory's ($XDG_DATA_HOME/ai-factory, or ~/.local/share/ai-factory).
 #   bin/project add <path-to-repo> [name]
 #   bin/project list
 #   bin/project remove <name>
@@ -15,6 +16,15 @@ tab=$'\t'
 
 die() { echo "project: $*" >&2; exit 1; }
 usage() { echo "usage: project add <path> [name] | list | remove <name> | resolve <name|path> | exclusive <name> [on|off]" >&2; exit 1; }
+
+# The source repository (it has claude-config/) keeps no state: use the install directory's registry, found the
+# way bin/install finds it: $XDG_DATA_HOME (empty counts as unset), else $HOME/.local/share, absolute, + /ai-factory.
+if [ -d "$here/claude-config" ]; then
+  data="${XDG_DATA_HOME:-}"; [ -n "$data" ] || data="${HOME:-}/.local/share"
+  case "$data" in /*) ;; *) die "the data directory must be an absolute path (XDG_DATA_HOME or HOME), got '$data'" ;; esac
+  [ -d "$data/ai-factory" ] || die "no install directory at $data/ai-factory. Run bin/install from the source repository first."
+  registry="$(cd "$data/ai-factory" && pwd -P)/projects.tsv"
+fi
 
 # Prints the physical top-level directory of the git checkout containing $1.
 toplevel() {
