@@ -296,6 +296,8 @@ CASES2 = [
          [line("FAIL output: spec.md is missing or empty"), contains("WARN output: spec.md", 0)],
          status="merged", outputs=True, omit=["spec.md"]),
     case("criterion 25: merged with no PR recorded warns", [count("WARN pr:", 1)], status="merged", log=[STACK, IMPL]),
+    case("criterion 25: a Bitbucket PR URL counts as a recorded PR", [count("WARN pr:", 0)], status="merged",
+         log=[STACK, IMPL, ("pr", "pr-shepherd", "pr-shepherd: https://bitbucket.org/o/r/pull-requests/1, CI: GREEN, ci.md", "`ci.md`")]),
     *[case(f"criterion 26: status '{status}' is known", [count("WARN status", 0)], status=status) for status in STATUSES],
     case("criterion 27: unknown status shipped",
          [line("WARN status: 'shipped' is not a known status"), count("WARN status", 1)], status="shipped"),

@@ -162,6 +162,9 @@ def test_index(base):
     f.job("20261211-merge", status="awaiting-human-merge", project="shop",
           log=[(3000, "pr", "pr-shepherd: https://github.com/o/shop/pull/7, CI: GREEN, ci.md"), (2900, "gate", "approved")],
           state={"stage": "gate", "finished": "gate-answered"}, session=True)
+    f.job("20261211-bb-merge", status="awaiting-human-merge", project="shop",
+          log=[(3000, "pr", "pr-shepherd: https://bitbucket.org/o/shop/pull-requests/7, CI: GREEN, ci.md"),
+               (2900, "gate", "approved")], state={"stage": "gate", "finished": "gate-answered"}, session=True)
     f.job("20261206-old-merge", status="awaiting-human-merge", log=[(9000, "gate", "x")], branch="factory/20261206-old-merge")
     f.job("20261211-gone", log=[(400, "build", "x")], state={"stage": "build"}, session=True)
     f.job("20261211-crashed", log=[(300, "review", "x")], state={"stage": "review"}, session=True, window=1)
@@ -200,6 +203,8 @@ def test_index(base):
           name="a permission prompt is under waiting on you as 'approval in window'")
     where("20261211-merge", "AWAITING YOUR MERGE", "https://github.com/o/shop/pull/7",
           name="a finished job at awaiting-human-merge shows its PR")
+    where("20261211-bb-merge", "AWAITING YOUR MERGE", "https://bitbucket.org/o/shop/pull-requests/7",
+          name="a finished job whose PR is on Bitbucket shows its PR")
     where("20261206-old-merge", "AWAITING YOUR MERGE", "factory/20261206-old-merge",
           name="a job with no foreman at awaiting-human-merge shows its branch")
     where("20261211-gone", "NEEDS ATTENTION", "dead", "window gone", name="a foreman whose window is gone is dead")
@@ -255,7 +260,7 @@ def test_index(base):
            "needs attention is sorted oldest first too", str(attention))
 
     done = f.run("--summary")
-    report(done.returncode == 0 and done.stdout.strip() == "3 waiting · 4 merge · 5 attention · 4 running",
+    report(done.returncode == 0 and done.stdout.strip() == "3 waiting · 5 merge · 5 attention · 4 running",
            "--summary prints the counts on one line", repr(done.stdout))
 
 

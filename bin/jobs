@@ -27,7 +27,7 @@ CLOSED = {"merged", "applied", "done", "discarded", "abandoned"}  # keep in step
 GROUPS = [("waiting", "WAITING ON YOU"), ("merge", "AWAITING YOUR MERGE"), ("attention", "NEEDS ATTENTION"),
           ("running", "RUNNING")]
 STAMP = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
-PR = re.compile(r"https://\S+/pull/\d+")
+PR = re.compile(r"https://\S+/(?:pull|pull-requests)/\d+")  # GitHub and Bitbucket; keep in step with bin/factory-check
 
 
 def read(path):

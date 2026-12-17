@@ -165,7 +165,7 @@ if kind in ("feature", "bug") and finished:
     except OSError:
         summary = ""
     recorded = job + "\n" + summary
-    pr_url = re.search(r"https://\S+/pull/\d+", recorded)
+    pr_url = re.search(r"https://\S+/(?:pull|pull-requests)/\d+", recorded)  # GitHub and Bitbucket; keep in step with PR in bin/jobs
     if not pr_url and "no PR:" not in recorded:
         report("WARN", "pr", "no PR URL and no 'no PR: <reason>' recorded in job.md or summary.md")
     if pr_url and branch.startswith("factory/") and os.path.isdir(worktree) \

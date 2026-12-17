@@ -6,7 +6,7 @@ The factory's house rules live in the `factory-rules` skill (`claude-config/skil
 
 ### Issue tracker
 
-Issues and specs for this repo live in GitHub Issues (`talvor/software-factory`, public). Agents don't file or change issues unless the developer asks. See `docs/agents/issue-tracker.md`.
+The repo and its pull requests live on Bitbucket Cloud (`talvor/software-factory`, private). Bitbucket Cloud has no issue tracker, so issues and specs stay in GitHub Issues on the earlier GitHub repo (`talvor/software-factory`, public). Agents don't file or change issues unless the developer asks. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

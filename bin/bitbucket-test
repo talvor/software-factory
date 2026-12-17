@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Test bin/bitbucket, the Bitbucket Cloud calls pr-shepherd and the foreman make for a project whose origin is on
+bitbucket.org, so that a feature or bug job on a Bitbucket origin opens its pull request and watches its CI checks.
+usage: bitbucket-test        exit 1 if any case fails
+
+Only the command line is used. Each case runs bin/bitbucket against a fake Bitbucket Cloud API on 127.0.0.1
+(BITBUCKET_API_URL), in a throwaway git repository whose origin names a Bitbucket repository, with credentials in
+a throwaway HOME's .netrc. The fake API's answers are cut down from real Bitbucket Cloud 2.0 answers: a pull
+request, a commit, its build statuses and a Pipelines run's steps. Nothing reaches the network.
+
+Sources: each command case serves a Bitbucket Cloud row of the Host commands table in
+claude-config/agents/pr-shepherd.md, or the foreman's PR body edit; each credential case holds bin/bitbucket's own
+promise that the credentials are never printed, sent in the clear, sent past a redirect or to another host."""
+import json, os, subprocess, sys, tempfile, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SCRIPT = os.path.join(root, "bin", "bitbucket")
+EMAIL, TOKEN = "dev@example.com", "ATATT3xFfGF0-test-token-value"
+# Basic auth for EMAIL:TOKEN, worked out once with `printf %s dev@example.com:ATATT3xFfGF0-test-token-value | base64`.
+BASIC = "Basic ZGV2QGV4YW1wbGUuY29tOkFUQVRUM3hGZkdGMC10ZXN0LXRva2VuLXZhbHVl"
+failed = 0
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({str(detail)[:1500]})"))
+
+
+class FakeApi:
+    """Answers (method, path) from `routes`, a (status, payload) or a function of the query giving one; a 307's payload
+    is its Location. Every request is kept in `calls` as (method, path, query, headers, body)."""
+
+    def __init__(self):
+        self.routes, self.calls = {}, []
+        api = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self):
+                split = urllib.parse.urlsplit(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode() if length else ""
+                api.calls.append((self.command, split.path, urllib.parse.parse_qs(split.query), dict(self.headers), body))
+                route = api.routes.get((self.command, split.path), (404, {"type": "error", "error": {"message": "Not found"}}))
+                status, payload = route(urllib.parse.parse_qs(split.query)) if callable(route) else route
+                if status == 307:
+                    self.send_response(307)
+                    self.send_header("Location", payload)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain" if isinstance(payload, str) else "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = do_PUT = do_DELETE = answer
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}/2.0"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Case:
+    """A throwaway HOME with a .netrc for the fake API, and a git worktree whose origin is `origin`."""
+
+    def __init__(self, origin="https://bitbucket.org/acme/shop.git", netrc=f"machine 127.0.0.1 login {EMAIL} password {TOKEN}\n"):
+        self.origin = origin
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.join(self.tmp.name, "home")
+        self.worktree = os.path.join(self.tmp.name, "shop")
+        os.makedirs(self.home)
+        subprocess.run(["git", "init", "-q", self.worktree], check=True)
+        if origin:
+            subprocess.run(["git", "-C", self.worktree, "remote", "add", "origin", origin], check=True)
+        self.api = FakeApi()
+        if netrc is not None:
+            path = os.path.join(self.home, ".netrc")
+            with open(path, "w") as out:
+                out.write(netrc)
+            os.chmod(path, 0o600)
+
+    def run(self, *args, api_url=None):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("BITBUCKET_")}
+        env.update(HOME=self.home, BITBUCKET_API_URL=api_url or self.api.base)
+        return subprocess.run([sys.executable, "-I", SCRIPT, "-C", self.worktree, *args], capture_output=True,
+                              text=True, env=env, timeout=60)
+
+    def write_body(self):
+        path = os.path.join(self.tmp.name, "summary.md")
+        with open(path, "w", encoding="utf-8") as out:
+            out.write(BODY)
+        return path
+
+    def close(self):
+        self.api.close()
+        self.tmp.cleanup()
+
+
+def case(name, build, **setup):
+    c = Case(**setup)
+    try:
+        build(c)
+    except Exception as error:  # a crashed case is a failed case, and the rest still run
+        report(False, name, repr(error))
+    finally:
+        c.close()
+
+
+def parsed(done):
+    """The command's JSON output, or all it printed when that is not JSON, so a failure shows why."""
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return done.stdout + done.stderr
+
+
+REPO = "/2.0/repositories/acme/shop"
+REPOSITORY = {"type": "repository", "full_name": "acme/shop", "name": "shop", "is_private": True,
+              "mainbranch": {"name": "main", "type": "branch"}}
+
+
+def auth_reads_the_repository(c):
+    c.api.routes[("GET", REPO)] = (200, REPOSITORY)
+    done = c.run("auth")
+    report(done.returncode == 0, "auth: exit 0 when the origin's repository is readable", done.stdout + done.stderr)
+    report("acme/shop" in done.stdout, "auth: names the origin's workspace and repository", done.stdout)
+    sent = [call for call in c.api.calls if call[1] == REPO]
+    report(len(sent) == 1 and sent[0][3].get("Authorization") == BASIC,
+           "auth: sends the .netrc login and password as Basic auth", sent)
+
+
+def auth_refuses_a_github_origin(c):
+    done = c.run("auth")
+    report(done.returncode == 1 and "not a Bitbucket Cloud repository" in done.stderr,
+           "auth: a GitHub origin is refused with exit 1", done.stdout + done.stderr)
+    report(c.api.calls == [], "auth: a GitHub origin sends no request", c.api.calls)
+
+
+def auth_needs_netrc_credentials(c):
+    c.api.routes[("GET", REPO)] = (200, REPOSITORY)
+    done = c.run("auth")
+    report(done.returncode == 1 and "machine 127.0.0.1" in done.stderr and ".netrc" in done.stderr,
+           "auth: no .netrc entry is refused with exit 1 and names the machine", done.stdout + done.stderr)
+    report(c.api.calls == [], "auth: no .netrc entry sends no request", c.api.calls)
+
+
+def auth_ignores_a_netrc_default_entry(c):
+    c.api.routes[("GET", REPO)] = (200, REPOSITORY)
+    done = c.run("auth")
+    report(done.returncode == 1 and "machine 127.0.0.1" in done.stderr,
+           "auth: a .netrc `default` entry is not used for the API host", done.stdout + done.stderr)
+    report(c.api.calls == [], "auth: another service's default password is never sent", c.api.calls)
+
+
+def auth_hides_a_malformed_netrc_line(c):
+    done = c.run("auth")
+    report(done.returncode == 1 and "cannot be parsed" in done.stderr,
+           "auth: a .netrc that cannot be parsed is exit 1", done.stdout + done.stderr)
+    report(TOKEN not in done.stdout + done.stderr, "auth: the parse error does not print the line's password",
+           done.stdout + done.stderr)
+
+
+def auth_refuses_plain_http_off_this_computer(c):
+    done = c.run("auth", api_url="http://api.bitbucket.org/2.0")
+    report(done.returncode == 1 and "https" in done.stderr,
+           "auth: an http BITBUCKET_API_URL on another host is refused, so credentials never go in the clear",
+           done.stdout + done.stderr)
+
+
+def auth_reports_a_rejected_token(c):
+    c.api.routes[("GET", REPO)] = (401, {"type": "error", "error": {"message": "Invalid credentials"}})
+    done = c.run("auth")
+    report(done.returncode == 1 and "HTTP 401" in done.stderr and "Invalid credentials" in done.stderr,
+           "auth: Bitbucket's 401 is exit 1 with its status and message", done.stdout + done.stderr)
+    report(TOKEN not in done.stdout + done.stderr and EMAIL not in done.stdout + done.stderr,
+           "auth: the token and login are never printed", done.stdout + done.stderr)
+
+
+def reads_acme_shop(c):
+    c.api.routes[("GET", REPO)] = (200, REPOSITORY)
+    done = c.run("auth")
+    report(done.returncode == 0 and [call[1] for call in c.api.calls] == [REPO],
+           f"auth: origin {c.origin} names acme/shop", done.stdout + done.stderr + str(c.api.calls))
+
+
+BRANCH = "factory/20261217-invite-teammates"
+HEAD = "2a6f04096559c85c2a8df2ba144003da4a43cdeb"
+
+
+def pull_request(number, state="OPEN", source="acme/shop", base="main", head=HEAD[:12], reviewers=()):
+    """A pull request as Bitbucket answers it, cut down: its commit hashes are the short 12-character form."""
+    def repo(full_name):
+        return {"type": "repository", "full_name": full_name, "name": full_name.split("/")[1]}
+    return {"type": "pullrequest", "id": number, "title": "Let workspace owners invite teammates by email",
+            "description": "## Why\n\nOld body.", "state": state, "draft": False,
+            "source": {"branch": {"name": BRANCH}, "commit": {"hash": head, "type": "commit"}, "repository": repo(source)},
+            "destination": {"branch": {"name": base}, "commit": {"hash": "efe49b78ada2", "type": "commit"},
+                            "repository": repo("acme/shop")},
+            "reviewers": [{"type": "user", "uuid": uuid, "display_name": "Reviewer"} for uuid in reviewers],
+            "close_source_branch": False,
+            "links": {"html": {"href": f"https://bitbucket.org/acme/shop/pull-requests/{number}"}}}
+
+
+def pr_list_maps_to_gh_fields(c):
+    def answer(query):
+        if query.get("page") == ["2"]:
+            return 200, {"values": [pull_request(3, state="SUPERSEDED")], "pagelen": 2, "page": 2}
+        return 200, {"values": [pull_request(7), pull_request(5, state="DECLINED", source="someone/shop")],
+                     "pagelen": 2, "page": 1, "next": f"{c.api.base}/repositories/acme/shop/pullrequests?page=2"}
+    c.api.routes[("GET", REPO + "/pullrequests")] = answer
+    done = c.run("pr-list", BRANCH)
+    want = [{"number": 7, "url": "https://bitbucket.org/acme/shop/pull-requests/7", "state": "OPEN",
+             "baseRefName": "main", "isCrossRepository": False},
+            {"number": 5, "url": "https://bitbucket.org/acme/shop/pull-requests/5", "state": "CLOSED",
+             "baseRefName": "main", "isCrossRepository": True},
+            {"number": 3, "url": "https://bitbucket.org/acme/shop/pull-requests/3", "state": "CLOSED",
+             "baseRefName": "main", "isCrossRepository": False}]
+    got = parsed(done)
+    report(done.returncode == 0 and got == want,
+           "pr-list: every page, in gh's fields, DECLINED and SUPERSEDED as CLOSED, a fork's PR cross-repository", got)
+    first = c.api.calls[0][2] if c.api.calls else {}
+    report(first.get("q") == [f'source.branch.name = "{BRANCH}"'], "pr-list: asks only for PRs from the branch", first)
+    report(sorted(first.get("state", [])) == ["DECLINED", "MERGED", "OPEN", "SUPERSEDED"],
+           "pr-list: asks for every state, not only open ones", first)
+
+
+def pr_list_stays_on_the_api_host(c):
+    elsewhere = FakeApi()
+    try:
+        c.api.routes[("GET", REPO + "/pullrequests")] = (200, {
+            "values": [pull_request(7)], "pagelen": 1, "page": 1,
+            "next": f"{elsewhere.base}/repositories/acme/shop/pullrequests?page=2"})
+        done = c.run("pr-list", BRANCH)
+        report(done.returncode == 1 and "another host" in done.stderr,
+               "pr-list: a next page on another host is exit 1", done.stdout + done.stderr)
+        report(elsewhere.calls == [], "pr-list: the credentials are never sent to another host's next page",
+               elsewhere.calls)
+    finally:
+        elsewhere.close()
+
+
+def pr_list_refuses_a_quote_in_the_branch(c):
+    done = c.run("pr-list", 'factory/x" OR source.branch.name != "')
+    report(done.returncode == 2 and c.api.calls == [], "pr-list: a branch with a quote is a usage error, nothing sent",
+           done.stdout + done.stderr)
+
+
+TITLE = "Let workspace owners invite teammates by email"
+BODY = "## Why\n\nOwners can't invite teammates; the \"Invite\" button 404s.\n\n- [x] `bin/test` passes — 1,389 checks\n"
+
+
+def pr_create_sends_title_body_and_branches(c):
+    c.api.routes[("POST", REPO + "/pullrequests")] = (201, pull_request(7))
+    done = c.run("pr-create", "--base", "main", "--head", BRANCH, "--title", TITLE, "--body-file", c.write_body())
+    report(done.returncode == 0 and done.stdout == "https://bitbucket.org/acme/shop/pull-requests/7\n",
+           "pr-create: prints the new PR's URL", done.stdout + done.stderr)
+    sent = [json.loads(call[4]) for call in c.api.calls if call[0] == "POST"]
+    want = {"title": TITLE, "description": BODY, "source": {"branch": {"name": BRANCH}},
+            "destination": {"branch": {"name": "main"}}, "close_source_branch": False}
+    report(sent == [want], "pr-create: opens one PR from the head branch into the base, the file as description", sent)
+
+
+def pr_create_needs_its_body_file(c):
+    done = c.run("pr-create", "--base", "main", "--head", BRANCH, "--title", TITLE, "--body-file",
+                 os.path.join(c.tmp.name, "missing.md"))
+    report(done.returncode == 1 and c.api.calls == [], "pr-create: a missing body file is exit 1, nothing sent",
+           done.stdout + done.stderr)
+
+
+def pr_view_gives_the_full_head(c):
+    c.api.routes[("GET", f"{REPO}/pullrequests/7")] = (200, pull_request(7, state="MERGED"))
+    c.api.routes[("GET", f"{REPO}/commit/{HEAD[:12]}")] = (200, {"type": "commit", "hash": HEAD})
+    done = c.run("pr-view", "7")
+    want = {"number": 7, "state": "MERGED", "headRefOid": HEAD, "url": "https://bitbucket.org/acme/shop/pull-requests/7",
+            "baseRefName": "main"}
+    got = parsed(done)
+    report(done.returncode == 0 and got == want, "pr-view: state and the head's full 40-character hash", got)
+
+
+OLDER = "9d0e4b1c7f3a2e5d8b6c0a1f4e7d2c9b8a5f3e1d"  # the PR's commit before a fix was pushed
+
+
+def status(key, name, state, build, commit=HEAD):
+    return {"key": key, "type": "build", "state": state, "name": name, "refname": BRANCH,
+            "commit": {"hash": commit, "type": "commit"}, "url": f"https://bitbucket.org/acme/shop/pipelines/results/{build}",
+            "description": "", "created_on": "2026-12-17T10:56:26.952542+00:00"}
+
+
+def pr_checks_buckets_the_head_statuses(c):
+    c.api.routes[("GET", f"{REPO}/pullrequests/7")] = (200, pull_request(7))
+    c.api.routes[("GET", f"{REPO}/pullrequests/7/statuses")] = (200, {"values": [
+        status("prs:**:main", "Pipeline - pullrequests: **", "SUCCESSFUL", 2),
+        status("custom:test", "Pipeline - custom: test", "FAILED", 3),
+        status("lint", "Lint", "INPROGRESS", 4),
+        status("e2e", "End-to-end", "STOPPED", 5),
+        status("prs:**:main", "Pipeline - pullrequests: **", "FAILED", 1, commit=OLDER)],
+        "pagelen": 100, "size": 5, "page": 1})
+    done = c.run("pr-checks", "7")
+    want = [{"name": "Pipeline - pullrequests: **", "state": "SUCCESSFUL", "bucket": "pass",
+             "link": "https://bitbucket.org/acme/shop/pipelines/results/2", "key": "prs:**:main"},
+            {"name": "Pipeline - custom: test", "state": "FAILED", "bucket": "fail",
+             "link": "https://bitbucket.org/acme/shop/pipelines/results/3", "key": "custom:test"},
+            {"name": "Lint", "state": "INPROGRESS", "bucket": "pending",
+             "link": "https://bitbucket.org/acme/shop/pipelines/results/4", "key": "lint"},
+            {"name": "End-to-end", "state": "STOPPED", "bucket": "cancel",
+             "link": "https://bitbucket.org/acme/shop/pipelines/results/5", "key": "e2e"}]
+    got = parsed(done)
+    report(done.returncode == 0 and got == want,
+           "pr-checks: the PR head's build statuses as pass, fail, pending and cancel buckets, none of an older commit",
+           got)
+
+
+REVIEWER = "{9f533b63-eb13-4565-9115-d290a69f19e6}"
+
+
+def pr_edit_replaces_only_the_body(c):
+    c.api.routes[("GET", f"{REPO}/pullrequests/7")] = (200, pull_request(7, reviewers=[REVIEWER]))
+    c.api.routes[("PUT", f"{REPO}/pullrequests/7")] = (200, pull_request(7, reviewers=[REVIEWER]))
+    done = c.run("pr-edit", "7", "--body-file", c.write_body())
+    sent = [json.loads(call[4]) for call in c.api.calls if call[0] == "PUT"]
+    report(done.returncode == 0 and sent == [{"title": TITLE, "description": BODY, "reviewers": [{"uuid": REVIEWER}]}],
+           "pr-edit: sends the file as the description and keeps the title and reviewers", sent or done.stderr)
+
+
+def pr_edit_leaves_a_closed_pr_alone(c):
+    c.api.routes[("GET", f"{REPO}/pullrequests/7")] = (200, pull_request(7, state="MERGED"))
+    done = c.run("pr-edit", "7", "--body-file", c.write_body())
+    report(done.returncode == 1 and not any(call[0] == "PUT" for call in c.api.calls),
+           "pr-edit: a merged PR is exit 1 and is not changed", done.stdout + done.stderr)
+
+
+FAILED_STEP = "{0c9a1c66-3c3b-4d43-a7a5-6d3a1f0e0b77}"
+LOG = "+ runuser -u ci -- bash bin/test\n== jobs-test\nFAIL a finished job at awaiting-human-merge shows its PR\nbin/test: FAILED (jobs-test)\n"
+
+
+def log_failed_prints_the_failed_steps_log(c):
+    storage = FakeApi()  # the long-term log storage a finished step's log redirects to
+    try:
+        c.api.routes[("GET", f"{REPO}/pipelines/3/steps")] = (200, {"values": [
+            {"type": "pipeline_step", "uuid": "{7edecceb-9470-4dc1-9a98-da17b5e1c992}", "name": "build",
+             "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}}},
+            {"type": "pipeline_step", "uuid": FAILED_STEP, "name": "test",
+             "state": {"name": "COMPLETED", "result": {"name": "FAILED"}}}], "page": 1, "size": 2, "pagelen": 10})
+        log_path = f"{REPO}/pipelines/3/steps/%7B0c9a1c66-3c3b-4d43-a7a5-6d3a1f0e0b77%7D/log"
+        c.api.routes[("GET", log_path)] = (307, f"http://127.0.0.1:{storage.server.server_port}/logs/test.txt")
+        storage.routes[("GET", "/logs/test.txt")] = (200, LOG)
+        done = c.run("log-failed", "3")
+        report(done.returncode == 0 and "== step test: FAILED" in done.stdout and LOG in done.stdout,
+               "log-failed: prints the failed step's log, read through the redirect", done.stdout + done.stderr)
+        report([call[1] for call in c.api.calls] == [f"{REPO}/pipelines/3/steps", log_path],
+               "log-failed: reads no log of a step that passed", [call[1] for call in c.api.calls])
+        report(storage.calls and all("Authorization" not in call[3] for call in storage.calls),
+               "log-failed: the credentials are not sent on to the log storage", storage.calls)
+    finally:
+        storage.close()
+
+
+def log_failed_needs_a_build_number(c):
+    done = c.run("log-failed", "../../pullrequests/7/merge")
+    report(done.returncode == 2 and c.api.calls == [], "log-failed: anything but a build number is a usage error",
+           done.stdout + done.stderr)
+
+
+case("auth reads the repository", auth_reads_the_repository)
+case("auth refuses a GitHub origin", auth_refuses_a_github_origin, origin="https://github.com/acme/shop.git")
+case("auth needs .netrc credentials", auth_needs_netrc_credentials, netrc=None)
+case("auth ignores a .netrc default entry", auth_ignores_a_netrc_default_entry,
+     netrc=f"default login {EMAIL} password {TOKEN}\n")
+# A forgotten `password` keyword, so the parser stops on the password itself.
+case("auth hides a malformed .netrc line", auth_hides_a_malformed_netrc_line,
+     netrc=f"machine 127.0.0.1 login {EMAIL} {TOKEN}\n")
+case("auth refuses plain http off this computer", auth_refuses_plain_http_off_this_computer)
+case("auth reports a rejected token", auth_reports_a_rejected_token)
+for origin in ("https://dev@bitbucket.org/acme/shop.git", "https://bitbucket.org/acme/shop",
+               "git@bitbucket.org:acme/shop.git", "ssh://git@bitbucket.org/acme/shop.git",
+               "git@ssh.bitbucket.org:acme/shop.git"):
+    case(f"origin {origin}", reads_acme_shop, origin=origin)
+case("pr-list maps to gh's fields", pr_list_maps_to_gh_fields)
+case("pr-list stays on the API host", pr_list_stays_on_the_api_host)
+case("pr-list refuses a quote in the branch", pr_list_refuses_a_quote_in_the_branch)
+case("pr-create sends title, body and branches", pr_create_sends_title_body_and_branches)
+case("pr-create needs its body file", pr_create_needs_its_body_file)
+case("pr-view gives the full head", pr_view_gives_the_full_head)
+case("pr-checks buckets the head's statuses", pr_checks_buckets_the_head_statuses)
+case("pr-edit replaces only the body", pr_edit_replaces_only_the_body)
+case("pr-edit leaves a closed PR alone", pr_edit_leaves_a_closed_pr_alone)
+case("log-failed prints the failed step's log", log_failed_prints_the_failed_steps_log)
+case("log-failed needs a build number", log_failed_needs_a_build_number)
+print(f"bitbucket-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

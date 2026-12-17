@@ -455,7 +455,7 @@ def check_push_rules(tools_by_name):
         for phrase in ("you never push", "pr-shepherd"):
             if phrase not in text:
                 fail(rel, 1, "push-rule", f"the {manager} no longer says '{phrase}'")
-        for phrase in ("git push", "gh pr create"):
+        for phrase in ("git push", "gh pr create", "pr-create"):  # pr-create: bin/bitbucket's spelling
             if phrase in text:
                 fail(rel, 1, "push-rule", f"the {manager} must not carry '{phrase}': only pr-shepherd pushes")
     guardrails = read(RULES)

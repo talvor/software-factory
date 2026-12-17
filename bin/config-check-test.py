@@ -385,6 +385,10 @@ scenario("slice2-11 push-rule: the foreman's push text removed", lambda tmp: edi
 scenario("slice2-11 push-rule: the foreman carries a git push command",
          lambda tmp: edit(tmp, FOREMAN, lambda t: t + "\nRun `git push origin factory/x` yourself.\n"),
          kinds={"push-rule"}, where="foreman")
+scenario("bitbucket push-rule: the foreman carries bin/bitbucket's pr-create command",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t + "\nRun `bin/bitbucket -C <worktree> pr-create --base main --head factory/x"
+                          " --title t --body-file summary.md` yourself.\n"),
+         kinds={"push-rule"}, where="foreman", mention="'pr-create'")
 scenario("slice2-11 push-guard: the push-guard hook removed from the foreman's frontmatter",
          drop_push_guard(FOREMAN), kinds={"push-guard"}, where="foreman")
 scenario("slice2-11 factory-rules: the foreman without factory-rules fails",

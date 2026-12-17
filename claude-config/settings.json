@@ -18,6 +18,7 @@
       "Read(**/.env.local)",
       "Read(**/.env.production)",
       "Read(**/.env.development)",
+      "Read(~/.netrc)",
       "Bash(git push --force *)",
       "Bash(git push -f *)",
       "Bash(git reset --hard *)",

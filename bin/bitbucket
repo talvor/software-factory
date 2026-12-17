@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""The Bitbucket Cloud calls pr-shepherd (and the foreman, for a PR body) make when a job's origin is on bitbucket.org,
+in place of the `gh` commands they use on GitHub. Output is JSON with the field names `gh` uses, so the same rules apply.
+usage: bitbucket -C <worktree> auth
+       bitbucket -C <worktree> pr-list <branch>
+       bitbucket -C <worktree> pr-create --base <branch> --head <branch> --title <title> --body-file <path>
+       bitbucket -C <worktree> pr-view <number>
+       bitbucket -C <worktree> pr-checks <number>
+       bitbucket -C <worktree> pr-edit <number> --body-file <path>
+       bitbucket -C <worktree> log-failed <build-number>
+
+  auth        the origin is a Bitbucket Cloud repository and the credentials can read it (prints workspace/repo)
+  pr-list     every pull request from <branch>, any state: [{number, url, state, baseRefName, isCrossRepository}],
+              state OPEN, MERGED or CLOSED (Bitbucket's DECLINED and SUPERSEDED)
+  pr-create   opens a pull request from --head into --base with the file as its description; prints its URL
+  pr-view     {number, state, headRefOid, url, baseRefName}, headRefOid the head's full hash
+  pr-checks   the build statuses of the pull request's head commit: [{name, state, bucket, link, key}], bucket
+              pass, fail, pending or cancel (SUCCESSFUL, FAILED, INPROGRESS, STOPPED); link is the run's page,
+              .../pipelines/results/<build-number> for a Bitbucket Pipelines run
+  pr-edit     replaces an open pull request's description with the file; prints its URL
+  log-failed  the log of every failed or errored step of Pipelines run <build-number>
+
+The repository is read from `git -C <worktree> remote get-url origin` (https, ssh:// or scp-style, on bitbucket.org).
+Credentials: the `machine api.bitbucket.org` entry of ~/.netrc, its login the Atlassian account email and its
+password an API token, sent as Basic auth. BITBUCKET_API_URL replaces https://api.bitbucket.org/2.0 (tests use a
+local fake), and its host names the .netrc entry. It has no merge, decline, approve or delete command, never pushes
+and never prints the credentials.
+Exit 0 on success; 1 when the origin, ~/.netrc, BITBUCKET_API_URL, a body file or Bitbucket's answer stops it
+(an error status, a pull request that is not open for pr-edit, a Pipelines run with no failed step); 2 on a usage
+error."""
+import argparse, base64, http.client, json, netrc, os, re, subprocess, sys, urllib.error, urllib.parse, urllib.request
+
+DEFAULT_API = "https://api.bitbucket.org/2.0"
+ORIGIN = re.compile(r"(?:https://(?:[^@/]+@)?bitbucket\.org/|ssh://git@(?:(?:alt)?ssh\.)?bitbucket\.org(?::\d+)?/"
+                    r"|git@(?:(?:alt)?ssh\.)?bitbucket\.org:)([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?")
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+STATES = {"OPEN": "OPEN", "MERGED": "MERGED", "DECLINED": "CLOSED", "SUPERSEDED": "CLOSED"}
+BUCKETS = {"SUCCESSFUL": "pass", "FAILED": "fail", "INPROGRESS": "pending", "STOPPED": "cancel"}
+TIMEOUT = 60
+
+
+def die(message):
+    sys.stderr.write(f"bitbucket: {message}\n")
+    sys.exit(1)
+
+
+def api_base():
+    base = (os.environ.get("BITBUCKET_API_URL") or DEFAULT_API).rstrip("/")
+    parts = urllib.parse.urlsplit(base)
+    # Plain http is only for a local fake API: anywhere else it would send the credentials in the clear.
+    if parts.scheme != "https" and not (parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")):
+        die(f"BITBUCKET_API_URL must be an https URL (or http on 127.0.0.1), not {base}")
+    return base
+
+
+def repository(worktree):
+    """(workspace, repo_slug) of the worktree's origin, or exit 1."""
+    try:
+        done = subprocess.run(["git", "-C", worktree, "remote", "get-url", "origin"], capture_output=True, text=True)
+    except OSError as error:
+        die(f"cannot run git: {error}")
+    if done.returncode != 0:
+        die(f"git remote get-url origin failed in {worktree}: {done.stderr.strip()}")
+    url = done.stdout.strip()
+    match = ORIGIN.fullmatch(url)
+    if not match or any(part in (".", "..") for part in match.groups()):
+        die(f"origin is not a Bitbucket Cloud repository: {re.sub(r'//[^@/]*@', '//', url)}")
+    return match.groups()
+
+
+def authorization(host):
+    try:
+        entries = netrc.netrc()
+    except FileNotFoundError:
+        entries = None
+    except netrc.NetrcParseError as error:
+        # Its message can quote a malformed line, password included, so only the permission complaint is shown whole.
+        if "access too permissive" in str(error.msg):
+            die(error.msg)
+        die(f"~/.netrc cannot be parsed (line {error.lineno})")
+    except OSError as error:
+        die(f"cannot read ~/.netrc: {error.strerror}")
+    # Only the host's own entry: authenticators() falls back to a `default` entry, which holds another service's
+    # password.
+    entry = entries.hosts.get(host) if entries else None
+    if not entry or not entry[0] or not entry[2]:
+        die(f"no login and password for machine {host} in ~/.netrc (the Atlassian account email and an API token)")
+    return "Basic " + base64.b64encode(f"{entry[0]}:{entry[2]}".encode()).decode()
+
+
+class Api:
+    def __init__(self, worktree):
+        self.workspace, self.slug = repository(worktree)
+        self.full_name = f"{self.workspace}/{self.slug}"
+        self.base = api_base()
+        self.host = urllib.parse.urlsplit(self.base).hostname
+        self.origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlsplit(self.base))
+        self.auth = authorization(self.host)
+        self.repo = f"/repositories/{self.full_name}"
+
+    def request(self, method, path, body=None, raw=False):
+        """The answer's parsed JSON, or with raw its text (a log); exit 1 on an HTTP or network error."""
+        url = path if path.startswith(self.origin + "/") else self.base + path
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        # An unredirected header: a redirect (a finished step's log is moved to other storage) never carries the
+        # credentials, which are for the API host alone.
+        req.add_unredirected_header("Authorization", self.auth)
+        # The log endpoint answers only octet-stream, and refuses a JSON Accept with 406.
+        req.add_header("Accept", "application/octet-stream" if raw else "application/json")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        shown = f"{method} {urllib.parse.urlsplit(url).path}"
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as answer:
+                text = answer.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as error:
+            die(f"{shown}: HTTP {error.code} {error_message(error)}")
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+            die(f"{shown}: {getattr(error, 'reason', error)}")
+        if raw:
+            return text
+        try:
+            return json.loads(text) if text else {}
+        except ValueError:
+            die(f"{shown}: the answer is not JSON")
+
+    def pages(self, path):
+        """Every value of a paged list, following `next` only on the API's own host."""
+        values, url = [], path
+        for _ in range(100):
+            page = self.request("GET", url)
+            values += page.get("values") or []
+            url = page.get("next")
+            if not url:
+                return values
+            if not url.startswith(self.origin + "/"):
+                die(f"GET {path}: the next page is on another host")
+        die(f"GET {path}: more than 100 pages")
+
+    def gh_fields(self, pr):
+        source = ((pr.get("source") or {}).get("repository") or {}).get("full_name") or ""
+        return {"number": pr["id"], "url": pr["links"]["html"]["href"], "state": STATES.get(pr.get("state"), pr.get("state")),
+                "baseRefName": pr["destination"]["branch"]["name"],
+                "isCrossRepository": source.lower() != self.full_name.lower()}
+
+
+def error_message(error):
+    try:
+        answer = json.loads(error.read().decode("utf-8", errors="replace"))
+        detail = answer.get("error") or {}
+        text = detail.get("message") or ""
+        if detail.get("fields"):
+            text += " " + json.dumps(detail["fields"])
+        return text.strip() or error.reason
+    except (ValueError, AttributeError, OSError):
+        return error.reason
+
+
+def branch(text):
+    # It goes inside a quoted BBQL string, so a quote or backslash could change the query.
+    if not BRANCH.fullmatch(text):
+        raise argparse.ArgumentTypeError(f"not a plain branch name: {text!r}")
+    return text
+
+
+def number(text):
+    if not re.fullmatch(r"[0-9]+", text):
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    return text
+
+
+def body_file(path):
+    try:
+        with open(path, encoding="utf-8") as source:
+            return source.read()
+    except (OSError, UnicodeDecodeError) as error:
+        die(f"cannot read the body file {path}: {error}")
+
+
+def cmd_auth(api, args):
+    api.request("GET", api.repo)
+    print(f"{api.full_name}: readable on {api.host}")
+
+
+def cmd_pr_list(api, args):
+    query = urllib.parse.urlencode([("q", f'source.branch.name = "{args.branch}"'), ("pagelen", "50")]
+                                   + [("state", state) for state in STATES])
+    print(json.dumps([api.gh_fields(pr) for pr in api.pages(f"{api.repo}/pullrequests?{query}")]))
+
+
+def cmd_pr_create(api, args):
+    description = body_file(args.body_file)
+    pr = api.request("POST", f"{api.repo}/pullrequests", {
+        "title": args.title, "description": description, "source": {"branch": {"name": args.head}},
+        "destination": {"branch": {"name": args.base}}, "close_source_branch": False})
+    print(pr["links"]["html"]["href"])
+
+
+def cmd_pr_view(api, args):
+    pr = api.request("GET", f"{api.repo}/pullrequests/{args.number}")
+    fields = api.gh_fields(pr)
+    # A pull request names its head by the first 12 characters only; the commit answers with the full hash.
+    full = api.request("GET", f"{api.repo}/commit/{pr['source']['commit']['hash']}")["hash"]
+    print(json.dumps({"number": fields["number"], "state": fields["state"], "headRefOid": full,
+                      "url": fields["url"], "baseRefName": fields["baseRefName"]}))
+
+
+def cmd_pr_checks(api, args):
+    pr = api.request("GET", f"{api.repo}/pullrequests/{args.number}")
+    head = pr["source"]["commit"]["hash"]
+    checks = []
+    for status in api.pages(f"{api.repo}/pullrequests/{args.number}/statuses?pagelen=100"):
+        # The pull request's statuses span its older commits too; only the head's count.
+        if not ((status.get("commit") or {}).get("hash") or "").startswith(head):
+            continue
+        # A state Bitbucket adds later reads as pending, so it can never count as passed.
+        checks.append({"name": status.get("name") or status.get("key"), "state": status.get("state"),
+                       "bucket": BUCKETS.get(status.get("state"), "pending"), "link": status.get("url"),
+                       "key": status.get("key")})
+    print(json.dumps(checks))
+
+
+def cmd_pr_edit(api, args):
+    description = body_file(args.body_file)
+    pr = api.request("GET", f"{api.repo}/pullrequests/{args.number}")
+    if pr.get("state") != "OPEN":
+        die(f"pull request {args.number} is {pr.get('state')}: only an open pull request can be edited")
+    # A PUT that leaves the reviewers out clears them (as Bitbucket users report; the API reference is silent), so
+    # the title and reviewers go back as they are.
+    pr = api.request("PUT", f"{api.repo}/pullrequests/{args.number}", {
+        "title": pr["title"], "description": description,
+        "reviewers": [{"uuid": reviewer["uuid"]} for reviewer in pr.get("reviewers") or []]})
+    print(pr["links"]["html"]["href"])
+
+
+def cmd_log_failed(api, args):
+    run = f"{api.repo}/pipelines/{args.build}"
+    failed = [step for step in api.pages(f"{run}/steps")
+              if ((step.get("state") or {}).get("result") or {}).get("name") in ("FAILED", "ERROR")]
+    if not failed:
+        die(f"Pipelines run {args.build} has no failed step")
+    for step in failed:
+        log = api.request("GET", f"{run}/steps/{urllib.parse.quote(step['uuid'], safe='')}/log", raw=True)
+        print(f"== step {step.get('name') or step['uuid']}: {step['state']['result']['name']}")
+        print(log, end="" if log.endswith("\n") else "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="bitbucket", description="Bitbucket Cloud calls for pr-shepherd and the foreman.")
+    parser.add_argument("-C", dest="worktree", required=True, help="the job's worktree")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("auth").set_defaults(run=cmd_auth)
+    pr_list = commands.add_parser("pr-list")
+    pr_list.add_argument("branch", type=branch)
+    pr_list.set_defaults(run=cmd_pr_list)
+    create = commands.add_parser("pr-create")
+    create.add_argument("--base", required=True, type=branch)
+    create.add_argument("--head", required=True, type=branch)
+    create.add_argument("--title", required=True)
+    create.add_argument("--body-file", required=True)
+    create.set_defaults(run=cmd_pr_create)
+    for name, run in (("pr-view", cmd_pr_view), ("pr-checks", cmd_pr_checks)):
+        view = commands.add_parser(name)
+        view.add_argument("number", type=number)
+        view.set_defaults(run=run)
+    edit = commands.add_parser("pr-edit")
+    edit.add_argument("number", type=number)
+    edit.add_argument("--body-file", required=True)
+    edit.set_defaults(run=cmd_pr_edit)
+    log = commands.add_parser("log-failed")
+    log.add_argument("build", type=number)
+    log.set_defaults(run=cmd_log_failed)
+    args = parser.parse_args()
+    args.run(Api(args.worktree), args)
+
+
+if __name__ == "__main__":
+    main()
