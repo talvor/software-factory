@@ -59,7 +59,9 @@ def open_window(session, name, cwd):
     if "-P" in opts:
         print(wid)
 if verb == "has-session":
-    sys.exit(0 if session_of(opts["-t"]) in state["sessions"] else 1)
+    if session_of(opts["-t"]) not in state["sessions"]:
+        sys.exit("can't find session: " + session_of(opts["-t"]))  # tmux's real message, exit 1
+    sys.exit(0)
 if verb == "new-session":
     if opts["-s"] in state["sessions"]:
         sys.exit("duplicate session")
@@ -73,7 +75,7 @@ elif verb == "new-window":
 elif verb == "list-windows":
     session = session_of(opts["-t"])
     if session not in state["sessions"]:
-        sys.exit("no such session")
+        sys.exit("can't find session: " + session)
     for w in state["windows"]:
         if w["session"] == session:
             print(opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])

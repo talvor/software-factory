@@ -30,12 +30,14 @@ def check(name, ok, detail=""):
 
 TMUX_STUB = r'''#!/usr/bin/env python3
 # Stub tmux. State file $STUB_TMUX_STATE: one window per line "id<TAB>name<TAB>command"; command "dead" is a window
-# whose pane has exited (pane_dead=1), any other is a live process. No file = no session `factory`.
+# whose pane has exited (pane_dead=1), any other is a live process. No file = no session `factory`, reported
+# with tmux's real message.
 import os, sys
 state, args = os.environ["STUB_TMUX_STATE"], sys.argv[1:]
 with open(os.environ["STUB_TMUX_CALLS"], "a") as log:
     log.write("\t".join(args) + "\n")
 if not os.path.exists(state):
+    sys.stderr.write("can't find session: factory\n")
     sys.exit(1)
 rows = [l.rstrip("\n").split("\t") for l in open(state) if l.strip()]
 def opt(flag):
