@@ -17,6 +17,12 @@
 #                specialist's own hook.
 #   instructions -> may write instruction files in a factory improvement worktree only (improver)
 # A project job worktree is <factory>/worktrees/<project>/<job-id>/..., where <project> is not .factory.
+# code and tests may also write scratch files, whatever their names (never inside the factory root):
+#   - in the caller's own session scratchpad, <realpath /tmp>/claude-<uid>/<one folder>/<session_id>/scratchpad/...,
+#     where session_id is the payload's and uuid-shaped. Nothing else under <realpath /tmp>/claude-<uid>/ counts;
+#   - under TMPDIR, when TMPDIR is absolute, not /, and its real path is in /tmp, /var/tmp or /var/folders
+#     (or their /private/ spellings).
+#   Paths are compared after resolving links in the part that exists, so a link can't lead out of either place.
 # Any agent may always write inside the factory's jobs/ folder (its job output files). When FACTORY_JOB is set,
 # that narrows to jobs/$FACTORY_JOB/, where instructions.md, foreman.session and foreman.state are refused:
 # their writers are the dispatcher, bin/start-foreman and bin/foreman-state.
@@ -74,6 +80,53 @@ dispatcher_may() {
   grep -Eq '^finished=.+' "$factory/jobs/$id/foreman.state" 2>/dev/null
 }
 if [ "$mode" != factory ] && in_jobs; then exit 0; fi
+
+# True if a code or tests caller may write the path as a scratch file (see the header). One Python call parses the
+# payload, resolves the path and decides; it prints allow or nothing.
+read -r -d '' scratch_py <<'PY' || true
+import json, os, re, sys
+path, factory, tmpdir = sys.argv[1:4]
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+try:
+    data = json.load(sys.stdin)
+    given = (data.get("tool_input") or {}).get("file_path") or (data.get("tool_input") or {}).get("notebook_path")
+except Exception:
+    sys.exit(0)
+if given != path:  # the parsed path must be the one the checks above saw, so file content can't pose as it
+    sys.exit(0)
+
+def within(child, area):
+    return child.startswith(area.rstrip("/") + "/")
+
+real = os.path.realpath(path)
+factory_real = os.path.realpath(factory)
+if real == factory_real or within(real, factory_real):
+    sys.exit(0)
+area = os.path.realpath("/tmp") + f"/claude-{os.getuid()}"
+if within(real, area):
+    sid = data.get("session_id")
+    if isinstance(sid, str) and re.fullmatch(UUID, sid) and re.fullmatch(
+            re.escape(area) + r"/[^/]+/" + re.escape(sid) + r"/scratchpad/.+", real):
+        print("allow")  # the caller's own scratchpad
+        sys.exit(0)
+    if re.match(re.escape(area) + r"/[^/]+/" + UUID + r"(/|$)", real):
+        sys.exit(0)  # a session's folder that is not the caller's scratchpad
+if not tmpdir or not os.path.isabs(tmpdir):
+    sys.exit(0)
+temp = os.path.realpath(tmpdir)
+systems = [os.path.realpath(p) for p in ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders")]
+if temp == "/" or not any(temp == s or within(temp, s) for s in systems):
+    sys.exit(0)
+if within(real, area) and not within(temp, area):
+    sys.exit(0)  # a TMPDIR that holds the whole per-user Claude area (as /tmp does) opens none of it
+if within(real, temp):
+    print("allow")
+PY
+scratch_ok() {
+  case "$path" in /*) ;; *) return 1 ;; esac
+  [ "$(printf '%s' "$input" | python3 -I -c "$scratch_py" "$path" "$factory" "${TMPDIR:-}" 2>/dev/null)" = allow ]
+}
+if [ "$mode" = code ] || [ "$mode" = tests ]; then scratch_ok && exit 0; fi
 
 is_test() {
   printf '%s' "$1" | grep -Eq \
