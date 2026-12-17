@@ -27,8 +27,8 @@ def main():
         record["tool"] = data.get("tool_name")
         record["target"] = tool_input.get("file_path") or (command[0] if command else None)
         if data.get("tool_name") == "SendMessage":  # the recipient, never the message text
-            recipient = tool_input.get("to") or tool_input.get("recipient")
-            record["target"] = str(recipient)[:80] if recipient else None
+            recipient = tool_input.get("to", tool_input.get("recipient"))
+            record["target"] = None if recipient is None else str(recipient)[:80]
         lines = str(data.get("error", "")).strip().splitlines()
         record["error"] = lines[0][:160] if lines else None
     os.makedirs(os.path.join(root, "metrics"), exist_ok=True)
