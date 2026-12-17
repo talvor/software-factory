@@ -290,10 +290,13 @@ if kind in ("feature", "bug") and status in ("merged", "awaiting-human-merge"):
 counts = {}
 try:
     for line in open(os.path.join(root, "metrics", "events.jsonl")):
-        event = json.loads(line)
-        if event.get("job") == job_id and event["event"] != "SubagentStop":
-            key = (event["event"], event["agent"])
-            counts[key] = counts.get(key, 0) + 1
+        try:  # skip a line that isn't a JSON event with the fields read here (one still being written, say)
+            event = json.loads(line)
+            if event.get("job") == job_id and event["event"] != "SubagentStop":
+                key = (event["event"], event["agent"])
+                counts[key] = counts.get(key, 0) + 1
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
 except OSError:
     pass
 for (event, agent), n in sorted(counts.items()):
