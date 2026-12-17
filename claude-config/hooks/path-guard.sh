@@ -21,6 +21,8 @@
 # that narrows to jobs/$FACTORY_JOB/, where instructions.md, foreman.session and foreman.state are refused:
 # their writers are the dispatcher, bin/start-foreman and bin/foreman-state.
 # Exit 2 blocks the tool call, and stderr is shown to the agent.
+# A block is also logged to metrics/events.jsonl as PathGuardBlock, which bin/factory-check reports. Set
+# PATH_GUARD_NO_LOG=1 to skip the log: bin/factory-check does, when it asks this hook for a verdict on a plan's paths.
 
 mode="${1:-}"
 agent="${2:-agent}"
@@ -87,8 +89,10 @@ in_job_worktree() {
   printf '%s' "${1#"$factory"/worktrees/}" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*/[A-Za-z0-9_][A-Za-z0-9._-]*/.'
 }
 block() {
-  printf '%s' "$input" | AGENT="$agent" python3 -I -c 'import json,os,sys; d=json.load(sys.stdin); d.setdefault("agent_type", os.environ["AGENT"]); d["error"]="write blocked by path-guard"; json.dump(d, sys.stdout)' 2>/dev/null \
-    | python3 -I "$factory/bin/observe-event" PathGuardBlock 2>/dev/null
+  if [ -z "${PATH_GUARD_NO_LOG:-}" ]; then
+    printf '%s' "$input" | AGENT="$agent" python3 -I -c 'import json,os,sys; d=json.load(sys.stdin); d.setdefault("agent_type", os.environ["AGENT"]); d["error"]="write blocked by path-guard"; json.dump(d, sys.stdout)' 2>/dev/null \
+      | python3 -I "$factory/bin/observe-event" PathGuardBlock 2>/dev/null
+  fi
   echo "path-guard: $agent is not allowed to write '$path' ($1). Write your output to the job folder instead, or report what needs changing." >&2
   exit 2
 }
