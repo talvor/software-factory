@@ -4,8 +4,11 @@
 # and Edit, which path-guard checks. Under jobs/ a shell write is refused even where Write would be allowed.
 #   Callers judged: agent_type foreman or dispatcher. No agent_type counts as the foreman when FACTORY_JOB is set,
 #   otherwise as the dispatcher (as path-guard does). Any other agent_type (a specialist) is allowed, unlogged.
-#   Writes judged: redirects to a file (> >> >| &> &>> N> N>> >&file <>), including on a heredoc or here-string
-#   command. Reads (<, cat, grep, ...), fd duplication (2>&1, >&2) and /dev/null are not writes.
+#   Writes judged: redirects to a file (> >> >| &> &>> N> N>> >&file <>) on any command, including a heredoc or
+#   here-string command, factory commands and git; tee's files; sed -i / --in-place and perl -i files; the
+#   destination of cp, install, ln and rsync (-t / --target-directory, else the last operand); mv's sources and
+#   destination (a move out of jobs/ deletes there); the operands of touch, truncate, rm, rmdir and mkdir; dd of=.
+#   Reads (<, cat, grep, sed without -i, ...), fd duplication (2>&1, >&2) and /dev/null are not writes.
 #   Targets are resolved as the shell would before comparing real paths: a leading ~ and $HOME,
 #   $CLAUDE_PROJECT_DIR, $XDG_DATA_HOME and $TMPDIR (as $X or ${X}) are expanded, a relative path is joined to the
 #   payload's cwd (else the install directory), . and .. are normalised and symlinks are followed. A target that
@@ -151,6 +154,102 @@ def segments(tokens, bodies):
     return found
 
 
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\+?=")
+PREFIXES = {"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "esac"}
+WRAPPERS = {"env": "uSC", "sudo": "ugCDhpRrTtU", "nice": "n", "exec": "a", "command": "", "time": "", "nohup": ""}
+
+
+def command_words(words):
+    """The words from the command name on, past assignments, keywords and wrappers such as env, command or sudo."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if ASSIGNMENT.match(word) or word in PREFIXES:
+            continue
+        if word not in WRAPPERS:
+            return words[i - 1:]
+        while i < len(words) and words[i].startswith("-") and words[i] != "-":  # the wrapper's own options
+            i += 1
+            if words[i - 1] == "--":
+                break
+            if len(words[i - 1]) == 2 and words[i - 1][1] in WRAPPERS[word]:
+                i += 1
+    return []
+
+
+def parse(args, values="", attached="", long_values=(), stop_at_operand=False):
+    """(operands, options) of a command's arguments, read as getopt does. options maps each option ("-t",
+    "--in-place") to its values, None for a flag. A short option in `values` takes the rest of its word or else the
+    next word; one in `attached` takes only the rest of its word. A long option in `long_values` may take the next word."""
+    operands, options, i = [], {}, 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        if operands and stop_at_operand:
+            operands.append(arg)
+        elif arg == "--":
+            operands += args[i:]
+            break
+        elif arg.startswith("--"):
+            key, eq, value = arg.partition("=")
+            if not eq and key in long_values and i < len(args):
+                eq, value, i = "=", args[i], i + 1
+            options.setdefault(key, []).append(value if eq else None)
+        elif arg.startswith("-") and arg != "-":
+            for k, letter in enumerate(arg[1:], 2):
+                if letter in values or letter in attached:
+                    value = arg[k:]
+                    if not value and letter in values and i < len(args):
+                        value, i = args[i], i + 1
+                    options.setdefault("-" + letter, []).append(value)
+                    break
+                options.setdefault("-" + letter, []).append(None)
+        else:
+            operands.append(arg)
+    return operands, options
+
+
+def command_targets(name, args):
+    """The files a command writes through its arguments: tee's files, sed -i's and perl -i's files, the destination
+    of cp, install, ln and rsync, mv's sources and destination, the operands of touch, truncate, rm, rmdir and
+    mkdir, and dd's of=."""
+    if name == "tee":
+        return parse(args)[0]
+    if name == "sed":
+        # macOS sed takes the suffix as the next word: drop an empty one (sed -i '' ...).
+        args = [a for k, a in enumerate(args) if not (a == "" and k and args[k - 1] == "-i")]
+        operands, options = parse(args, values="efl", attached="i", long_values=("--expression", "--file", "--line-length"))
+        if "-i" not in options and "--in-place" not in options:
+            return []
+        scripted = {"-e", "-f", "--expression", "--file"} & set(options)
+        return operands if scripted else operands[1:]
+    if name == "perl":
+        operands, options = parse(args, values="eE", attached="iIMmCl0xdD", stop_at_operand=True)
+        if "-i" not in options:
+            return []
+        return operands if {"-e", "-E"} & set(options) else operands[1:]
+    if name in ("cp", "install", "ln", "rsync", "mv"):
+        values = {"cp": "tS", "install": "tmogS", "ln": "tS", "rsync": "eTf", "mv": "tS"}[name]
+        operands, options = parse(args, values=values, long_values=("--target-directory",))
+        directory = [v for key in ("-t", "--target-directory") for v in options.get(key, []) if v]
+        if name == "mv":
+            return operands + directory
+        if name == "install" and "-d" in options:
+            return operands
+        if directory:
+            return directory
+        if name == "ln" and len(operands) == 1:  # ln <target> links into the working directory
+            return [os.path.basename(operands[0].rstrip("/"))]
+        return operands[-1:] if len(operands) > 1 else []
+    if name in ("touch", "truncate", "rm", "rmdir", "mkdir"):
+        values = {"touch": "rtdA", "truncate": "sro", "mkdir": "m"}.get(name, "")
+        return parse(args, values=values)[0]
+    if name == "dd":
+        return [a[3:] for a in args if a.startswith("of=")]
+    return []
+
+
 def judge(text, base):
     """Yield (target, base) for each write target of a command, in order. base resolves a relative target (None: unknown)."""
     try:
@@ -161,6 +260,11 @@ def judge(text, base):
         return
     for segment in segments(tokens, bodies):
         for target in segment["writes"]:
+            yield target, base
+        words = command_words(segment["words"])
+        if not words:
+            continue
+        for target in command_targets(os.path.basename(words[0]), words[1:]):
             yield target, base
 
 
