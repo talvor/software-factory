@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Remove one merged feature or bug job's worktree and its factory/<job-id> branch, and leave the job folder for bin/cleanup.
+usage: remove-worktree <job-id>
+
+Refused (exit 2, nothing removed): a job whose Type is not feature or bug, or whose Status (first word) is not merged.
+A usage error (exit 2): no job id, more than one argument, any option, a name that is not a job id, no job folder (or
+a symlink), or a job.md with no readable Status. The worktree path (worktrees/<project>/<id>) and the branch
+(factory/<id>) are worked out from the job id and project, never read from job.md.
+Never writes the job folder, metrics/ or projects.tsv, never closes a window, never forces and contacts no remote."""
+import os, re, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # same as bin/cleanup
+KINDS = {"feature", "bug"}
+USAGE = "usage: remove-worktree <job-id>"
+
+
+def read(path):
+    """Same as bin/cleanup."""
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return None
+
+
+def field(text, name):
+    """Same as bin/cleanup."""
+    found = re.search(rf"^- \*\*{re.escape(name)}:\*\* ?(.*)$", text, re.M)
+    return found.group(1).strip() if found else ""
+
+
+def valid_id(name):
+    """Same as bin/cleanup."""
+    return bool(ID.fullmatch(name)) and ".." not in name
+
+
+def first_line(text):
+    """Same as bin/cleanup."""
+    return (text or "").strip().splitlines()[0] if (text or "").strip() else "failed"
+
+
+def usage(reason):
+    print(f"remove-worktree: {reason}\n{USAGE}", file=sys.stderr)
+    sys.exit(2)
+
+
+def refuse(name, reason):
+    print(f"remove-worktree: {name}: refused: {reason}", file=sys.stderr)
+    sys.exit(2)
+
+
+def load(argv):
+    """{id, type, status, project} of the named merged feature or bug job. Exits 2 on a usage error or a refusal."""
+    if len(argv) != 1:
+        usage("expected exactly one job id")
+    name = argv[0]
+    if name.startswith("-"):
+        usage(f"unknown option {name}")
+    if not valid_id(name):
+        usage(f"not a job id: {name}")
+    folder = os.path.join(root, "jobs", name)
+    if os.path.islink(folder) or not os.path.isdir(folder):
+        usage(f"{name}: no job folder")
+    text = read(os.path.join(folder, "job.md"))
+    if text is None:
+        usage(f"{name}: no readable job.md")
+    status = field(text, "Status")
+    if not status:
+        usage(f"{name}: job.md has no Status")
+    kind = field(text, "Type")
+    if kind not in KINDS:
+        shown = kind or "(no type)"
+        refuse(name, f"{'an' if shown[0] in 'aeiou' else 'a'} {shown} job, not a feature or bug job")
+    if status.split()[0] != "merged":
+        refuse(name, f"status '{status}', not merged")
+    project = field(text, "Project")
+    if not valid_id(project):
+        refuse(name, "unusable job.md (Project)")
+    return {"id": name, "type": kind, "status": status, "project": project}
+
+
+def main(argv):
+    load(argv)
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
