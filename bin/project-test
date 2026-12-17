@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Test `bin/project exclusive` and that the registry's third column does not leak into the other commands.
+"""Test `bin/project exclusive`, that the registry's third column does not leak into the other commands, and that
+the source repository's bin/project uses the install directory's projects.tsv.
 usage: project-test        exit 1 if any case fails
 
 Registers throwaway git repositories in a throwaway copy of the factory. Writes only to a temporary directory."""
@@ -69,6 +70,72 @@ try:
     project("add", repo("again"), "again")
     project("exclusive", "again", "on")
     report(project("add", os.path.join(base, "again"), "other")[0] != 0, "a marked project's path is still found as registered")
+
+    # The source repository's bin/project (it has claude-config/) uses the install directory's projects.tsv,
+    # $XDG_DATA_HOME/ai-factory/projects.tsv, never one beside the source. Sandboxed XDG_DATA_HOME and HOME.
+    xdg, src_home = os.path.join(base, "xdg"), os.path.join(base, "src-home")
+    os.makedirs(src_home)
+    src_env = dict(env, XDG_DATA_HOME=xdg, HOME=src_home)
+    src = repo("factory-source")
+    os.makedirs(os.path.join(src, "bin"))
+    os.makedirs(os.path.join(src, "claude-config"))
+    shutil.copy(os.path.join(root, "bin", "project"), os.path.join(src, "bin", "project"))
+    inst = os.path.join(xdg, "ai-factory")
+    os.makedirs(os.path.join(inst, "bin"))
+    shutil.copy(os.path.join(root, "bin", "project"), os.path.join(inst, "bin", "project"))
+    with open(os.path.join(inst, "source"), "w", encoding="utf-8") as handle:
+        handle.write(src + "\n")
+    inst_tsv, src_tsv = os.path.join(inst, "projects.tsv"), os.path.join(src, "projects.tsv")
+
+    def src_project(*args, script=os.path.join(src, "bin", "project")):
+        done = subprocess.run(["bash", script, *args], cwd=src, env=src_env, capture_output=True, text=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def lines(path):
+        return open(path, encoding="utf-8").read().splitlines() if os.path.exists(path) else None
+
+    def put(path, text):
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(text)
+
+    app = repo("app")
+    code, out, err = src_project("add", app, "app")
+    report(code == 0 and lines(inst_tsv) == [f"app\t{app}"] and not os.path.exists(src_tsv),
+           "add from the source repository registers in the install directory's projects.tsv",
+           f"exit {code}, install projects.tsv: {lines(inst_tsv)}, source projects.tsv: {lines(src_tsv)}")
+
+    stale = "stale\t/nowhere/stale\n"
+    put(src_tsv, stale)
+    put(inst_tsv, f"app\t{app}\n")
+    code, out, _ = src_project("list")
+    report(code == 0 and out == f"app\t{app}\n", "list from the source repository reads the install directory's projects.tsv", out)
+    code, out, _ = src_project("resolve", "app")
+    report(code == 0 and out == f"app\t{app}\n", "resolve from the source repository finds a project in the install's projects.tsv", out)
+    report(src_project("resolve", "stale")[0] != 0, "resolve from the source repository ignores a projects.tsv beside the source")
+    code, out, _ = src_project("exclusive", "app", "on")
+    report(code == 0 and lines(inst_tsv) == [f"app\t{app}\texclusive"] and lines(src_tsv) == ["stale\t/nowhere/stale"],
+           "exclusive from the source repository sets the flag in the install's projects.tsv",
+           f"exit {code}, install: {lines(inst_tsv)}, source: {lines(src_tsv)}")
+    put(inst_tsv, f"app\t{app}\n")
+    code, out, _ = src_project("remove", "app")
+    report(code == 0 and lines(inst_tsv) == [] and lines(src_tsv) == ["stale\t/nowhere/stale"],
+           "remove from the source repository removes from the install's projects.tsv",
+           f"exit {code}, install: {lines(inst_tsv)}, source: {lines(src_tsv)}")
+
+    os.remove(src_tsv)
+    os.remove(inst_tsv)
+    os.makedirs(os.path.join(base, "on-path"))
+    link = os.path.join(base, "on-path", "project")
+    os.symlink(os.path.join(src, "bin", "project"), link)
+    app2 = repo("app2")
+    code, _, _ = src_project("add", app2, "app2", script=link)
+    report(code == 0 and lines(inst_tsv) == [f"app2\t{app2}"] and not os.path.exists(src_tsv),
+           "add through a symlink to the source's bin/project registers in the install directory",
+           f"exit {code}, install: {lines(inst_tsv)}, source: {lines(src_tsv)}")
+
+    put(inst_tsv, f"app\t{app}\n")
+    code, out, _ = src_project("list", script=os.path.join(inst, "bin", "project"))
+    report(code == 0 and out == f"app\t{app}\n", "the install's own bin/project still uses the install's projects.tsv", out)
 finally:
     shutil.rmtree(base, ignore_errors=True)
 
