@@ -35,7 +35,7 @@ This folder is a software factory. The **dispatcher** (started with `bin/factory
 The factory makes **no assumptions about a project's stack**. Languages, frameworks, databases, test tools, hosting and conventions are inferred from the project itself, never from defaults.
 
 1. Read the job's `stack.md` (written by the job's foreman at the start of each job), then the project's `CLAUDE.md`, `AGENTS.md` and `README.md` if present.
-2. Use the real commands for install, lint, typecheck, test and build that `stack.md` records, or that you find in the project's manifests, scripts, Makefile or CI config. Don't guess them. If you can't find a command, say so.
+2. Use the real commands for install, lint, typecheck, test and build that `stack.md` records, or that you find in the project's manifests, scripts, Makefile or CI config. Don't guess them. If you can't find a command, say so. When you run a slow command, such as the test suite, save its full output to a file under `$TMPDIR` and read or search that file, rather than running the command again only to see more of its output.
 3. Follow the project's existing patterns (folder layout, naming, error handling, data access, migrations, commit messages) before you introduce anything new. Apply security and performance checks in the terms of the project's actual stack.
 
 ## Guardrails (always apply)

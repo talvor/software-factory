@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+r"""Build a foreman window's own window-list format from the developer's global one, with the title for the name.
+usage: foreman-window-format <job-id> <global-format>
+
+Internal: only bin/start-foreman runs it, once for window-status-format and once for window-status-current-format,
+and passes the result to `tmux set-option -w` on the job's window. It prints that value on stdout, with no newline.
+
+Every window-name reference in the global format (#W or #{window_name}, wherever it stands, including inside a
+conditional or a comparison) is replaced by the title expression
+  #{?S,S,<job-id>}   with S = #('<factory root>/bin/foreman-title' <job-id> 2>/dev/null)
+so the tmux server shows bin/foreman-title's output, or the bare job id before it has first run or when it fails
+(never blank). The root is quoted for /bin/sh, each ' written '\''. A # that is the second half of an escaped ##
+never starts a reference: ##W stays the literal text #W, and ###W is a literal # followed by a reference. Modified
+forms such as #{=10:window_name} are not references. Everything else is copied byte for byte and in order.
+A format with no reference (an empty one included) gives tmux's default entry with the title:
+  #I:<title expression>#{?window_flags,#{window_flags}, }
+A result ending in ; gets a \ before that ;, as tmux's command line would otherwise take it as a separator.
+Runs no program and reads no file. Exits 0 with a usable value (the default entry as a last resort), except on bad
+arguments (not two, or a first that is not a job id): usage on stderr, nothing on stdout, exit 2."""
+import os, re, sys
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+REFERENCES = ("#W", "#{window_name}")
+
+
+def title_expression(job_id):
+    """The never-blank title: bin/foreman-title's output, else the job id (already checked: no quoting needed)."""
+    script = os.path.join(root, "bin", "foreman-title")
+    source = "#('" + script.replace("'", "'\\''") + "' " + job_id + " 2>/dev/null)"
+    return "#{?" + source + "," + source + "," + job_id + "}"
+
+
+def default_entry(title):
+    return "#I:" + title + "#{?window_flags,#{window_flags}, }"
+
+
+def splice(job_id, value):
+    title = title_expression(job_id)
+    out, i, found = [], 0, False
+    while i < len(value):
+        if value.startswith("##", i):  # an escaped #: its second half is never a reference
+            out.append("##")
+            i += 2
+            continue
+        reference = next((r for r in REFERENCES if value.startswith(r, i)), None)
+        if reference:
+            out.append(title)
+            i += len(reference)
+            found = True
+        else:
+            out.append(value[i])
+            i += 1
+    result = "".join(out) if found else default_entry(title)
+    if result.endswith(";"):
+        result = result[:-1] + "\\;"
+    return result
+
+
+def main(argv):
+    if len(argv) != 2 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", argv[0]) or ".." in argv[0]:
+        print("usage: foreman-window-format <job-id> <global-format>", file=sys.stderr)
+        return 2
+    job_id, value = argv
+    try:
+        data = os.fsencode(splice(job_id, value))  # argv was decoded with surrogateescape: byte for byte back
+    except Exception:
+        data = os.fsencode(default_entry(title_expression(job_id)))
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
