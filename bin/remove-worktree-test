@@ -936,7 +936,8 @@ def assert_kept_unread(f, job, label, before, code, out, detail=None):
     lines = out.splitlines()
     if detail is not None:
         want = result_line(job, "kept: " + NOT_READ + detail)
-        check(f"[B3] {label}: result line is '{want}'", want in lines, out)
+        check(f"[B3] {label}: result line is '{result_line(job, 'kept: ' + NOT_READ)}<detail>' with the exact detail",
+              want in lines, out)
     else:
         prefix = result_line(job, "kept: " + NOT_READ)
         check(f"[B3] {label}: result line is '{prefix}<detail>' with a detail",
@@ -948,7 +949,7 @@ def assert_kept_unread(f, job, label, before, code, out, detail=None):
 def tmux_unreadable(f):
     for n, (label, status, message, detail) in enumerate((
             ("the sandbox's 'Operation not permitted'", 1, SANDBOX_ERROR + "\n", SANDBOX_ERROR),
-            ("an older tmux's 'No such file or directory' (Q6)", 1,
+            ("an older tmux's missing-socket (ENOENT) message (Q6)", 1,
              "error connecting to /tmp/tmux-501/default (No such file or directory)\n",
              "error connecting to /tmp/tmux-501/default (No such file or directory)"),
             ("another message on several lines: the first line is the detail", 1,
