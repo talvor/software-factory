@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test the push guard hook: only pr-shepherd's `git push [-u] origin factory/<job-id>` may pass, and with
 FACTORY_JOB set only to factory/$FACTORY_JOB.
 usage: push-guard-test        exit 1 if any case fails

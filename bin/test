@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
-# Runs every check on the factory itself: term-check, config-check, config-check-test, improve-test, assess-test, job-open-test, push-guard-test, push-guard-ci-test, path-guard-test, shell-write-guard-test, observe-event-test, factory-check-test, factory-test, foreman-test, jobs-test, dispatcher-guard-test, skill-check-test, slots-test, cleanup-test, remove-worktree-test, project-test, foreman-title-test, stage-title-test, install-test and a syntax check of the scripts.
-# usage: bin/test   (works from any directory; runs all steps even if one fails)
-# Works from the source repository or an install directory; steps that need the source repository skip with a reason in an install.
+# Runs every check on the factory itself: term-check and config-check, then every file directly in bin/ whose name ends in -test or -test.py
+# (each its own test step, in byte order of name, named without .py), then a syntax check of the scripts and a check that the sandbox data directories stayed empty.
+# usage: bin/test   (works from any directory; runs all test steps even if one fails)
+# Works from the source repository or an install directory. A test that has a line starting '# bin/test: source-only' in its first 10 lines
+# needs the source repository (claude-config/); in an install it skips with a reason. A test runs with python3 or bash, as its first line says.
+# Each test step has a time limit, FACTORY_TEST_STEP_TIMEOUT seconds (default 300; unset or empty means the default). A test step that runs
+# past it is stopped with everything it started, prints 'FAIL <name>: timed out after <n> s' and counts as failed; the later test steps still run.
 set -u
+limit="${FACTORY_TEST_STEP_TIMEOUT:-300}"
+if ! [[ "$limit" =~ ^[1-9][0-9]*$ ]]; then
+  echo "bin/test: FACTORY_TEST_STEP_TIMEOUT must be a positive whole number of seconds, got '$limit'" >&2
+  exit 2
+fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$root"
 export PYTHONDONTWRITEBYTECODE=1
@@ -14,7 +23,48 @@ trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/home"
 export XDG_DATA_HOME="$scratch/xdg" HOME="$scratch/home"
 
-step() { local name="$1"; shift; echo "== $name"; "$@" || failed+=("$name"); }
+# The limit runner: runs a test step's command in its own session, so a stop reaches everything it started.
+# On a timeout: TERM to the group, 5 s, KILL, then the FAIL line and exit 1. Ctrl-C or TERM to the runner stops the group and the whole run.
+read -r -d '' limit_py <<'PY' || true
+import os, signal, subprocess, sys
+limit, name, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+child = subprocess.Popen(cmd, start_new_session=True)
+
+def kill_group():
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    child.wait()
+
+def on_signal(sig, _frame):
+    kill_group()
+    signal.signal(sig, signal.SIG_DFL)
+    os.kill(os.getpid(), sig)
+
+signal.signal(signal.SIGINT, on_signal)
+signal.signal(signal.SIGTERM, on_signal)
+try:
+    code = child.wait(timeout=limit)
+except subprocess.TimeoutExpired:
+    kill_group()
+    print(f"FAIL {name}: timed out after {limit} s", flush=True)
+    sys.exit(1)
+sys.exit(128 - code if code < 0 else code)
+PY
+
+step() { local name="$1"; shift; echo "== $name"; python3 -I -B -c "$limit_py" "$limit" "$name" "$@" || failed+=("$name"); }
+
+# Runs a bash function of this script as a test step, in a child bash, so the limit can stop it too.
+fn_step() { local name="$1" fn="$2"; shift 2; step "$name" "$BASH" -c "$(declare -f "$fn"); $fn \"\$@\"" "$fn" "$@"; }
 
 # Runs a step only where claude-config/ exists (the source repository); an install skips it and says why.
 step_src() {
@@ -22,15 +72,20 @@ step_src() {
 }
 
 # Fails if any step wrote under the sandbox XDG_DATA_HOME or HOME/.local/share, as a test that forgot to override them would.
+# usage: sandbox_untouched <scratch>
 sandbox_untouched() {
   local leftover
-  leftover="$(find "$scratch/xdg" "$scratch/home/.local/share" -mindepth 1 2>/dev/null | head -5)"
+  leftover="$(find "$1/xdg" "$1/home/.local/share" -mindepth 1 2>/dev/null | head -5)"
   [ -z "$leftover" ] || { echo "a step wrote under the sandbox data directory:"; echo "$leftover"; return 1; }
 }
 
-# bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree).
+# bash -n on shell scripts, ast.parse on Python scripts (neither writes bytecode into the tree). Then, where the root is
+# the top of a git work tree (the source repository or a worktree of it), every tracked file under bin/ whose first
+# line starts with #! must be 100755 in the index; links, untracked files and files missing from the tree are not judged.
+# usage: syntax <root>
 syntax() {
-  local rc=0 f first py=()
+  local rc=0 f first py=() top entry mode
+  cd "$1" || return 1
   for f in bin/* claude-config/hooks/*.sh; do
     [ -f "$f" ] || continue
     IFS= read -r first < "$f" || true
@@ -43,35 +98,65 @@ syntax() {
   if [ "${#py[@]}" -gt 0 ]; then
     python3 -I -B -c 'import ast, sys; [ast.parse(open(p, encoding="utf-8").read(), p) for p in sys.argv[1:]]' "${py[@]}" || rc=1
   fi
+  if ! command -v git >/dev/null 2>&1; then
+    echo "SKIP mode check: git is not available"
+  elif ! top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || [ "$(cd "$top" 2>/dev/null && pwd -P)" != "$1" ]; then
+    echo "SKIP mode check: $1 is not the top of a git work tree"
+  else
+    while IFS= read -r -d '' entry; do
+      mode="${entry%% *}"; f="${entry#*$'\t'}"
+      [ "$mode" != 120000 ] && [ -f "$f" ] && [ ! -L "$f" ] || continue
+      first=""; IFS= read -r first < "$f" || true
+      case "$first" in '#!'*) ;; *) continue ;; esac
+      if [ "$mode" != 100755 ]; then
+        echo "$f: index mode $mode, expected 100755 (git update-index --chmod=+x $f)"; rc=1
+      fi
+    done < <(git -C "$1" ls-files -s -z -- bin)
+  fi
   return $rc
+}
+
+# Runs each regular file directly in bin/ whose name ends in -test or -test.py as its own test step.
+run_tests() {
+  local files=() f base name first line i run found=0
+  # The glob runs with LC_ALL=C in a subshell, so the order is byte order everywhere and the tests keep the caller's locale.
+  while IFS= read -r -d '' f; do files+=("$f"); done < <(export LC_ALL=C; for f in "$root"/bin/*; do printf '%s\0' "$f"; done)
+  for f in ${files[@]+"${files[@]}"}; do
+    [ -f "$f" ] || continue
+    base="${f##*/}"
+    case "$base" in *-test|*-test.py) ;; *) continue ;; esac
+    found=$((found + 1))
+    case "$base" in
+      *$'\n'*)
+        name="$(printf '%s' "$base" | tr '\n' '?')"
+        echo "== $name"; echo "FAIL $name: the file name holds a newline; not run"; failed+=("$name"); continue ;;
+    esac
+    name="${base%.py}"
+    [ "$name" = "$base" ] || [ ! -e "$root/bin/$name" ] || name="$base"
+    # Source-only marker: a line starting '# bin/test: source-only' among the first 10 lines.
+    run=step; i=0; line=""
+    while [ "$i" -lt 10 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+      i=$((i + 1))
+      case "$line" in '# bin/test: source-only'*) run=step_src; break ;; esac
+      line=""
+    done < "$f"
+    first=""; IFS= read -r first < "$f" || true
+    case "$first" in
+      '#!/usr/bin/env python3'*) "$run" "$name" python3 -I -B "$f" ;;
+      '#!/usr/bin/env bash'*|'#!/bin/bash'*) "$run" "$name" bash "$f" ;;
+      *) echo "== $name"; echo "FAIL $name: first line names neither python3 nor bash"; failed+=("$name") ;;
+    esac
+  done
+  if [ "$found" -eq 0 ]; then
+    echo "== discover"; echo "FAIL discover: no bin/*-test or bin/*-test.py files found"; failed+=("discover")
+  fi
 }
 
 step_src term-check python3 -I -B "$root/bin/term-check"
 step_src config-check python3 -I -B "$root/bin/config-check"
-step_src config-check-test python3 -I -B "$root/bin/config-check-test.py"
-step improve-test python3 -I -B "$root/bin/improve-test"
-step assess-test python3 -I -B "$root/bin/assess-test"
-step job-open-test python3 -I -B "$root/bin/job-open-test.py"
-step_src push-guard-test python3 -I -B "$root/bin/push-guard-test"
-step_src push-guard-ci-test python3 -I -B "$root/bin/push-guard-ci-test.py"
-step_src path-guard-test python3 -I -B "$root/bin/path-guard-test"
-step_src shell-write-guard-test python3 -I -B "$root/bin/shell-write-guard-test"
-step observe-event-test python3 -I -B "$root/bin/observe-event-test"
-step factory-check-test python3 -I -B "$root/bin/factory-check-test"
-step factory-test python3 -I -B "$root/bin/factory-test"
-step_src foreman-test python3 -I -B "$root/bin/foreman-test"
-step jobs-test python3 -I -B "$root/bin/jobs-test"
-step_src dispatcher-guard-test python3 -I -B "$root/bin/dispatcher-guard-test"
-step_src skill-check-test python3 -I -B "$root/bin/skill-check-test"
-step slots-test python3 -I -B "$root/bin/slots-test"
-step cleanup-test python3 -I -B "$root/bin/cleanup-test"
-step remove-worktree-test python3 -I -B "$root/bin/remove-worktree-test"
-step project-test python3 -I -B "$root/bin/project-test"
-step foreman-title-test python3 -I -B "$root/bin/foreman-title-test"
-step stage-title-test python3 -I -B "$root/bin/stage-title-test"
-[ ! -f "$root/bin/install-test" ] || step_src install-test python3 -I -B "$root/bin/install-test"
-step syntax syntax
-step sandbox-untouched sandbox_untouched
+run_tests
+fn_step syntax syntax "$root"
+fn_step sandbox-untouched sandbox_untouched "$scratch"
 
 if [ "${#failed[@]}" -eq 0 ]; then
   echo "bin/test: OK"

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Test that bin/improve-test never hangs on a prompt that does not come.
+usage: improve-test-test        exit 1 if any case fails
+
+Each run copies bin/improve-test into a throwaway factory root whose bin/improve is a stand-in. The stand-in runs the
+real bin/improve, except for `improve apply` on a terminal (the cases improve-test drives through a pty), where it
+exits before the [y/N] prompt, prints part of the prompt and exits, never prompts, or prompts after a pause, as the
+run asks (IMPROVE_STANDIN). IMPROVE_TEST_CHILD_TIMEOUT sets improve-test's child limit for the run. Every run of
+improve-test has its own time limit here, and is stopped with its whole process group past it. A root with
+claude-config/ also runs improve-test's install cases, which drive the third pty prompt wait; an install (no
+claude-config/) skips those runs and says so. "F3.N" is an acceptance criterion of the spec of job
+20261217-improvement-checks-hooks, and "edge" one of its edge cases. Writes only to temporary directories."""
+import os, re, shutil, signal, subprocess, sys, tempfile, time
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+BOUND = int(os.environ.get("IMPROVE_TEST_TEST_BOUND", "420"))  # seconds one improve-test run may take here
+LIMIT = 2  # IMPROVE_TEST_CHILD_TIMEOUT for the runs whose child never prompts
+STANDIN = '''#!/usr/bin/env python3
+# Stand-in for bin/improve: the real one, except `apply` on a terminal, which misbehaves as IMPROVE_STANDIN says.
+import os, sys, time
+REAL = {real!r}
+mode = os.environ.get("IMPROVE_STANDIN", "")
+if len(sys.argv) > 1 and sys.argv[1] == "apply" and mode and os.isatty(0):
+    pids = os.environ.get("IMPROVE_STANDIN_PIDS")
+    if pids:
+        with open(os.path.join(pids, str(os.getpid())), "w") as handle:
+            handle.write(str(os.getpid()))
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if mode == "exit" and not os.path.isfile(os.path.join(here, "source")):
+        print("stand-in: stopping before any question", flush=True)
+        sys.exit(1)
+    if mode in ("exit", "partial"):  # in an install (it has a source file), exit mode prints part of the prompt
+        sys.stdout.write("Merge improve/x into main? [y/")
+        sys.stdout.flush()
+        sys.exit(1)
+    if mode == "hang":
+        print("stand-in: never asking", flush=True)
+        while True:
+            time.sleep(60)
+    if mode == "slow":
+        time.sleep(float(os.environ.get("IMPROVE_STANDIN_DELAY", "1")))
+with open(REAL, encoding="utf-8") as handle:
+    code = compile(handle.read(), __file__, "exec")
+exec(code, {{"__name__": "__main__", "__file__": __file__, "__builtins__": __builtins__}})
+'''
+# Cases of improve-test that wait on a pty prompt, one for each of its three prompt waits.
+FIRST_WAIT = "apply lists running foremen and stops when the developer says no"
+SECOND_WAIT = "merge prompt declined"
+THIRD_WAIT = "improve apply from an install merges into the source and reinstalls"
+ENDED = re.compile(r"(?i)prompt")
+failed = 0
+areas = []
+
+
+def report(name, problem, detail=""):
+    global failed
+    failed += bool(problem)
+    print(f"{'FAIL' if problem else 'ok  '} {name}" + (f": {problem}" if problem else ""))
+    if problem and detail:
+        print("    " + detail.replace("\n", "\n    ")[-4000:])
+
+
+def make_root(with_config):
+    area = os.path.realpath(tempfile.mkdtemp(prefix="improve-test-test-"))
+    areas.append(area)
+    base = os.path.join(area, "factory")
+    real = os.path.join(area, "real-improve")
+    shutil.copyfile(os.path.join(root, "bin", "improve"), real)
+    os.makedirs(os.path.join(base, "bin"))
+    names = os.listdir(os.path.join(root, "bin")) if with_config else ["improve-test", "slots", "jobs"]
+    for name in names:
+        src = os.path.join(root, "bin", name)
+        if os.path.isfile(src) and name != "improve":
+            shutil.copyfile(src, os.path.join(base, "bin", name))
+            os.chmod(os.path.join(base, "bin", name), 0o755)
+    with open(os.path.join(base, "bin", "improve"), "w", encoding="utf-8") as handle:
+        handle.write(STANDIN.format(real=real))
+    os.chmod(os.path.join(base, "bin", "improve"), 0o755)
+    if with_config:
+        shutil.copytree(os.path.join(root, "claude-config"), os.path.join(base, "claude-config"))
+        shutil.copytree(os.path.join(root, "jobs", "_template"), os.path.join(base, "jobs", "_template"))
+        for doc in ("CLAUDE.md", "GLOSSARY.md", ".gitignore"):
+            if os.path.exists(os.path.join(root, doc)):
+                shutil.copy(os.path.join(root, doc), os.path.join(base, doc))
+    return area, base
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class Run:
+    def __init__(self, code, out, elapsed, pids):
+        self.code, self.out, self.elapsed, self.pids = code, out, elapsed, pids
+        self.lines = out.splitlines()
+        self.last = self.lines[-1] if self.lines else ""
+
+    def fail_lines(self, case):
+        return [l for l in self.lines if l.startswith("FAIL") and case in l]
+
+    def text(self):
+        return f"exit {self.code}, {self.elapsed:.0f} s\n{self.out}"
+
+
+def run_improve_test(mode, with_config=False, child_limit=None, extra=None):
+    area, base = make_root(with_config)
+    pids_dir = os.path.join(area, "pids")
+    os.makedirs(pids_dir)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "IMPROVE_"))}
+    env.update(IMPROVE_STANDIN=mode, IMPROVE_STANDIN_PIDS=pids_dir, PYTHONDONTWRITEBYTECODE="1")
+    if child_limit is not None:
+        env["IMPROVE_TEST_CHILD_TIMEOUT"] = str(child_limit)
+    env.update(extra or {})
+    start = time.monotonic()
+    proc = subprocess.Popen([sys.executable, "-I", "-B", os.path.join(base, "bin", "improve-test")], cwd=base, env=env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            start_new_session=True)
+    try:
+        out, _ = proc.communicate(timeout=BOUND)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, _ = proc.communicate()
+        code = None
+        out += f"\n(improve-test-test stopped this run after {BOUND} s)"
+    elapsed = time.monotonic() - start
+    pids = [int(n) for n in os.listdir(pids_dir) if n.isdigit()]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(alive(p) for p in pids):
+        time.sleep(0.1)
+    left = [p for p in pids if alive(p)]
+    for pid in left:  # never leave a stand-in behind, whatever improve-test did
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    run = Run(code, out, elapsed, pids)
+    run.left = left
+    return run
+
+
+def ended_before_prompt(run, case):
+    """None if the case has one FAIL line that says the program ended before the prompt."""
+    lines = run.fail_lines(case)
+    if len(lines) != 1:
+        return f"{len(lines)} FAIL line(s) for '{case}', expected 1"
+    reason = lines[0].replace(case, "")  # a case name may itself hold the word "prompt"
+    if not (ENDED.search(reason) and re.search(r"(?i)\b(end|ended|ends|exit|exited|exits|before|closed|eof)\b", reason)):
+        return f"the FAIL line does not say the program ended before the prompt: {lines[0]}"
+    return None
+
+
+def stopped_after_limit(run, case):
+    lines = run.fail_lines(case)
+    if len(lines) != 1:
+        return f"{len(lines)} FAIL line(s) for '{case}', expected 1"
+    if not re.search(rf"(?<![\d.]){LIMIT}(?![\d.])", lines[0].replace(case, "")):
+        return f"the FAIL line does not name the limit of {LIMIT} s: {lines[0]}"
+    return None
+
+
+def finished(run):
+    """F3.3: the run ends on its own with 'improve-test: FAILED', exit 1, and leaves no stand-in running."""
+    if run.code is None:
+        return "improve-test did not finish (busy-waiting or hung on a prompt)"
+    if run.last != "improve-test: FAILED" or run.code != 1:
+        return f"last line '{run.last}', exit {run.code}; expected 'improve-test: FAILED' and 1"
+    if run.left:
+        return f"processes improve-test started are still running: {run.left}"
+    if not run.pids:
+        return "fixture: no stand-in apply ran on a terminal"
+    return None
+
+
+def check(name, run, *problems):
+    problem = next((p for p in problems if p), None)
+    report(name, problem, run.text() if problem else "")
+
+
+def pty_available():
+    try:
+        import pty
+        a, b = pty.openpty()
+        os.close(a)
+        os.close(b)
+        return True
+    except (OSError, ImportError):
+        return False
+
+
+# Three improve-test runs keep this test step well inside bin/test's default step limit: early exit (with
+# claude-config/, so all three waits; in the install cases the stand-in prints part of the prompt), never prompting
+# (waits one and two), and a prompt after a pause (every case passes).
+NAMES = [
+    "F3.1/F3.3: a child that exits before the prompt gives one FAIL line and improve-test goes on (first wait)",
+    "F3.1/F3.4: the second prompt wait (pty_apply cases) ends on an early exit too",
+    "F3.1/F3.4/edge: the third prompt wait (install apply cases) ends when the child prints part of the prompt and exits",
+    f"F3.2/F3.3: a child that never prompts is stopped after IMPROVE_TEST_CHILD_TIMEOUT={LIMIT} s, named with the limit",
+    "F3.2/F3.4: the second prompt wait stops a child that never prompts",
+    "F3.5/edge: a prompt after a pause within the limit passes, and every case passes as before",
+]
+has_config = os.path.isdir(os.path.join(root, "claude-config"))
+try:
+    if not pty_available():
+        for name in NAMES:
+            report(name, "no pty can be opened here (improve-test drives `improve apply` through a pty); run where ptys work, such as CI")
+    else:
+        run = run_improve_test("exit", with_config=has_config)
+        check(NAMES[0], run, finished(run), ended_before_prompt(run, FIRST_WAIT))
+        check(NAMES[1], run, ended_before_prompt(run, SECOND_WAIT))
+        if has_config:
+            check(NAMES[2], run, ended_before_prompt(run, THIRD_WAIT))
+        else:
+            print("skip F3.4 third prompt wait: this tree is an install (no claude-config/ for improve-test's install cases)")
+
+        run = run_improve_test("hang", child_limit=LIMIT)
+        check(NAMES[3], run, finished(run), stopped_after_limit(run, FIRST_WAIT))
+        check(NAMES[4], run, stopped_after_limit(run, SECOND_WAIT))
+
+        run = run_improve_test("slow", child_limit=20, extra={"IMPROVE_STANDIN_DELAY": "0.5"})
+        check(NAMES[5], run, None if run.code == 0 and run.last == "improve-test: OK" else
+              f"last line '{run.last}', exit {run.code}; expected 'improve-test: OK' and 0")
+finally:
+    for area in areas:
+        shutil.rmtree(area, ignore_errors=True)
+print(f"improve-test-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

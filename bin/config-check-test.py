@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/config-check against the pr-shepherd rules, on throwaway copies of the factory's instructions.
 usage: config-check-test.py        exit 1 if any case fails
 
@@ -507,6 +508,198 @@ report("assess close-suggestion" in foreman_now, "28 foreman.md mentions assess 
 report(bool(skill_now) and "Merge gates (feature and bug jobs)" not in skill_now,
        "2 the decision-page skill no longer holds the old 'Merge gates (feature and bug jobs)' order text")
 report("Gate page layout" in skill_now, "2 the decision-page skill points to 'Gate page layout'")
+
+# --- spec of job 20261217-improvement-checks-hooks: P2 (the PR-title rule stays), N1 (the nudge text stays) and Q8
+# (the foreman's SendMessage guard stays wired). "P2.N" and "N1.N" are its acceptance criteria, "edge" its edge cases.
+NUDGE_TEXT = "job `<job-id>`: reread `foreman.state`"
+BRIEF = "**Brief for pr-shepherd:**"
+
+
+def run_full(tmp):
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(tmp, "bin", "config-check")],
+                          capture_output=True, text=True, timeout=120)
+    fails = re.findall(r"^FAIL (\S+?)(?::[\w.\[\]]+)?: ([\w-]+): (.*)$", done.stdout, re.M)
+    return done.returncode, done.stdout, done.stderr, fails
+
+
+def judged(name, mutate, judge):
+    """Copy the tree, change it, run config-check; judge(code, out, err, fails) returns a problem or None."""
+    with tempfile.TemporaryDirectory() as tmp:
+        make_copy(tmp)
+        try:
+            mutate(tmp)
+        except OSError as error:
+            report(False, name, f"cannot set up the case: {error}")
+            return
+        code, out, err, fails = run_full(tmp)
+        problem = judge(code, out, err, fails)
+        report(problem is None, name, f"{problem}: exit {code}: {(out + err).strip()[:400]}" if problem else "")
+
+
+def replace_in(rel, old, new, flags=0, count=0):
+    """Edit rel, replacing the regex old by new; fails the set-up if old is not there."""
+    def go(text):
+        changed, n = re.subn(old, new, text, count=count, flags=flags)
+        if not n:
+            raise OSError(f"{old!r} not found in {rel}")
+        return changed
+    return lambda tmp: edit(tmp, rel, go)
+
+
+def on_brief_line(func):
+    """Change only the foreman's **Brief for pr-shepherd:** line."""
+    def go(text):
+        lines = text.split("\n")
+        hits = [i for i, l in enumerate(lines) if BRIEF in l]
+        if not hits:
+            raise OSError(f"no {BRIEF} line in foreman.md")
+        for i in hits:
+            lines[i] = func(lines[i])
+        return "\n".join(lines)
+    return lambda tmp: edit(tmp, FOREMAN, go)
+
+
+def no_pr_title(line):
+    new = re.sub(r"(?i)pr title", "pull request heading", line)
+    if new == line:
+        raise OSError("the brief line does not name the PR title")
+    return new
+
+
+def not_found(what):
+    raise OSError(f"{what} not found")
+
+
+def nudge(new):
+    return lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace(NUDGE_TEXT, new) if NUDGE_TEXT in t
+                            else not_found("the nudge text in foreman.md"))
+
+
+def both(*mutations):
+    def go(tmp):
+        for mutate in mutations:
+            mutate(tmp)
+    return go
+
+
+# P2.1, edge: "request line" in any case, in pr-shepherd's body or frontmatter
+scenario("P2.1 pr-title: pr-shepherd's instructions say 'request line'",
+         lambda tmp: edit(tmp, AGENT, lambda t: t + "\nTake the title from the request line.\n"),
+         kinds={"pr-title"}, where="pr-shepherd")
+scenario("P2.1 pr-title: 'Request Line' in another case counts",
+         lambda tmp: edit(tmp, AGENT, lambda t: t + "\nUse the Request Line as the title.\n"),
+         kinds={"pr-title"}, where="pr-shepherd")
+scenario("P2 edge pr-title: 'request line' in pr-shepherd's frontmatter counts",
+         replace_in(AGENT, r"^(description: .*)$", r"\1 Titles come from the request line.", re.M, 1),
+         kinds={"pr-title"}, where="pr-shepherd")
+scenario("P2 edge: 'request' and 'line' split across a line break do not count",
+         lambda tmp: edit(tmp, AGENT, lambda t: t + "\nNever copy the request\nline by line.\n"))
+# P2.2, P2.3, P2.4: the foreman's brief for pr-shepherd names the PR title
+scenario("P2.2 pr-title: the foreman's Brief for pr-shepherd no longer names the PR title", on_brief_line(no_pr_title),
+         kinds={"pr-title"}, where="foreman")
+scenario("P2.2: 'PR title' in another case on the brief line still counts",
+         on_brief_line(lambda l: re.sub(r"(?i)pr title", "pr TITLE", l) if re.search(r"(?i)pr title", l)
+                       else not_found("'PR title' on the brief line")))
+scenario("P2.3 pr-title: 'PR title' elsewhere in foreman.md does not stand in for the brief",
+         both(on_brief_line(no_pr_title),
+              lambda tmp: edit(tmp, FOREMAN, lambda t: t + "\nCheck the PR title after the merge.\n")),
+         kinds={"pr-title"}, where="foreman")
+scenario("P2.4 pr-title: no Brief for pr-shepherd bullet fails and says so",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace(BRIEF, "**Brief for the shepherd:**") if BRIEF in t
+                          else not_found(f"{BRIEF} in foreman.md")),
+         kinds={"pr-title"}, where="foreman", mention="Brief for pr-shepherd")
+# P2.7 (Q6): pr-shepherd's Output block keeps its Title: line
+scenario("P2.7 pr-title: pr-shepherd's Output block without its Title: line",
+         replace_in(AGENT, r"^Title:[^\n]*\n", "", re.M), kinds={"pr-title"}, where="pr-shepherd")
+# P2.5, P2.6, N1.5, N1.6: the unchanged copy passes
+scenario("P2.5/P2.6/N1.5/N1.6: an unchanged copy of the branch's instructions passes", None)
+
+
+def one_line_of(kind, where):
+    def judge(code, out, err, fails):
+        lines = [l for l in out.splitlines() if l.startswith("FAIL ")]
+        if code == 0:
+            return "config-check passed"
+        if len(lines) != 1 or len(fails) != 1 or fails[0][1] != kind:
+            return f"FAIL lines {lines}, expected exactly one of kind {kind}"
+        if where not in fails[0][0]:
+            return f"the FAIL line is located in {fails[0][0]}, expected {where}"
+        if NUDGE_TEXT not in fails[0][2]:
+            return "N1.1: the detail does not give the required text"
+        return None
+    return judge
+
+
+# N1.1, N1.2, N1.3, N1.6: the exact nudge text in foreman.md
+for label, text in [
+    ("instructions.md in place of foreman.state", NUDGE_TEXT.replace("foreman.state", "instructions.md")),
+    ("'reread' reworded to 're-read'", NUDGE_TEXT.replace("reread", "re-read")),
+    ("'reread' reworded to 'read'", NUDGE_TEXT.replace("reread", "read")),
+    ("'reread' in another case", NUDGE_TEXT.replace("reread", "Reread")),
+    ("backticks removed around <job-id>", NUDGE_TEXT.replace("`<job-id>`", "<job-id>")),
+    ("backticks removed around foreman.state", NUDGE_TEXT.replace("`foreman.state`", "foreman.state")),
+    ("a space added inside", NUDGE_TEXT.replace("job `", "job  `")),
+    ("a space removed inside", NUDGE_TEXT.replace(": reread", ":reread")),
+    ("the text removed altogether", ""),
+    ("edge: the text split across a line break", NUDGE_TEXT.replace(": reread", ":\nreread")),
+]:
+    judged(f"N1.2 nudge-text: {label} gives exactly one nudge-text FAIL in foreman.md", nudge(text),
+           one_line_of("nudge-text", "foreman"))
+scenario("N1 edge: the nudge text twice in foreman.md passes",
+         lambda tmp: edit(tmp, FOREMAN, lambda t: t + f"\nAgain: ``{NUDGE_TEXT}``.\n"))
+scenario("N1 edge: the nudge text outside the Nudging the dispatcher bullet passes",
+         both(nudge("the nudge"), lambda tmp: edit(tmp, FOREMAN, lambda t: t + f"\nThe nudge is ``{NUDGE_TEXT}``.\n")))
+judged("N1 edge: Windows line endings in foreman.md give no nudge-text FAIL",
+       lambda tmp: edit(tmp, FOREMAN, lambda t: t.replace("\r\n", "\n").replace("\n", "\r\n")),
+       lambda code, out, err, fails: None if not any(kind == "nudge-text" for _, kind, _ in fails)
+       else "a nudge-text FAIL for a foreman.md with Windows line endings")
+judged("N1 edge: foreman.md missing fails with no crash and at most one nudge-text line",
+       lambda tmp: os.remove(os.path.join(tmp, FOREMAN)),
+       lambda code, out, err, fails: "config-check passed" if code == 0
+       else "config-check crashed" if "Traceback" in out + err
+       else "more than one nudge-text FAIL" if sum(1 for _, kind, _ in fails if kind == "nudge-text") > 1 else None)
+
+
+# Q8: the foreman's frontmatter runs the SendMessage guard; N1 does not depend on it.
+def drop_message_guard(tmp):
+    def go(text):
+        if not text.startswith("---"):
+            raise OSError("foreman.md has no frontmatter")
+        end = text.index("\n---", 3)
+        lines = text[:end].split("\n")
+        at = next((i for i, l in enumerate(lines) if "message-guard" in l), None)
+        start = next((i for i in range(at, -1, -1) if re.match(r"^\s*- matcher:", lines[i])), None) if at is not None else None
+        if start is None:
+            raise OSError("no matcher entry running message-guard in foreman.md's frontmatter")
+        return "\n".join(lines[:start] + lines[at + 1:]) + text[end:]
+    edit(tmp, FOREMAN, go)
+
+
+def rematch_message_guard(tmp):
+    def go(text):
+        end = text.index("\n---", 3)
+        front, n = re.subn(r'(- matcher:\s*["\']?)SendMessage(["\']?)', r"\1Read\2", text[:end], count=1)
+        if not n:
+            raise OSError("no SendMessage matcher in foreman.md's frontmatter")
+        return front + text[end:]
+    edit(tmp, FOREMAN, go)
+
+
+def wiring_only(code, out, err, fails):
+    kinds = {kind for _, kind, _ in fails}
+    if code == 0:
+        return "config-check passed"
+    if len(kinds) != 1 or kinds & {"pr-title", "nudge-text"}:
+        return f"kinds {sorted(kinds)}, expected one wiring kind of its own (not pr-title or nudge-text)"
+    if not all("foreman" in path for path, _, _ in fails):
+        return f"FAIL lines not located in foreman.md: {fails}"
+    return None
+
+
+judged("Q8 / N1 edge: the SendMessage guard removed from the foreman's frontmatter fails with its own kind",
+       drop_message_guard, wiring_only)
+judged("Q8: a guard entry whose matcher no longer covers SendMessage fails with the same kind",
+       rematch_message_guard, wiring_only)
 
 print(f"config-check-test: {'FAILED' if failed else 'OK'}")
 sys.exit(1 if failed else 0)

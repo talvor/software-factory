@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""Test bin/test: it finds its tests itself, honours the source-only marker, stops a test step that runs past its
+time limit, and fails its syntax step on a script whose index mode is not 100755.
+usage: test-test        exit 1 if any case fails
+
+Each case copies bin/test (and the other scripts of bin/ that are not tests) into a throwaway factory root, adds
+stand-in test files and stand-in term-check and config-check scripts, and runs the copy with bash. Every run has
+its own time limit here, so a hang in bin/test is a FAIL line, not a hung suite. "F1b.N", "F3.N" and "F5.N" are
+acceptance criteria of the spec of job 20261217-improvement-checks-hooks, and "edge" one of its edge cases.
+Writes only to temporary directories."""
+import os, re, shutil, signal, subprocess, sys, tempfile, time
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+REAL_BIN = os.path.join(root, "bin")
+BASH = shutil.which("bash") or "/bin/bash"
+BOUND = 120  # seconds one run of a bin/test copy may take before this test stops it
+TEST_NAME = re.compile(r".+-test(\.py)?")
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_"))}
+GIT_ENV.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", PYTHONDONTWRITEBYTECODE="1")
+MARKER = "# bin/test: source-only (needs claude-config/)"
+# The 19 test files bin/test named by hand before this job, as step names, and the four this job adds.
+TODAY = ["config-check-test", "improve-test", "assess-test", "job-open-test", "push-guard-test", "push-guard-ci-test",
+         "path-guard-test", "observe-event-test", "factory-check-test", "factory-test", "foreman-test", "jobs-test",
+         "dispatcher-guard-test", "skill-check-test", "slots-test", "cleanup-test", "remove-worktree-test",
+         "project-test", "install-test"]
+ADDED = ["test-test", "improve-test-test", "message-guard-test", "plan-guard-test"]
+SOURCE_ONLY = ["config-check-test.py", "push-guard-test", "push-guard-ci-test.py", "path-guard-test", "foreman-test",
+               "dispatcher-guard-test", "skill-check-test", "install-test"]
+failed = 0
+areas = []
+leftover_pids = []
+
+
+def report(name, problem, detail=""):
+    global failed
+    failed += bool(problem)
+    print(f"{'FAIL' if problem else 'ok  '} {name}" + (f": {problem}" if problem else ""))
+    if problem and detail:
+        print("    " + detail.replace("\n", "\n    ")[:3000])
+
+
+def py(name, body="", code=0):
+    """A python3 stand-in test that prints 'RAN <name>', runs body (top-level lines) and exits code."""
+    return f"#!/usr/bin/env python3\nimport sys\nprint('RAN {name}', flush=True)\n{body}\nsys.exit({code})\n"
+
+
+def sh(name, body="", code=0):
+    return f"#!/usr/bin/env bash\necho 'RAN {name}'\n{body}\nexit {code}\n"
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True,
+                          timeout=60).stdout
+
+
+def put(path, text, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def make_root(tests, source=True, git_repo=True, untracked=None, parent=None, names_only=False):
+    """A throwaway factory root: bin/test, the other non-test scripts of bin/, stand-in term-check and
+    config-check, and `tests` ({file name: text}). Files with a shebang are made 100755, others 100644.
+    source: with claude-config/ (the source repository) or without (an install). git_repo: the root is the top
+    of a git work tree, with everything committed. untracked: files written after the commit. parent: a folder
+    the root is made in (default: a new temporary folder)."""
+    if parent is None:
+        parent = os.path.realpath(tempfile.mkdtemp(prefix="test-test-"))
+        areas.append(parent)
+    base = os.path.join(parent, "factory")
+    bindir = os.path.join(base, "bin")
+    os.makedirs(bindir)
+    shutil.copyfile(os.path.join(REAL_BIN, "test"), os.path.join(bindir, "test"))
+    if not names_only:
+        for name in os.listdir(REAL_BIN):
+            src = os.path.join(REAL_BIN, name)
+            if (os.path.isfile(src) and not os.path.islink(src) and not TEST_NAME.fullmatch(name)
+                    and name not in ("test", "term-check", "config-check")):
+                shutil.copyfile(src, os.path.join(bindir, name))
+    for name, text in {"term-check": py("term-check"), "config-check": py("config-check"), **tests}.items():
+        put(os.path.join(bindir, name), text)
+    for folder, _, names in os.walk(bindir):
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                with open(path, "rb") as handle:
+                    os.chmod(path, 0o755 if handle.read(2) == b"#!" else 0o644)
+    put(os.path.join(base, "README.md"), "# factory\n")
+    if source:
+        os.makedirs(os.path.join(base, "claude-config", "hooks"))
+        put(os.path.join(base, "claude-config", "agents", "x.md"), "# x\n")
+    if git_repo:
+        git(base, "init", "-q", "-b", "main")
+        git(base, "add", "-A")
+        git(base, "commit", "-q", "-m", "base")
+    for name, text in (untracked or {}).items():
+        put(os.path.join(bindir, name), text, 0o644)
+    return base
+
+
+class Run:
+    def __init__(self, code, out, err, elapsed):
+        self.code, self.out, self.err, self.elapsed = code, out, err, elapsed
+        self.lines = out.splitlines()
+        self.steps = [l[3:].strip() for l in self.lines if l.startswith("== ")]
+        self.last = self.lines[-1] if self.lines else ""
+
+    def ran(self, name):
+        return sum(1 for l in self.lines if l.strip() == f"RAN {name}")
+
+    def failed(self):
+        """The step names in the closing FAILED line, an empty set for 'bin/test: OK', None for neither."""
+        if self.last == "bin/test: OK":
+            return set()
+        found = re.fullmatch(r"bin/test: FAILED \((.*)\)", self.last)
+        return set(found.group(1).split(", ")) if found else None
+
+    def block(self, step):
+        """The stdout lines printed between the '== <step>' header and the next header."""
+        out, inside = [], False
+        for l in self.lines:
+            if l.startswith("== "):
+                if inside:
+                    break
+                inside = l[3:].strip() == step
+                continue
+            if inside:
+                out.append(l)
+        return out
+
+    def text(self):
+        return f"exit {self.code}, {self.elapsed:.1f} s\n--- stdout\n{self.out}\n--- stderr\n{self.err}"
+
+
+def run_test(base, limit="60", env=None, bound=BOUND):
+    """Run base's bin/test with bash. limit is FACTORY_TEST_STEP_TIMEOUT (None: unset). A run past `bound`
+    seconds is stopped with its whole process group and gets code None."""
+    full = dict(GIT_ENV)
+    full.pop("FACTORY_TEST_STEP_TIMEOUT", None)
+    if limit is not None:
+        full["FACTORY_TEST_STEP_TIMEOUT"] = limit
+    full.update(env or {})
+    start = time.monotonic()
+    proc = subprocess.Popen([BASH, os.path.join(base, "bin", "test")], cwd=base, env=full, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=bound)
+        code = proc.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        out, err = proc.communicate()
+        code = None
+        err += f"\n(test-test stopped this run after {bound} s)"
+    return Run(code, out, err, time.monotonic() - start)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def still_running(pids, wait=5.0):
+    """The pids still running after up to `wait` seconds (a killed process can take a moment to go)."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        left = [p for p in pids if alive(p)]
+        if not left:
+            return []
+        time.sleep(0.1)
+    return [p for p in pids if alive(p)]
+
+
+def case(name, body):
+    try:
+        problem, detail = body()
+    except Exception as error:  # a broken case is a failed case, not a crash
+        problem, detail = f"{type(error).__name__}: {error}", ""
+    report(name, problem, detail)
+
+
+def expect(checks, run):
+    """checks: (problem text, bool ok) pairs. Returns the first failing problem and the run's output."""
+    for text, ok in checks:
+        if not ok:
+            return text, run.text()
+    return None, ""
+
+
+# ---------------------------------------------------------------------------------------------------------
+# F1b: discovery
+BASIC = {"aa-test": sh("aa-test"), "bb-test.py": py("bb-test.py"), "cc-test": py("cc-test")}
+
+
+def discovery_runs_each_test_once():
+    run = run_test(make_root(BASIC))
+    return expect([
+        ("each test should run exactly once", all(run.ran(n) == 1 for n in BASIC)),
+        ("each test should be its own test step", all(run.steps.count(s) == 1 for s in ("aa-test", "bb-test", "cc-test"))),
+        ("the run should end 'bin/test: OK' and exit 0", run.last == "bin/test: OK" and run.code == 0),
+    ], run)
+
+
+def discovery_order():
+    run = run_test(make_root(BASIC))
+    want = ["term-check", "config-check", "aa-test", "bb-test", "cc-test", "syntax", "sandbox-untouched"]
+    return expect([(f"steps {run.steps}, expected {want}", run.steps == want)], run)
+
+
+def new_failing_test_needs_no_runner_edit():
+    base = make_root(BASIC)
+    before = run_test(base)
+    put(os.path.join(base, "bin", "zz-test"), sh("zz-test", code=1), 0o755)
+    with_it = run_test(base)
+    os.remove(os.path.join(base, "bin", "zz-test"))
+    after = run_test(base)
+    problem, detail = expect([
+        ("bin/zz-test should run once", with_it.ran("zz-test") == 1),
+        (f"last line '{with_it.last}', expected 'bin/test: FAILED (zz-test)'", with_it.last == "bin/test: FAILED (zz-test)"),
+        (f"exit {with_it.code}, expected 1", with_it.code == 1),
+    ], with_it)
+    if problem:
+        return problem, detail
+    return expect([("removing bin/zz-test should restore the previous result",
+                    (after.last, after.code) == (before.last, before.code) == ("bin/test: OK", 0))], after)
+
+
+NOT_TESTS = {
+    "x-tester": py("x-tester", code=1),
+    "x-test.json": "{\"RAN\": \"x-test.json\"}\n",
+    "x-test.py.bak": py("x-test.py.bak", code=1),
+    "x-test-data": py("x-test-data", code=1),
+    os.path.join("dir-test", "inner-test"): sh("dir-test/inner-test", code=1),
+    os.path.join("__pycache__", "y-test"): py("__pycache__/y-test", code=1),
+}
+
+
+def names_that_only_contain_test_are_not_run():
+    run = run_test(make_root({**BASIC, **NOT_TESTS}))
+    stray = [n for n in ("x-tester", "x-test.json", "x-test.py.bak", "x-test-data", "dir-test/inner-test",
+                         "__pycache__/y-test") if run.ran(n)]
+    return expect([
+        (f"these ran but are not tests: {stray}", not stray),
+        ("a folder whose name ends in -test should not be a test step", "dir-test" not in run.steps),
+        ("bin/test should not run itself", "test" not in run.steps and run.steps.count("term-check") == 1),
+        ("term-check and config-check should run exactly once each",
+         run.ran("term-check") == 1 and run.ran("config-check") == 1 and run.steps.count("config-check") == 1),
+        (f"last line '{run.last}', expected 'bin/test: OK'", run.last == "bin/test: OK" and run.code == 0),
+    ], run)
+
+
+def name_with_spaces_is_handled_or_refused_clearly():
+    run = run_test(make_root({**BASIC, "sp ace-test": py("sp ace-test")}))
+    handled = run.ran("sp ace-test") == 1 and "sp ace-test" in run.steps and run.failed() == set()
+    refused = (run.failed() is not None and "sp ace-test" in run.failed()
+               and any("sp ace-test" in l for l in run.lines if not l.startswith(("== ", "bin/test:"))))
+    return expect([
+        ("a test named with a space should either run as its own step or fail its step with a reason", handled or refused),
+        ("the other tests should still run", all(run.ran(n) == 1 for n in BASIC)),
+    ], run)
+
+
+def py_step_name_drops_the_extension():
+    run = run_test(make_root({**BASIC, "solo-test.py": py("solo-test.py", code=1)}))
+    return expect([(f"last line '{run.last}', expected 'bin/test: FAILED (solo-test)'",
+                    run.last == "bin/test: FAILED (solo-test)")], run)
+
+
+def same_stem_both_run_under_different_names():
+    run = run_test(make_root({**BASIC, "dup-test": sh("dup-test", code=1), "dup-test.py": py("dup-test.py", code=1)}))
+    names = run.failed() or set()
+    dup = {n for n in names if n.startswith("dup-test")}
+    return expect([
+        ("bin/dup-test and bin/dup-test.py should each run once", run.ran("dup-test") == 1 and run.ran("dup-test.py") == 1),
+        (f"FAILED list {sorted(names)} should hold two different step names for them, one of them 'dup-test'",
+         len(dup) == 2 and "dup-test" in dup),
+    ], run)
+
+
+INTERPRETERS = {
+    "flags-test": py("flags-test", "print('FLAGS', sys.flags.isolated, sys.flags.dont_write_bytecode)"),
+    "shell-test": sh("shell-test", 'echo "BASH ${BASH_VERSION:+yes}"'),
+    "ruby-test": "#!/usr/bin/env ruby\nputs 'RAN ruby-test'\n",
+    "plain-test": "echo 'RAN plain-test'\n",
+}
+
+
+def interpreter_from_the_shebang():
+    run = run_test(make_root(INTERPRETERS, untracked={"noexec-test": sh("noexec-test")}))
+    return expect([
+        ("a python3 test should run isolated and without bytecode ('FLAGS 1 1')",
+         run.ran("flags-test") == 1 and "FLAGS 1 1" in run.block("flags-test")),
+        ("a bash test should run with bash", run.ran("shell-test") == 1 and "BASH yes" in run.block("shell-test")),
+        ("edge: a test file that is not executable should still run", run.ran("noexec-test") == 1),
+        (f"FAILED list {run.failed()}, expected exactly ruby-test and plain-test (a shebang that is neither python3 "
+         "nor bash fails its step)", run.failed() == {"ruby-test", "plain-test"}),
+        ("neither of them should be skipped silently: each is a test step",
+         "ruby-test" in run.steps and "plain-test" in run.steps),
+    ], run)
+
+
+# F1b.10 / F1b.6: the source-only marker. Each marked test exits 1, so a skip shows as 'bin/test: OK'.
+def marked(name, lines_before, marker_line, kind="py"):
+    filler = "".join(f"# line {i}\n" for i in range(lines_before))
+    if kind == "py":
+        return f"#!/usr/bin/env python3\n{filler}{marker_line}\nimport sys\nprint('RAN {name}')\nsys.exit(1)\n"
+    return f"#!/usr/bin/env bash\n{filler}{marker_line}\necho 'RAN {name}'\nexit 1\n"
+
+
+MARKED = {  # file name: text; the marker on line 2 is right after the shebang
+    "m2-test": marked("m2-test", 0, MARKER),
+    "m10-test": marked("m10-test", 8, "# bin/test: source-only"),
+    "msh-test": marked("msh-test", 0, MARKER, "sh"),
+    "mpy-test.py": marked("mpy-test.py", 0, MARKER),
+}
+UNMARKED = {  # marker text that does not count: these run in both, and exit 0
+    "m11-test": "#!/usr/bin/env python3\n" + "".join(f"# line {i}\n" for i in range(9)) + MARKER + "\nprint('RAN m11-test')\n",
+    "mind-test": "#!/usr/bin/env python3\n  " + MARKER + "\nprint('RAN mind-test')\n",
+    "mmid-test": "#!/usr/bin/env python3\nx = 1  " + MARKER + "\nprint('RAN mmid-test')\n",
+    "none-test": "#!/usr/bin/env python3\nprint('RAN none-test')\n",
+}
+
+
+def marker_skips_without_claude_config():
+    run = run_test(make_root({**MARKED, **UNMARKED}, source=False, git_repo=False))
+    skipped = {"m2-test": "m2-test", "m10-test": "m10-test", "msh-test": "msh-test", "mpy-test.py": "mpy-test"}
+    missing = [step for step in skipped.values()
+               if sum(1 for l in run.lines if l.startswith(f"SKIP {step}: needs the source repository")) != 1]
+    return expect([
+        ("F1b.10: a marked test should not run without claude-config/", all(run.ran(n) == 0 for n in MARKED)),
+        (f"F1b.10: no single 'SKIP <name>: needs the source repository' line for {missing}", not missing),
+        ("F1b.10: marker on line 11, indented or mid-line does not count, and an unmarked test runs",
+         all(run.ran(n) == 1 for n in UNMARKED)),
+        (f"F1b.10: a skipped test is not a failure (last line '{run.last}', exit {run.code})",
+         run.last == "bin/test: OK" and run.code == 0),
+    ], run)
+
+
+def marker_runs_with_claude_config():
+    run = run_test(make_root({**MARKED, **UNMARKED}, source=True))
+    return expect([
+        ("F1b.10: with claude-config/ every marked test runs like any other", all(run.ran(n) == 1 for n in MARKED)),
+        ("F1b.10: with claude-config/ no SKIP line for a marked test",
+         not any(l.startswith(("SKIP m2-test", "SKIP m10-test", "SKIP msh-test", "SKIP mpy-test")) for l in run.lines)),
+        ("unmarked tests run too", all(run.ran(n) == 1 for n in UNMARKED)),
+        (f"FAILED list {run.failed()}, expected the four marked tests (they exit 1)",
+         run.failed() == {"m2-test", "m10-test", "msh-test", "mpy-test"}),
+    ], run)
+
+
+def real_source_only_tests_carry_the_marker():
+    missing = []
+    for name in SOURCE_ONLY:
+        path = os.path.join(REAL_BIN, name)
+        if not os.path.isfile(path):
+            missing.append(f"{name} (no file)")
+            continue
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            head = [handle.readline() for _ in range(10)]
+        if not any(l.startswith("# bin/test: source-only") for l in head):
+            missing.append(name)
+    return (f"no source-only marker in the first 10 lines of {missing}" if missing else None), ""
+
+
+def absent_install_test_gives_no_step():
+    run = run_test(make_root(BASIC))
+    return expect([("no install-test step and no failure without bin/install-test",
+                    "install-test" not in run.steps and run.failed() == set())], run)
+
+
+def real_names_give_todays_steps():
+    """F1b.9: a root holding a stand-in for every file of the real bin/ (same names) runs term-check, config-check,
+    every test file of bin/ (the 19 of today and the ones this job adds among them), syntax and sandbox-untouched."""
+    tests = {}
+    for name in os.listdir(REAL_BIN):
+        if os.path.isfile(os.path.join(REAL_BIN, name)) and name != "test":
+            tests[name] = py(name)
+    run = run_test(make_root(tests, names_only=True))
+    discovered = {n[:-3] if n.endswith(".py") else n for n in tests if TEST_NAME.fullmatch(n)}
+    want = {"term-check", "config-check", "syntax", "sandbox-untouched"} | discovered
+    missing_today = [n for n in TODAY + ADDED if n not in run.steps]
+    return expect([
+        (f"steps missing that bin/test ran before this job or this job adds: {missing_today}", not missing_today),
+        (f"step set differs: extra {sorted(set(run.steps) - want)}, missing {sorted(want - set(run.steps))}",
+         set(run.steps) == want and len(run.steps) == len(want)),
+    ], run)
+
+
+def runner_names_no_test():
+    with open(os.path.join(REAL_BIN, "test"), encoding="utf-8") as handle:
+        text = handle.read()
+    named = [n for n in TODAY + ADDED if re.search(rf"(?<![\w-]){re.escape(n)}(?![\w.-])", text)]
+    return (f"bin/test still names test files: {named}" if named else None), ""
+
+
+# ---------------------------------------------------------------------------------------------------------
+# F3.6 to F3.11: the per-step time limit
+HANG = ('sleep 300 >/dev/null 2>&1 &\necho $! > "$TEST_TEST_PIDS/child"\necho $$ > "$TEST_TEST_PIDS/self"\nwait')
+
+
+def pid_dir():
+    path = os.path.realpath(tempfile.mkdtemp(prefix="test-test-pids-"))
+    areas.append(path)
+    return path
+
+
+def read_pids(path):
+    pids = []
+    for name in os.listdir(path):
+        with open(os.path.join(path, name)) as handle:
+            text = handle.read().strip()
+        if text.isdigit():
+            pids.append(int(text))
+    leftover_pids.extend(pids)
+    return pids
+
+
+def hung_test_step_is_stopped():
+    pids = pid_dir()
+    base = make_root({"aa-test": py("aa-test"), "hang-test": sh("hang-test", HANG), "zz-after-test": py("zz-after-test")})
+    run = run_test(base, limit="2", env={"TEST_TEST_PIDS": pids})
+    started = read_pids(pids)
+    left = still_running(started)
+    timeout_lines = [l for l in run.lines if "timed out" in l]
+    return expect([
+        (f"the run should be stopped by its own limit, not by this test's ({run.elapsed:.0f} s)",
+         run.code is not None and run.elapsed < 60),
+        ("F3.6: one line 'FAIL hang-test: timed out after 2 s'", run.lines.count("FAIL hang-test: timed out after 2 s") == 1),
+        ("edge: a hung step is reported once", len(timeout_lines) == 1),
+        (f"F3.6: FAILED list {run.failed()}, expected only hang-test", run.failed() == {"hang-test"}),
+        ("F3.6: later steps still run (zz-after-test, syntax, sandbox-untouched)",
+         run.ran("zz-after-test") == 1 and "syntax" in run.steps and "sandbox-untouched" in run.steps),
+        (f"F3.6: exit {run.code}, expected 1", run.code == 1),
+        ("the hang test should have started (it writes its pids)", len(started) == 2),
+        (f"F3.7: processes the step started are still running: {left}", not left),
+    ], run)
+
+
+def hung_term_and_config_check_are_stopped():
+    hang = "import time\ntime.sleep(300)"
+    base = make_root({"aa-test": py("aa-test"), "term-check": py("term-check", hang), "config-check": py("config-check", hang)})
+    run = run_test(base, limit="2")
+    return expect([
+        ("F3.6: 'FAIL term-check: timed out after 2 s'", "FAIL term-check: timed out after 2 s" in run.lines),
+        ("F3.6: 'FAIL config-check: timed out after 2 s'", "FAIL config-check: timed out after 2 s" in run.lines),
+        (f"F3.6: FAILED list {run.failed()}, expected term-check and config-check",
+         run.failed() == {"term-check", "config-check"}),
+        ("F3.6: the tests after them still run", run.ran("aa-test") == 1 and run.code == 1),
+    ], run)
+
+
+def invalid_limit_stops_before_any_step(value):
+    def body():
+        run = run_test(make_root({"aa-test": py("aa-test")}), limit=value)
+        return expect([
+            (f"exit {run.code}, expected non-zero", run.code not in (0, None)),
+            (f"no test step should run, but these did: {run.steps}", run.steps == [] and run.ran("aa-test") == 0),
+            ("bin/test should say why", (run.out + run.err).strip() != ""),
+        ], run)
+    return body
+
+
+def default_limit_when_unset():
+    base = make_root({"slow-test": sh("slow-test", "sleep 3")})
+    unset = run_test(base, limit=None)
+    problem, detail = expect([("with the limit unset, a 3 s test step should pass under the default limit",
+                               unset.last == "bin/test: OK" and unset.code == 0)], unset)
+    if problem:
+        return problem, detail
+    short = run_test(base, limit="1")
+    return expect([("the same test with FACTORY_TEST_STEP_TIMEOUT=1 should time out",
+                    "FAIL slow-test: timed out after 1 s" in short.lines and short.failed() == {"slow-test"})], short)
+
+
+def step_within_limit_is_unchanged():
+    tests = {"out-test": sh("out-test", "echo 'line one'\necho 'line two'\necho 'to stderr' >&2"),
+             "bad-test": py("bad-test", "print('oops')", code=1)}
+    run = run_test(make_root(tests), limit="30")
+    return expect([
+        (f"out-test printed {run.block('out-test')}", run.block("out-test") == ["RAN out-test", "line one", "line two"]),
+        (f"bad-test printed {run.block('bad-test')}", run.block("bad-test") == ["RAN bad-test", "oops"]),
+        ("a test's stderr is still shown", "to stderr" in run.out + run.err),
+        (f"FAILED list {run.failed()}, expected bad-test", run.failed() == {"bad-test"} and run.code == 1),
+        ("no timeout line for steps within the limit", not any("timed out" in l for l in run.lines)),
+    ], run)
+
+
+# ---------------------------------------------------------------------------------------------------------
+# F5: the executable bit, as the git index records it
+def mode_lines(run, path, mode):
+    return [l for l in run.lines + run.err.splitlines() if path in l and mode in l]
+
+
+def all_100755_passes():
+    run = run_test(make_root(BASIC))
+    return expect([("F5.2: every shebang file at 100755: syntax passes", run.failed() == set() and "syntax" in run.steps)], run)
+
+
+def wrong_mode_fails_syntax():
+    base = make_root({**BASIC, "alpha-tool": "#!/usr/bin/env bash\necho a\n", "beta-tool": "#!/usr/bin/env python3\nprint(1)\n"})
+    for name in ("alpha-tool", "beta-tool"):
+        os.chmod(os.path.join(base, "bin", name), 0o644)
+        git(base, "update-index", "--chmod=-x", f"bin/{name}")
+    git(base, "commit", "-q", "-m", "wrong modes")
+    run = run_test(base)
+    return expect([
+        (f"F5.1: FAILED list {run.failed()}, expected syntax", run.failed() == {"syntax"} and run.code == 1),
+        ("F5.1: one line with bin/alpha-tool and 100644", len(mode_lines(run, "bin/alpha-tool", "100644")) == 1),
+        ("F5.1: one line with bin/beta-tool and 100644", len(mode_lines(run, "bin/beta-tool", "100644")) == 1),
+    ], run)
+
+
+def index_mode_counts_not_the_working_tree():
+    base = make_root(BASIC)
+    put(os.path.join(base, "bin", "gamma-tool"), "#!/usr/bin/env bash\necho g\n", 0o755)
+    git(base, "add", "bin/gamma-tool")
+    git(base, "update-index", "--chmod=-x", "bin/gamma-tool")
+    git(base, "commit", "-q", "-m", "gamma")
+    run = run_test(base)
+    return expect([
+        ("F5.3: executable in the working tree, 100644 in the index: syntax fails",
+         run.failed() == {"syntax"} and len(mode_lines(run, "bin/gamma-tool", "100644")) == 1),
+    ], run)
+
+
+def staged_mode_change_counts():
+    base = make_root(BASIC)
+    git(base, "update-index", "--chmod=-x", "bin/aa-test")  # staged, not committed
+    staged_off = run_test(base)
+    problem, detail = expect([("edge: a staged mode change to 100644 (not committed) fails syntax",
+                               "syntax" in (staged_off.failed() or set())
+                               and len(mode_lines(staged_off, "bin/aa-test", "100644")) == 1)], staged_off)
+    if problem:
+        return problem, detail
+    git(base, "commit", "-q", "-m", "off")
+    git(base, "update-index", "--chmod=+x", "bin/aa-test")  # committed at 100644, staged back to 100755
+    staged_on = run_test(base)
+    return expect([("edge: committed at 100644 but staged at 100755 passes", staged_on.failed() == set())], staged_on)
+
+
+def py_test_module_is_judged():
+    base = make_root(BASIC)
+    os.chmod(os.path.join(base, "bin", "bb-test.py"), 0o644)
+    git(base, "update-index", "--chmod=-x", "bin/bb-test.py")
+    run = run_test(base)
+    return expect([("F5.5: a .py test module at 100644 fails syntax",
+                    "syntax" in (run.failed() or set()) and len(mode_lines(run, "bin/bb-test.py", "100644")) == 1)], run)
+
+
+def not_judged_files_pass():
+    base = make_root({**BASIC, "notes.txt": "no shebang here\n", "gone-tool": "#!/usr/bin/env bash\necho gone\n"})
+    git(base, "update-index", "--chmod=-x", "bin/gone-tool")
+    git(base, "commit", "-q", "-m", "gone at 100644")
+    os.remove(os.path.join(base, "bin", "gone-tool"))  # tracked, missing from the working tree
+    put(os.path.join(base, "bin", "loose-tool"), "#!/usr/bin/env bash\necho loose\n", 0o644)  # untracked
+    os.symlink("aa-test", os.path.join(base, "bin", "link-tool"))
+    git(base, "add", "bin/link-tool")
+    git(base, "commit", "-q", "-m", "link")
+    modes = git(base, "ls-files", "-s", "bin/notes.txt", "bin/link-tool")
+    run = run_test(base)
+    return expect([
+        ("fixture: notes.txt at 100644 and link-tool at 120000", "100644" in modes and "120000" in modes),
+        (f"F5.4: no shebang, untracked, missing and link files are not judged (FAILED {run.failed()})",
+         run.failed() == set()),
+    ], run)
+
+
+def nothing_tracked_under_bin_passes():
+    base = make_root(BASIC, git_repo=False)
+    git(base, "init", "-q", "-b", "main")
+    git(base, "add", "README.md")
+    git(base, "commit", "-q", "-m", "readme only")
+    run = run_test(base)
+    return expect([("edge: no files tracked under bin/: syntax passes", run.failed() == set())], run)
+
+
+def skip_line(run):
+    return [l for l in run.block("syntax") if re.search(r"(?i)\bskip", l)]
+
+
+def not_a_work_tree_skips_the_mode_part():
+    base = make_root({**BASIC, "delta-tool": "#!/usr/bin/env bash\necho d\n"}, source=False, git_repo=False)
+    os.chmod(os.path.join(base, "bin", "delta-tool"), 0o644)
+    run = run_test(base)
+    return expect([
+        ("F5.6: an install that is not a git work tree passes syntax", run.failed() == set() and "syntax" in run.steps),
+        (f"F5.6: one visible skip line in the syntax step, got {skip_line(run)}", len(skip_line(run)) == 1),
+    ], run)
+
+
+def install_under_a_git_home_skips_the_mode_part():
+    home = os.path.realpath(tempfile.mkdtemp(prefix="test-test-home-"))
+    areas.append(home)
+    share = os.path.join(home, ".local", "share")
+    os.makedirs(share)
+    base = make_root({**BASIC, "delta-tool": "#!/usr/bin/env bash\necho d\n"}, source=False, git_repo=False, parent=share)
+    git(home, "init", "-q", "-b", "main")
+    git(home, "add", "-A")
+    for name in os.listdir(os.path.join(base, "bin")):
+        git(home, "update-index", "--chmod=-x", os.path.relpath(os.path.join(base, "bin", name), home))
+    git(home, "commit", "-q", "-m", "home")
+    run = run_test(base)
+    return expect([
+        ("F5.6: an install under a home folder that is a git repository (files at 100644 there) passes syntax",
+         run.failed() == set()),
+        (f"F5.6: one visible skip line in the syntax step, got {skip_line(run)}", len(skip_line(run)) == 1),
+    ], run)
+
+
+def no_git_skips_the_mode_part():
+    base = make_root(BASIC)
+    os.chmod(os.path.join(base, "bin", "aa-test"), 0o644)
+    git(base, "update-index", "--chmod=-x", "bin/aa-test")
+    git(base, "commit", "-q", "-m", "off")
+    tools = os.path.realpath(tempfile.mkdtemp(prefix="test-test-path-"))
+    areas.append(tools)
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            src, dst = os.path.join(folder, name), os.path.join(tools, name)
+            if name != "git" and not os.path.lexists(dst) and os.path.isfile(src) and os.access(src, os.X_OK):
+                os.symlink(src, dst)
+    run = run_test(base, env={"PATH": tools})
+    return expect([
+        ("edge: with git not on PATH, the syntax step passes", "syntax" in run.steps and run.failed() is not None and "syntax" not in run.failed()),
+        (f"edge: with git not on PATH, one visible skip line in the syntax step, got {skip_line(run)}", len(skip_line(run)) == 1),
+    ], run)
+
+
+def branch_scripts_are_100755():
+    """F5.8: in the source repository, every tracked file under bin/ whose first line starts with '#!' is 100755."""
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=root, env=GIT_ENV, capture_output=True,
+                             text=True, timeout=30)
+    except OSError:
+        print("skip F5.8: git cannot be run")
+        return None, ""
+    if top.returncode or os.path.realpath(top.stdout.strip()) != root:
+        print("skip F5.8: this tree is not the top of a git work tree (an install)")
+        return None, ""
+    wrong = []
+    for row in git(root, "ls-files", "-s", "--", "bin").splitlines():
+        meta, path = row.split("\t", 1)
+        mode = meta.split()[0]
+        full = os.path.join(root, path)
+        if mode == "120000" or not os.path.isfile(full):
+            continue
+        with open(full, "rb") as handle:
+            if handle.read(2) == b"#!" and mode != "100755":
+                wrong.append(f"{path} {mode}")
+    return (f"shebang files not at 100755 in the index: {wrong}" if wrong else None), ""
+
+
+try:
+    case("F1b.1: each bin/*-test and bin/*-test.py runs once, as its own test step", discovery_runs_each_test_once)
+    case("F1b.1: bin/test names no test file", runner_names_no_test)
+    case("F1b.8: term-check and config-check first, tests sorted by name, syntax and sandbox-untouched last", discovery_order)
+    case("F1b.2: a new failing bin/zz-test fails bin/test with no edit, and removing it restores the result",
+         new_failing_test_needs_no_runner_edit)
+    case("F1b.3: names that only contain -test, folders, files in folders and bin/test itself are not run",
+         names_that_only_contain_test_are_not_run)
+    case("edge: a test name with a space is handled or refused clearly", name_with_spaces_is_handled_or_refused_clearly)
+    case("F1b.4: a .py test's step name is its file name without .py", py_step_name_drops_the_extension)
+    case("F1b.4: x-test and x-test.py both run, under different step names", same_stem_both_run_under_different_names)
+    case("F1b.5: the shebang picks python3 or bash; any other shebang fails its step", interpreter_from_the_shebang)
+    case("F1b.10: without claude-config/ a marked test is skipped with a SKIP line", marker_skips_without_claude_config)
+    case("F1b.10: with claude-config/ a marked test runs", marker_runs_with_claude_config)
+    case("F1b.6: the eight source-only tests carry the marker in their first 10 lines", real_source_only_tests_carry_the_marker)
+    case("F1b.7: an absent install-test gives no step and no failure", absent_install_test_gives_no_step)
+    case("F1b.9: the real bin/ names give today's steps plus the tests this job adds", real_names_give_todays_steps)
+    case("F3.6/F3.7: a hung test step is stopped, named with its limit, and its processes are stopped",
+         hung_test_step_is_stopped)
+    case("F3.6: term-check and config-check have the limit too", hung_term_and_config_check_are_stopped)
+    for value in ("0", "abc", "-3", "2.5"):
+        case(f"F3.8: FACTORY_TEST_STEP_TIMEOUT={value!r} stops bin/test before any step", invalid_limit_stops_before_any_step(value))
+    case("F3.8: the default limit is used when the variable is unset, and the variable sets it for one run",
+         default_limit_when_unset)
+    case("F3.11: a step within the limit has the same output and status as before", step_within_limit_is_unchanged)
+    case("F5.2: syntax passes when every shebang file under bin/ is 100755", all_100755_passes)
+    case("F5.1: a tracked shebang file at 100644 fails syntax with one line per file", wrong_mode_fails_syntax)
+    case("F5.3/edge: the index mode counts, not the working tree's", index_mode_counts_not_the_working_tree)
+    case("edge: a staged mode change counts before it is committed", staged_mode_change_counts)
+    case("F5.5: .py test modules with a shebang are judged", py_test_module_is_judged)
+    case("F5.4: files with no shebang, untracked, missing and link files are not judged", not_judged_files_pass)
+    case("edge: no files tracked under bin/ passes", nothing_tracked_under_bin_passes)
+    case("F5.6: a root that is not a git work tree skips the mode part with one line", not_a_work_tree_skips_the_mode_part)
+    case("F5.6: an install under a home folder that is a git repository skips the mode part",
+         install_under_a_git_home_skips_the_mode_part)
+    case("edge: git not available skips the mode part", no_git_skips_the_mode_part)
+    case("F5.8: on the branch every tracked shebang file under bin/ is 100755", branch_scripts_are_100755)
+finally:
+    for pid in leftover_pids:
+        if alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    for area in areas:
+        shutil.rmtree(area, ignore_errors=True)
+print(f"test-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

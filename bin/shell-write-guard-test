@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test the shell-write guard hook: the foreman's and the dispatcher's Bash calls may not write under the install
 directory's jobs/ folder; everything else is left alone.
 usage: shell-write-guard-test        exit 1 if any case fails

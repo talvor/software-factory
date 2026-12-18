@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test the push guard hook for the pr-shepherd job: read-only CI commands and `gh pr create` pass,
 and pushes to main or master and force pushes stay blocked, also when chained after a CI command.
 usage: push-guard-ci-test.py        exit 1 if any case fails

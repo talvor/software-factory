@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/install, which sets up the install directory ($XDG_DATA_HOME/ai-factory) the factory runs from.
 usage: install-test        exit 1 if any case fails
 

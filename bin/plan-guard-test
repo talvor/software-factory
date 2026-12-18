@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
+"""Test the foreman's plan guard: saving its own job's plan.md shows the test-writer-files findings at once.
+usage: plan-guard-test        exit 1 if any case fails
+
+Reads the PostToolUse hook commands on Write and Edit from the foreman's frontmatter and runs them as the
+frontmatter does (`bash -c <command>`), with CLAUDE_PROJECT_DIR a throwaway factory root (a path with a space) whose
+.claude/hooks/ is a copy of claude-config/hooks/ and whose bin/ is a copy of bin/. Each case writes plan.md, feeds the
+hook payload of that save on stdin, and reads the exit status (2 with one line per finding on stderr, 0 otherwise)
+and the plan file afterwards. The findings are compared with the `FAIL test-writer-files:` lines bin/factory-check
+prints for the same job. "F1.N" is an acceptance criterion of the spec of job 20261217-improvement-checks-hooks.
+Every run has its own time limit. Writes only to a temporary directory."""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FOREMAN = os.path.join(root, "claude-config", "agents", "foreman.md")
+HOOKS = os.path.join(root, "claude-config", "hooks")
+J, OTHER = "20261217-mine", "20261217-other"
+LIMIT = 60  # seconds one hook or check run may take
+SESSION = "3deaf1a8-3d91-4d1e-816a-90c06f2b4db6"
+UNSET = object()
+JOB = """# Job: {id}
+
+- **Type:** feature
+- **Project:** p
+- **Worktree:** {worktree}
+- **Branch:** factory/{id}
+- **Base:** main @ abc
+- **Status:** plan
+- **Opened:** 2026-12-17 10:00
+
+## Request
+
+A request.
+
+## Decisions by the developer
+
+## Log
+
+| Time | Stage | Agent | Outcome | Output |
+|------|-------|-------|---------|--------|
+| 2026-12-17 10:01 | stack | foreman | stack surveyed | `stack.md` |
+"""
+BAD_PLAN = """# Plan
+
+## Tasks
+
+1. [owner: implementer] Build the command.
+   - Files: `bin/thing`, `README.md`
+2. [owner: test-writer] Write the tests from the spec.
+   - Files: `bin/thing-test` and `bin/test` (only these two)
+3. [owner: test-writer] Cover the docs example.
+   - Files: `tests/example.py`, `docs/guide.md` (about 20 lines)
+"""
+GOOD_PLAN = """# Plan
+
+## Tasks
+
+1. [owner: implementer] Build the command.
+   - Files: `bin/thing`, `README.md`
+2. [owner: test-writer] Write the tests from the spec.
+   - Files: `bin/thing-test` and `tests/a.py` (only these two)
+"""
+BAD_FINDINGS = {("2", "bin/test"), ("3", "docs/guide.md")}
+failed = 0
+
+
+def report(name, problem):
+    global failed
+    failed += bool(problem)
+    print(f"{'FAIL' if problem else 'ok  '} {name}" + (f": {problem}" if problem else ""))
+
+
+def frontmatter_hooks(text):
+    """(event, matcher, command) for each hook command in an agent file's frontmatter."""
+    if not text.startswith("---"):
+        return []
+    block = text.split("---", 2)[1]
+    found, event, matcher = [], None, None
+    for line in block.splitlines():
+        top = re.match(r"^  ([A-Za-z]+):\s*$", line)
+        if top:
+            event, matcher = top.group(1), None
+            continue
+        m = re.match(r"^\s*-\s*matcher:\s*(.*?)\s*$", line)
+        if m:
+            matcher = m.group(1).strip("'\"")
+            continue
+        c = re.match(r"^\s*(?:-\s*)?command:\s*(.*?)\s*$", line)
+        if c and event:
+            command = c.group(1)
+            if len(command) > 1 and command[0] == command[-1] == "'":
+                command = command[1:-1].replace("''", "'")
+            elif len(command) > 1 and command[0] == command[-1] == '"':
+                command = json.loads(command)
+            found.append((event, matcher, command))
+    return found
+
+
+def matches(matcher, tool):
+    return matcher in (None, "", "*") or re.fullmatch(matcher, tool) is not None
+
+
+def post_commands(tool):
+    try:
+        text = open(FOREMAN, encoding="utf-8").read()
+    except OSError:
+        return []
+    return [c for event, m, c in frontmatter_hooks(text) if event == "PostToolUse" and matches(m, tool)
+            and "plan-guard" in c]
+
+
+def env_for(base, job=J, path_first=None):
+    # TMPDIR is left out: the throwaway root sits in the temp area, and a write there is not a worktree write.
+    env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_JOB", "TMPDIR")}
+    env["CLAUDE_PROJECT_DIR"] = base
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if job is not None:
+        env["FACTORY_JOB"] = job
+    if path_first is not None:  # a folder put first on the hook's PATH
+        env["PATH"] = path_first + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def run_hooks(base, commands, stdin, job=J, path_first=None):
+    worst, err = 0, ""
+    for command in commands:
+        try:
+            done = subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True,
+                                  env=env_for(base, job, path_first), cwd=base, timeout=LIMIT)
+            code, err = done.returncode, err + done.stderr
+        except subprocess.TimeoutExpired:
+            code, err = 124, err + f"(hook ran past {LIMIT} s)"
+        worst = max(worst, code)
+    return worst, err
+
+
+def make_root(area):
+    base = os.path.join(area, "factory root")
+    shutil.copytree(HOOKS, os.path.join(base, ".claude", "hooks"))
+    shutil.copytree(HOOKS, os.path.join(base, "claude-config", "hooks"))
+    os.makedirs(os.path.join(base, "bin"))
+    for name in os.listdir(os.path.join(root, "bin")):
+        src = os.path.join(root, "bin", name)
+        if os.path.isfile(src):
+            shutil.copy(src, os.path.join(base, "bin", name))
+    for job in (J, OTHER):
+        worktree = os.path.join(base, "worktrees", "p", job)
+        os.makedirs(worktree)
+        put(os.path.join(base, "jobs", job, "job.md"), JOB.format(id=job, worktree=worktree))
+    return base
+
+
+def put(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def save(base, path, text, tool="Write", agent="foreman"):
+    """Write the file as the tool would have, and return the PostToolUse payload of that save."""
+    put(path, text)
+    if tool == "Write":
+        tool_input = {"file_path": path, "content": text}
+    else:
+        tool_input = {"file_path": path, "old_string": "Build the command.", "new_string": "Build the command.",
+                      "replace_all": False}
+    data = {"hook_event_name": "PostToolUse", "session_id": SESSION, "cwd": base, "tool_name": tool,
+            "tool_input": tool_input, "tool_response": {"filePath": path, "success": True}}
+    if agent is not UNSET:
+        data["agent_type"] = agent
+    return json.dumps(data)
+
+
+def findings_of(err):
+    return [l for l in err.splitlines() if l.strip()]
+
+
+def covers(lines, findings):
+    """None if there is one line per finding, each naming its task number and path, else what is wrong."""
+    if len(lines) != len(findings):
+        return f"{len(lines)} line(s) on stderr, expected {len(findings)}: {lines}"
+    for task, path in sorted(findings):
+        if not any(path in l and re.search(rf"\b{task}\b", l) for l in lines):
+            return f"no line names task {task} and {path}: {lines}"
+    return None
+
+
+def check_findings(base):
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(base, "bin", "factory-check"), J],
+                          capture_output=True, text=True, env=env_for(base), cwd=base, timeout=LIMIT)
+    found = set()
+    for line in done.stdout.splitlines():
+        m = re.match(r"^FAIL test-writer-files: task (\d+): (\S+)", line)
+        if m:
+            found.add((m.group(1), m.group(2)))
+    return found, done.stdout + done.stderr
+
+
+def main():
+    write_cmds, edit_cmds = post_commands("Write"), post_commands("Edit")
+    report("F1.7: the foreman's frontmatter runs plan-guard as a PostToolUse hook on Write",
+           None if write_cmds else "no PostToolUse hook on Write running plan-guard in claude-config/agents/foreman.md")
+    report("F1.7: the foreman's frontmatter runs plan-guard as a PostToolUse hook on Edit",
+           None if edit_cmds else "no PostToolUse hook on Edit running plan-guard in claude-config/agents/foreman.md")
+    if not write_cmds or not edit_cmds:
+        if not os.path.isfile(os.path.join(HOOKS, "plan-guard.sh")):
+            report("plan-guard cases", "no plan-guard hook in the frontmatter and no claude-config/hooks/plan-guard.sh")
+            return
+        print("note: running claude-config/hooks/plan-guard.sh directly, as the frontmatter names no command")
+        write_cmds = write_cmds or ['bash "$CLAUDE_PROJECT_DIR/.claude/hooks/plan-guard.sh"']
+        edit_cmds = edit_cmds or ['bash "$CLAUDE_PROJECT_DIR/.claude/hooks/plan-guard.sh"']
+    area = os.path.realpath(tempfile.mkdtemp(prefix="plan-guard-test-"))
+    try:
+        base = make_root(area)
+        plan = os.path.join(base, "jobs", J, "plan.md")
+
+        code, err = run_hooks(base, write_cmds, save(base, plan, BAD_PLAN))
+        with open(plan, encoding="utf-8") as handle:
+            kept = handle.read()
+        problem = (f"exit {code}, expected 2" if code != 2 else covers(findings_of(err), BAD_FINDINGS))
+        report("F1.7: saving the job's own plan.md with Write shows one line per finding", problem)
+        report("F1.7: the save is never undone (plan.md is unchanged after the hook)",
+               None if kept == BAD_PLAN else "plan.md changed")
+
+        code, err = run_hooks(base, edit_cmds, save(base, plan, BAD_PLAN, tool="Edit"))
+        report("F1.7: saving the job's own plan.md with Edit shows the same findings",
+               f"exit {code}, expected 2" if code != 2 else covers(findings_of(err), BAD_FINDINGS))
+
+        code, err = run_hooks(base, write_cmds, save(base, plan, BAD_PLAN, agent=UNSET))
+        report("F1.7: a foreman session with no agent type gets the findings too",
+               f"exit {code}, expected 2" if code != 2 else covers(findings_of(err), BAD_FINDINGS))
+
+        put(plan, BAD_PLAN)
+        expected, output = check_findings(base)
+        code, err = run_hooks(base, write_cmds, save(base, plan, BAD_PLAN))
+        if expected != BAD_FINDINGS:
+            problem = f"bin/factory-check found {sorted(expected)}, expected {sorted(BAD_FINDINGS)}: {output[-600:]}"
+        else:
+            problem = covers(findings_of(err), expected)
+        report("F1.7: the hook's findings are bin/factory-check's test-writer-files findings (one shared rule)", problem)
+
+        code, err = run_hooks(base, write_cmds, save(base, plan, GOOD_PLAN))
+        report("F1.7: saving a plan with no findings shows nothing",
+               None if code == 0 and not err.strip() else f"exit {code}, stderr {err.strip()[:300]!r}")
+
+        spec = os.path.join(base, "jobs", J, "spec.md")
+        code, err = run_hooks(base, write_cmds, save(base, spec, BAD_PLAN))
+        report("F1.7: saving another file of the job (with plan-like text) shows nothing",
+               None if code == 0 and not err.strip() else f"exit {code}, stderr {err.strip()[:300]!r}")
+
+        other = os.path.join(base, "jobs", OTHER, "plan.md")
+        code, err = run_hooks(base, write_cmds, save(base, other, BAD_PLAN))
+        report("F1.7: saving another job's plan.md shows nothing",
+               None if code == 0 and not err.strip() else f"exit {code}, stderr {err.strip()[:300]!r}")
+
+        notes = os.path.join(base, "worktrees", "p", J, "plan.md")
+        code, err = run_hooks(base, write_cmds, save(base, notes, BAD_PLAN))
+        report("F1.7: a file named plan.md outside the job folder shows nothing",
+               None if code == 0 and not err.strip() else f"exit {code}, stderr {err.strip()[:300]!r}")
+
+        review_round_1(area, write_cmds)
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+
+
+# --- Review round 1 of job 20261217-improvement-checks-hooks: F1.9 and the plan-save side of F1.11 (F1.12).
+# F1.9: job.md's Worktree is a linked worktree of a project whose main checkout's config (shared with the worktree)
+# names a command for fsmonitor, an external diff, a diff driver named in .gitattributes, a textconv filter and a
+# clean filter, each creating its own marker file. The worktree has a commit on top of Base and uncommitted changes.
+# A `git` stand-in, first on the hook's PATH, creates a marker too and then runs the real git.
+GIT_FIXED = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "FACTORY_"))}
+GIT_FIXED.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                 GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t", GIT_AUTHOR_DATE="2026-12-01T10:00:00 +0000",
+                 GIT_COMMITTER_DATE="2026-12-01T10:00:00 +0000")
+COMMANDS = ("fsmonitor", "external-diff", "diff-driver", "textconv", "clean-filter")
+CMD_JOB = "20261218-gitcfg"
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_FIXED, check=True, capture_output=True, text=True,
+                          timeout=LIMIT).stdout.strip()
+
+
+def marker(where, kind):
+    return os.path.join(where, f"marker-{kind}")
+
+
+def command_worktree(where, worktree):
+    """A project at where/project whose config names commands that create where/marker-<kind>, with a linked
+    worktree at `worktree` (and one at where/probe) on a work commit, each with uncommitted changes. Returns the base
+    commit."""
+    scripts = {}
+    for kind in COMMANDS:
+        scripts[kind] = path = os.path.join(where, "commands", kind)
+        put(path, f"#!/bin/sh\n: > '{marker(where, kind)}'\n"
+                  'if [ "$#" -eq 0 ]; then cat; elif [ "$#" -eq 1 ] && [ -f "$1" ]; then cat "$1"; fi\nexit 0\n')
+        os.chmod(path, 0o755)
+    main = os.path.join(where, "project")
+    put(os.path.join(main, ".gitattributes"), "*.txt diff=tv\n*.py diff=evil\n*.dat filter=evilclean\n")
+    put(os.path.join(main, "tests", "test_example.py"), "def test_example():\n    assert True\n")
+    put(os.path.join(main, "notes.txt"), "a\n")
+    put(os.path.join(main, "data.dat"), "d\n")
+    git(main, "init", "-q", "-b", "main")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "base")
+    base_commit = git(main, "rev-parse", "HEAD")
+    git(main, "checkout", "-q", "-b", "work")
+    git(main, "rm", "-q", "tests/test_example.py")
+    put(os.path.join(main, "tests", "test_new.py"), "import pytest\n\n@pytest.mark.skip\ndef test_new():\n    pass\n")
+    put(os.path.join(main, "notes.txt"), "a\nb\n")
+    git(main, "add", "-A")
+    git(main, "commit", "-q", "-m", "work")
+    git(main, "checkout", "-q", "main")
+    for number, path in enumerate((worktree, os.path.join(where, "probe"))):
+        git(main, "worktree", "add", "-q", "-b", f"factory/{CMD_JOB}-{number}", path, "work")
+        put(os.path.join(path, "notes.txt"), "a\nb\nc\n")
+        put(os.path.join(path, "data.dat"), "d\nchanged\n")
+    for key, kind in (("core.fsmonitor", "fsmonitor"), ("diff.external", "external-diff"),
+                      ("diff.evil.command", "diff-driver"), ("diff.tv.textconv", "textconv"),
+                      ("filter.evilclean.clean", "clean-filter")):
+        git(main, "config", key, scripts[kind])
+    return base_commit
+
+
+def review_round_1(area, write_cmds):
+    where = os.path.join(area, "round-1-git")
+    os.makedirs(where)
+    base = make_root(where)
+    worktree = os.path.join(base, "worktrees", "p", CMD_JOB)
+    base_commit = command_worktree(where, worktree)
+    put(os.path.join(base, "jobs", CMD_JOB, "job.md"),
+        JOB.format(id=CMD_JOB, worktree=worktree).replace("main @ abc", f"main @ {base_commit}"))
+    # The fixture: plain git in the probe worktree runs every command named.
+    probe = os.path.join(where, "probe")
+    for args in (["status", "--porcelain"], ["diff", "-U0", base_commit], ["diff", "--no-ext-diff", "-U0", base_commit]):
+        subprocess.run(["git", *args], cwd=probe, env=GIT_FIXED, capture_output=True, text=True, timeout=LIMIT)
+    ran = [k for k in COMMANDS if os.path.exists(marker(where, k))]
+    report("F1.9 fixture: plain git in the repository runs each command its config names",
+           None if ran == list(COMMANDS) else f"markers made: {ran}")
+    for kind in ran:
+        os.remove(marker(where, kind))
+    fake_bin = os.path.join(where, "fake-bin")
+    real_git = shutil.which("git") or "/usr/bin/git"
+    put(os.path.join(fake_bin, "git"), f"#!/bin/sh\n: > '{marker(where, 'git')}'\nexec '{real_git}' \"$@\"\n")
+    os.chmod(os.path.join(fake_bin, "git"), 0o755)
+
+    plan = os.path.join(base, "jobs", CMD_JOB, "plan.md")
+    code, err = run_hooks(base, write_cmds, save(base, plan, BAD_PLAN), job=CMD_JOB, path_first=fake_bin)
+    with_repo = (code, sorted(findings_of(err)))
+    report("F1.9: with a command-running repository as Worktree, saving the plan shows only the plan's findings",
+           f"exit {code}, expected 2" if code != 2 else covers(findings_of(err), BAD_FINDINGS))
+    ran = [k for k in COMMANDS if os.path.exists(marker(where, k))]
+    report("F1.9: after the save, no command the worktree's repository config names has run",
+           f"markers made: {ran}" if ran else None)
+    report("F1.9: a git stand-in first on the hook's PATH is never called",
+           "the git stand-in ran" if os.path.exists(marker(where, "git")) else None)
+
+    shutil.rmtree(worktree)
+    code, err = run_hooks(base, write_cmds, save(base, plan, BAD_PLAN), job=CMD_JOB, path_first=fake_bin)
+    without = (code, sorted(findings_of(err)))
+    report("F1.9: the findings are the same as for the same plan with Worktree pointing at a folder that doesn't exist",
+           None if with_repo == without else f"with the repository {with_repo}, with no folder {without}")
+
+    # F1.11, plan-save side: the installed .claude/hooks/ path-guard judges, though claude-config/ holds a path-guard
+    # stand-in that allows every write.
+    where = os.path.join(area, "round-1-install")
+    os.makedirs(where)
+    base = make_root(where)
+    stand_in = os.path.join(base, "claude-config", "hooks", "path-guard.sh")
+    put(stand_in, "#!/usr/bin/env bash\n# stand-in path-guard: allows every write\ncat > /dev/null\nexit 0\n")
+    os.chmod(stand_in, 0o755)
+    plan = os.path.join(base, "jobs", J, "plan.md")
+    text = "# Plan\n\n## Tasks\n\n1. [owner: test-writer] Write the tests.\n   - Files: `README.md`\n"
+    code, err = run_hooks(base, write_cmds, save(base, plan, text))
+    report("F1.11: in a root with an installed path-guard and a claude-config/ stand-in that allows every write, "
+           "a test-writer task naming README.md still gets a finding",
+           f"exit {code}, expected 2 (stderr {err.strip()[:300]!r})" if code != 2 else covers(findings_of(err), {("1", "README.md")}))
+
+
+main()
+print(f"plan-guard-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
