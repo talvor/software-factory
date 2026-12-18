@@ -6,16 +6,22 @@ usage: factory-check <job-id>          exit 1 if any check FAILs
 Prints one `LEVEL check: detail` line per finding (FAIL, WARN or INFO), then `RESULT: OK` or `RESULT: FAILED`.
 pr-title: WARN lines for a finished feature or bug job whose ci.md (unless it starts `NO PR`) has no `Title:` line,
 or a title over 65 characters, holding an http:// or https:// URL, or equal to the job's Request. WARN only.
+known-failures: in the same scope as the ci-record check (a finished feature or bug job on a factory version with
+pr-shepherd), one WARN when stack.md's Known environment failures field names test or check steps (its backticked
+names, else its text) and ci.md's first line is not exactly `CI: GREEN` (or there is no ci.md). WARN only.
 test-writer-files: for a feature job with a plan.md, at any status, one FAIL per backticked path on a
 `[owner: test-writer]` task's Files line that path-guard.sh's tests mode would refuse as a write in the job's
 worktree (the hook itself judges: the installed .claude/hooks/ copy, else claude-config/hooks/), and a WARN for such
 a task whose Files line names no backticked path. The worktree's path is only the text each path is judged at.
 `--plan` runs this check alone, for plan-guard.sh.
+observations: for any job type and status, when jobs/<job-id>/observations.md exists, one FAIL per problem that
+this root's `bin/assess check-observations <job-id>` reports (a line open-suggestions would drop or misread), or one
+FAIL when that command can't run or doesn't finish. A missing or empty file gives no line. Not run with `--plan`.
 git in the job's worktree runs with the repository config that can run a command switched off: fsmonitor, hooks,
 external diffs and diff drivers, textconv, clean and process filters, and submodule recursion.
 Events: the job's rows in metrics/events.jsonl, counted per event and agent; the guard blocks (PathGuardBlock,
 PushGuardBlock, MessageGuardBlock) are WARN, other events INFO."""
-import datetime, json, os, re, subprocess, sys
+import datetime, json, os, re, subprocess, sys, unicodedata
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 EXPECTED = {
@@ -278,6 +284,26 @@ for name in ["stack.md", *EXPECTED[kind]]:
 
 check_plan()
 
+# observations: this root's bin/assess judges jobs/<job-id>/observations.md (the rules live only there, beside the
+# reader they guard) and each problem it finds is one FAIL here. No file gives no line. Its last line, `Checked ...`,
+# shows it finished: a helper that is missing, crashes or refuses gives one FAIL, never a silent pass.
+if os.path.lexists(os.path.join(job_dir, "observations.md")):
+    try:
+        obs_run = subprocess.run([sys.executable, "-I", "-B", os.path.join(root, "bin", "assess"), "check-observations",
+                                  job_id], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        obs_lines, obs_code, obs_said = obs_run.stdout.splitlines(), obs_run.returncode, obs_run.stderr.strip().splitlines()
+    except OSError as error:
+        obs_lines, obs_code, obs_said = [], None, [error.strerror or type(error).__name__]
+    obs_prefix = f"FAIL {job_id} "
+    obs_problems = [line[len(obs_prefix):] for line in obs_lines[:-1] if line.startswith(obs_prefix)]
+    if obs_code in (0, 1) and obs_lines and obs_lines[-1].startswith("Checked ") and (obs_code == 1) == bool(obs_problems):
+        for problem in obs_problems:
+            report("FAIL", "observations", problem)
+    else:
+        report("FAIL", "observations", "cannot check: bin/assess check-observations "
+               + (f"exited {obs_code}" if obs_code is not None else "could not run")
+               + (f" ({obs_said[0][:200]})" if obs_said else ""))
+
 base = field("Base").split("@")[-1].strip()
 cleaned = status in ("merged", "done") and any(row[1].lower() == "cleanup" for row in rows)
 safe = no_command_config(worktree) if os.path.isdir(worktree) else None
@@ -357,6 +383,45 @@ def pr_title_warnings(ci, request):
     if request is not None and normal(title) == normal(request):
         report("WARN", "pr-title", "title is the job's request")
 
+# known-failures: stack.md's Known environment failures field names the test or check steps left to CI. When CI did
+# not go green (ci.md's first line is not exactly `CI: GREEN`, or there is no ci.md) those steps ran nowhere, so one
+# WARN names them, in the ci-record check's scope. A field is a label line (any letter case, bold or not, bulleted or
+# not, outside a fence) plus the indented lines under it, up to a blank line or the next line at column 0.
+KNOWN_FAILURES = re.compile(r"(?:[-*+]\s+)?\**known environment failures\**\s*:\s*\**\s*(.*)$", re.I)
+NO_STEPS = re.compile(r"[\s*`_]*none\b", re.I)
+
+def known_failure_names(stack_text):
+    """The test or check steps that stack.md's Known environment failures fields name: each distinct backticked name,
+    in order of first appearance, or, when they have none, the fields' text cut to 100 characters. [] when there is
+    no such field, or each one is empty or starts with 'none'."""
+    fields, current, fenced = [], None, None
+    for line in stack_text.splitlines():
+        stripped = line.lstrip()
+        fence = re.match(r"```|~~~", stripped)
+        if fenced:
+            if fence and fence.group() == fenced:
+                fenced = None
+            continue
+        if fence:
+            fenced, current = fence.group(), None
+            continue
+        label = KNOWN_FAILURES.match(stripped)
+        if label:
+            current = [label.group(1).strip()]
+            fields.append(current)
+        elif current is not None and stripped and line[0].isspace():
+            current.append(stripped)
+        else:
+            current = None
+    texts = [text for text in (" ".join(part for part in parts if part) for parts in fields)
+             if text and not NO_STEPS.match(text)]
+    names = list(dict.fromkeys(name for text in texts for name in re.findall(r"`([^`\n]+)`", text)))
+    return names or ([" ".join(texts)[:100]] if texts else [])
+
+def printable(text):
+    """text with each control, format (Cf) or line-separator character shown as '?', so a file can't forge a line."""
+    return "".join("?" if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp") else ch for ch in text)
+
 if kind in ("feature", "bug") and finished:
     version = field("Factory version")
     shepherd = shepherd_at(version)
@@ -372,6 +437,16 @@ if kind in ("feature", "bug") and finished:
             first = ci.split("\n", 1)[0]
             if not first.startswith(VERDICTS):
                 report("WARN", "ci-record", f"ci.md first line '{first}' is not a verdict")
+        try:
+            stack_text = open(os.path.join(job_dir, "stack.md"), encoding="utf-8", errors="replace").read()
+        except OSError:
+            stack_text = ""
+        steps = known_failure_names(stack_text)
+        ci_first = ci.split("\n", 1)[0]
+        if steps and not (ci and ci_first.rstrip(" \r") == "CI: GREEN"):  # a byte-order mark is not green
+            said = f"ci.md's first line is '{printable(ci_first)}', not 'CI: GREEN'" if ci else "ci.md is missing"
+            report("WARN", "known-failures", f"{said}, so CI did not show these known-failure test or check steps "
+                   "passing: " + ", ".join(f"`{printable(step)[:100]}`" for step in steps))
         if "pr-shepherd:" not in log:
             report("WARN", "ci-record", "the Log has no 'pr-shepherd:' line")
         if not re.search(r"^Title:", shepherd, re.M):

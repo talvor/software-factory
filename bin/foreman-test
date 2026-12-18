@@ -3,10 +3,12 @@
 """Test bin/foreman-state, bin/start-foreman and the factory settings' Notification hook.
 usage: foreman-test        exit 1 if any case fails
 
-Runs copies of the scripts in a throwaway factory root, with stubs first on PATH: `notify-send` records each
-notification, `claude` records its working folder, arguments and FACTORY_* environment, and `tmux` keeps a
-made-up server's windows in a JSON file (and runs a new window's command at once, so the stub claude records
-it). No real tmux session, notification or Claude session is touched. Writes only to a temporary directory."""
+Runs copies of the scripts (bin/notify included) in a throwaway factory root, with stubs first on PATH:
+`notify-send` records each notification, `osascript` records its arguments, `claude` records its working folder,
+arguments and FACTORY_* environment, and `tmux` keeps a made-up server's windows in a JSON file (and runs a new
+window's command at once, so the stub claude records it). The rest of PATH is a hand-picked list of tools (TOOLS)
+that holds no tmux, notify-send, osascript, claude or notify, so no real one is ever found. No real tmux session,
+notification or Claude session is touched. Writes only to a temporary directory."""
 import json, os, re, shutil, subprocess, sys, tempfile, traceback
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -20,6 +22,36 @@ NESTING = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CL
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 NOTIFY = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FOREMAN_TEST/notifications\"\n"
+# Records its arguments as one JSON line in $FOREMAN_TEST/<its folder>-<its name>.calls; used for osascript
+# (stubs-osascript), for a `notify` elsewhere on PATH that must never run (stubs-notify) and for a stand-in
+# bin/notify (bin-notify).
+ARGV_RECORDER = """#!/usr/bin/env python3
+import json, os, sys
+name = os.path.basename(os.path.dirname(os.path.abspath(sys.argv[0]))) + "-" + os.path.basename(sys.argv[0])
+with open(os.path.join(os.environ["FOREMAN_TEST"], name + ".calls"), "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+# The only programs on PATH besides the stubs: what the scripts need, so a real tmux, notify-send, osascript,
+# claude or notify is never found.
+TOOLS = ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
+         "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep")
+_tools = []
+
+
+def tools_dir():
+    """One shared folder of links to TOOLS as found on the caller's PATH."""
+    if _tools:
+        return _tools[0]
+    where = os.path.join(base, "_tools")
+    os.makedirs(where)
+    for tool in TOOLS:
+        found = shutil.which(tool)
+        if found:
+            os.symlink(found, os.path.join(where, tool))
+    _tools.append(where)
+    return where
+
+
 CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 out = os.environ["FOREMAN_TEST"]
@@ -170,7 +202,8 @@ class Factory:
         self.out = os.path.join(base, "out")
         os.makedirs(self.out)
         os.makedirs(os.path.join(self.root, "bin"))
-        for script in ("foreman-state", "start-foreman", "close-foreman", "foreman-title", "foreman-window-format"):
+        for script in ("foreman-state", "start-foreman", "close-foreman", "foreman-title", "foreman-window-format",
+                       "notify"):
             if os.path.exists(os.path.join(root, "bin", script)):
                 shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
         self.project = os.path.join(base, "project")
@@ -178,19 +211,15 @@ class Factory:
         write(os.path.join(self.root, "jobs", JOB, "job.md"), job_md("feature", self.project))
         write(os.path.join(self.root, "jobs", IMPROVE, "job.md"), job_md("improve", None))
         bins = os.path.join(base, "stubs")
-        sources = {"claude": CLAUDE, "tmux": TMUX, "notify-send": NOTIFY}
+        sources = {"claude": CLAUDE, "tmux": TMUX, "notify-send": NOTIFY, "osascript": ARGV_RECORDER,
+                   "notify": ARGV_RECORDER}
         for name in stubs:
             write(os.path.join(bins, name), sources[name], 0o755)
         os.makedirs(bins, exist_ok=True)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
-        # A PATH of the stubs plus only what the scripts need, so a real tmux or notify-send is never found.
+        # A PATH of the stubs plus TOOLS only, so a real tmux, notify-send, osascript, claude or notify is never found.
         tools = os.path.join(base, "tools")
-        os.makedirs(tools)
-        for tool in ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
-                     "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep"):
-            found = shutil.which(tool)
-            if found:
-                os.symlink(found, os.path.join(tools, tool))
+        os.symlink(tools_dir(), tools)
         self.env.update(PATH=bins + os.pathsep + tools, FOREMAN_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
                         FACTORY_PROJECT="/stale/project", FACTORY_JOB="stale-job")
         # As if the tmux server (or this script) was started from inside a Claude Code session.
@@ -209,6 +238,13 @@ class Factory:
     def notifications(self):
         try:
             return open(os.path.join(self.out, "notifications")).read().splitlines()
+        except OSError:
+            return []
+
+    def calls(self, name):
+        """The argument lists an ARGV_RECORDER named name ('stubs-osascript', 'stubs-notify', 'bin-notify') got."""
+        try:
+            return [json.loads(l) for l in open(os.path.join(self.out, name + ".calls")) if l.strip()]
         except OSError:
             return []
 
@@ -299,6 +335,93 @@ def test_foreman_state_without_notify(base):
     done = f.run("foreman-state", JOB, "waiting=review/03-gate.html")
     report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == "review/03-gate.html",
            "with no notify-send the state is still written", f"exit {done.returncode}: {done.stderr}")
+
+
+# bin/notify through foreman-state (spec of job 20261218-notify-sandbox-checks; "N" in a name is its acceptance
+# criterion N).
+PAGE = "review/03-gate.html"
+WAITING = f"{JOB}: waiting on {PAGE}"
+
+
+def one_line_naming(text, page):
+    lines = [l for l in text.splitlines() if l.strip()]
+    return len(lines) == 1 and page in lines[0]
+
+
+def test_notify_osascript(base):
+    """25: the requested case: a stub osascript and no notify-send on PATH."""
+    f = Factory(base, stubs=("claude", "tmux", "osascript"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+           "25: with only osascript on PATH, foreman-state exits 0 and writes foreman.state",
+           f"exit {done.returncode}: {done.stderr}")
+    calls = f.calls("stubs-osascript")
+    report(len(calls) == 1 and WAITING in calls[0],
+           "25: with only osascript on PATH, a new waiting page makes osascript receive '<job-id>: waiting on <page>'",
+           str(calls))
+
+
+def test_notify_none(base):
+    """26: no notifier, a missing bin/notify, or one that cannot run: the state is written and one stderr line says
+    the notification for the page was not sent."""
+    f = Factory(os.path.join(base, "none"), stubs=("claude", "tmux"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+           "26: with neither notifier, foreman-state exits 0 and writes foreman.state", f"exit {done.returncode}")
+    report(one_line_naming(done.stderr, PAGE),
+           "26: with neither notifier, foreman-state writes one stderr line naming the page that was not notified",
+           repr(done.stderr))
+    def make_dir(path):
+        os.remove(path)
+        os.makedirs(path)
+
+    for i, (label, spoil) in enumerate((("missing", os.remove), ("a directory, so it cannot run", make_dir))):
+        f = Factory(os.path.join(base, f"spoilt{i}"), stubs=("claude", "tmux", "notify-send", "notify"))
+        helper = os.path.join(f.root, "bin", "notify")
+        if not os.path.exists(helper):
+            report(False, f"26: bin/notify {label}: set up", "no bin/notify in this tree to copy")
+            continue
+        spoil(helper)
+        done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+        report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+               f"26: with the factory root's bin/notify {label}, foreman-state exits 0 and writes foreman.state",
+               f"exit {done.returncode}: {done.stderr}")
+        report(one_line_naming(done.stderr, PAGE),
+               f"26: with bin/notify {label}, one stderr line names the page that was not notified", repr(done.stderr))
+        report(f.calls("stubs-notify") == [] and f.notifications() == [],
+               f"24/26: with bin/notify {label}, no notify found elsewhere on PATH is run and nothing is sent",
+               f"{f.calls('stubs-notify')} {f.notifications()}")
+
+
+def test_notify_own_root(base):
+    """24: the notification goes through the bin/notify of foreman-state's own factory root."""
+    f = Factory(os.path.join(base, "decoy"), stubs=("claude", "tmux", "notify-send", "notify"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and f.notifications() == [WAITING],
+           "24: a new waiting page sends '<job-id>: waiting on <page>' (through bin/notify, to notify-send)",
+           f"{done.stderr} {f.notifications()}")
+    report(f.calls("stubs-notify") == [], "24: a notify found elsewhere on PATH is never run",
+           str(f.calls("stubs-notify")))
+
+    f = Factory(os.path.join(base, "stand-in"), stubs=("claude", "tmux", "notify-send", "notify"))
+    write(os.path.join(f.root, "bin", "notify"), ARGV_RECORDER, 0o755)
+    done = f.run("foreman-state", JOB, "stage=build")
+    report(done.returncode == 0 and f.calls("bin-notify") == [], "24: a stage change sends nothing through bin/notify",
+           str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(f.calls("bin-notify") == [[WAITING]],
+           "24: a new waiting page runs the factory root's own bin/notify with '<job-id>: waiting on <page>'",
+           str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(len(f.calls("bin-notify")) == 1, "24: the same page again sends nothing", str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, "waiting=")
+    report(len(f.calls("bin-notify")) == 1, "24: clearing the page sends nothing", str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, "waiting=review/04-question.html")
+    report(f.calls("bin-notify") == [[WAITING], [f"{JOB}: waiting on review/04-question.html"]],
+           "24: a different page sends again", str(f.calls("bin-notify")))
+    report(f.notifications() == [] and f.calls("stubs-notify") == [],
+           "24: notify-send is reached only through bin/notify, and no notify elsewhere on PATH is run",
+           f"{f.notifications()} {f.calls('stubs-notify')}")
 
 
 def test_start(base):
@@ -942,19 +1065,75 @@ def test_notification_hook():
     command = entries[0]["hooks"][0]["command"]
     base = tempfile.mkdtemp(prefix="foreman-test-hook-")
     try:
-        write(os.path.join(base, "stubs", "notify-send"), NOTIFY, 0o755)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FACTORY_")}
-        env.update(PATH=os.path.join(base, "stubs") + os.pathsep + env.get("PATH", ""), FOREMAN_TEST=base)
+        # 27: the hook runs the bin/notify of the install directory the session runs from (CLAUDE_PROJECT_DIR).
+        # inst is a stand-in install directory holding this tree's bin/notify.
+        inst = os.path.join(base, "install")
+        os.makedirs(os.path.join(inst, "bin"))
+        if os.path.exists(os.path.join(root, "bin", "notify")):
+            shutil.copy(os.path.join(root, "bin", "notify"), os.path.join(inst, "bin", "notify"))
+        stubs = os.path.join(base, "stubs")
+        write(os.path.join(stubs, "notify-send"), NOTIFY, 0o755)
+        write(os.path.join(stubs, "notify"), ARGV_RECORDER, 0o755)  # a notify elsewhere on PATH: never to be run
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "CLAUDE_PROJECT_DIR"))}
+        env.update(PATH=stubs + os.pathsep + tools_dir(), FOREMAN_TEST=base, CLAUDE_PROJECT_DIR=inst)
         payload = json.dumps({"hook_event_name": "Notification", "notification_type": "permission_prompt"})
-        for job, want in [(JOB, f"{JOB}: approval needed in window"), (None, "dispatcher: approval needed in window")]:
-            run_env = dict(env, **({"FACTORY_JOB": job} if job else {}))
-            subprocess.run(["bash", "-c", command], input=payload, env=run_env, capture_output=True, text=True)
-            got = open(os.path.join(base, "notifications")).read().splitlines()[-1]
-            report(got == want, f"the Notification hook sends '{want}'", got)
-        os.remove(os.path.join(base, "stubs", "notify-send"))
-        done = subprocess.run([shutil.which("bash"), "-c", command], input=payload, env=dict(env, PATH="/nonexistent"),
-                              capture_output=True, text=True)
-        report(done.returncode == 0, "with no notify-send the hook still exits 0", f"exit {done.returncode}")
+
+        def hook(run_env):
+            return subprocess.run([shutil.which("bash") or "/bin/bash", "-c", command], input=payload, env=run_env,
+                                  capture_output=True, text=True, timeout=60)
+
+        def last_notification():
+            try:
+                return (open(os.path.join(base, "notifications")).read().splitlines() or [None])[-1]
+            except OSError:
+                return None
+
+        def recorded(name):
+            try:
+                return [json.loads(l) for l in open(os.path.join(base, name + ".calls")) if l.strip()]
+            except OSError:
+                return []
+
+        for label, job, want in [(JOB, JOB, f"{JOB}: approval needed in window"),
+                                 ("unset", None, "dispatcher: approval needed in window"),
+                                 ("empty", "", "dispatcher: approval needed in window")]:
+            run_env = dict(env, **({"FACTORY_JOB": job} if job is not None else {}))
+            done = hook(run_env)
+            got = last_notification()
+            report(got == want and done.returncode == 0,
+                   f"27: the Notification hook sends '{want}' (FACTORY_JOB {label})", f"{got!r} exit {done.returncode}")
+            if os.path.exists(os.path.join(base, "notifications")):
+                os.remove(os.path.join(base, "notifications"))
+        report(recorded("stubs-notify") == [], "27: a notify found elsewhere on PATH is never run by the hook",
+               str(recorded("stubs-notify")))
+
+        # Only a stub osascript on PATH: the text reaches it.
+        osa = os.path.join(base, "osa")
+        write(os.path.join(osa, "osascript"), ARGV_RECORDER, 0o755)
+        done = hook(dict(env, PATH=osa + os.pathsep + tools_dir(), FACTORY_JOB=JOB))
+        calls = recorded("osa-osascript")
+        report(len(calls) == 1 and f"{JOB}: approval needed in window" in calls[0] and done.returncode == 0,
+               "27: with only a stub osascript on PATH, the hook's text reaches osascript", f"{calls} {done.stderr!r}")
+
+        # A stand-in bin/notify in another install directory: the hook runs that one, with the text as its argument.
+        other = os.path.join(base, "other", "bin")
+        write(os.path.join(other, "notify"), ARGV_RECORDER, 0o755)
+        done = hook(dict(env, CLAUDE_PROJECT_DIR=os.path.dirname(other), FACTORY_JOB=JOB))
+        report(recorded("bin-notify") == [[f"{JOB}: approval needed in window"]] and last_notification() is None,
+               "27: the hook runs the bin/notify of the session's install directory (CLAUDE_PROJECT_DIR) with the text",
+               f"{recorded('bin-notify')} {last_notification()!r}")
+
+        # Q8: with no notifier, the hook discards bin/notify's line and still exits 0.
+        done = hook(dict(env, PATH=tools_dir(), FACTORY_JOB=JOB))
+        report(done.returncode == 0 and done.stdout == "" and done.stderr == "",
+               "Q8 / 27: with no notifier on PATH the hook exits 0 and prints nothing",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+        for label, run_env in [("PATH holds nothing", dict(env, PATH="/nonexistent")),
+                               ("CLAUDE_PROJECT_DIR is unset",
+                                {k: v for k, v in env.items() if k != "CLAUDE_PROJECT_DIR"}),
+                               ("the helper is missing", dict(env, CLAUDE_PROJECT_DIR=os.path.join(base, "empty")))]:
+            done = hook(run_env)
+            report(done.returncode == 0, f"27: the hook still exits 0 when {label}", f"exit {done.returncode}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -962,7 +1141,8 @@ def test_notification_hook():
 base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
-                       ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
+                       ("notify-osascript", test_notify_osascript), ("notify-none", test_notify_none),
+                       ("notify-own-root", test_notify_own_root), ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
                        ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
                        ("close-unreadable", test_close_unreadable), ("close-exact", test_close_exact_after_change),
                        ("identity", test_identity), ("title", test_title), ("window-format", test_window_format),

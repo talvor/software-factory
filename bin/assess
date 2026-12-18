@@ -14,7 +14,16 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
                                 (job | observation | severity | kind | suggestion, by job id then observation number)
        assess close-suggestion <job-id> <observation-id> "<reason>"
                                 close one of them on the developer's decision; the date and reason are kept
-                                in metrics/suggestion-closures.csv, and a closed item cannot be closed again"""
+                                in metrics/suggestion-closures.csv, and a closed item cannot be closed again
+       assess check-observations [<job-id>]
+                                check jobs/<job-id>/observations.md, or with no job id that of every job folder
+                                (any job type; _template, _intake and plain files skipped), for what
+                                open-suggestions would drop or misread:
+                                a header-like line (`**O<n>`, or `O<n>` after heading marks) that is not
+                                `O<n> (blocking|should-fix|nit)`, a developer-built line with an empty value or a
+                                value other than hook, check or script, and an observation with two developer-built
+                                lines. One `FAIL <job-id> observations.md:<line>: ...` line per problem, then a
+                                `Checked ...` count line; exit 1 if there is any problem. Reads only."""
 import csv, datetime, os, re, sys, unicodedata
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -162,6 +171,113 @@ def marked(job_id):
                           "kind": kind, "suggestion": suggestion or ""})
     return found
 
+# The observations check: the lines of an observations.md that marked() above would drop or misread. It walks the
+# file the way marked() does (same fences, same field lines, same constants), except that it strips one leading
+# byte-order mark and that a header-like line that is not an OBS_HEADER starts its own observation.
+HEADER_LIKE = re.compile(r"(?:\*+|#{1,6}\s+\**)(O\d+)", re.I)  # at column 0: stars, or heading marks then stars
+KINDS = ("hook", "check", "script")
+
+def quoted(text):
+    """text without control, bidi or format (Cf) characters, cut to 100 characters, for quoting a file in output."""
+    return "".join(ch for ch in CONTROL.sub("", text) if unicodedata.category(ch) != "Cf")[:100]
+
+def observation_problems(lines):
+    """[(line number, rule, detail)] for an observations.md's lines, by line number. Rules: header (a header-like line
+    that is not an observation header), empty-value and kind (a developer-built marker line whose value is empty, or
+    is not hook, check or script in any letter case), two-markers (one observation body with more than one marker
+    line; given at the first one's line)."""
+    problems, current, fenced = [], None, None
+
+    def close():
+        if current and len(current["markers"]) > 1:
+            numbers = current["markers"]
+            problems.append((numbers[0], "two-markers", f"{current['id']} has {len(numbers)} developer-built lines: "
+                             + ", ".join(map(str, numbers))))
+
+    for number, line in enumerate(lines, 1):
+        if number == 1 and line.startswith("﻿"):
+            line = line[1:]
+        fence = FENCE.match(line.lstrip())
+        if fenced:
+            if fence and fence.group() == fenced:
+                fenced = None
+            continue
+        if fence:
+            fenced = fence.group()
+            continue
+        structural = bool(line) and not line[0].isspace()
+        if structural and (header := OBS_HEADER.match(line)):
+            close()
+            current = {"id": header.group(1), "markers": []}
+        elif structural and (like := HEADER_LIKE.match(line)):
+            problems.append((number, "header", f"'{quoted(line)}' is not an observation header: "
+                             "want O<n> (blocking|should-fix|nit)"))
+            close()
+            current = {"id": quoted(like.group(1)), "markers": []}
+        elif structural and OBS_END.match(line):
+            close()
+            current = None
+        elif current is not None:
+            field_line = line.lstrip()
+            if field_line != line and not BULLET.match(field_line):
+                continue  # an indented line that is not a nested bullet continues the field above it
+            if marker := MARKER.match(field_line):
+                current["markers"].append(number)
+                value = marker.group(1).replace("`", "").replace("*", "").strip()
+                if not value:
+                    problems.append((number, "empty-value", "developer-built has no value on its line"))
+                elif value.lower() not in KINDS:
+                    problems.append((number, "kind", f"developer-built value '{quoted(value)}' is not hook, check or script"))
+    close()
+    return sorted(problems, key=lambda problem: problem[0])
+
+def read_observations(job_id):
+    """("missing", None), ("unreadable", why) or ("ok", lines) for jobs/<job_id>/observations.md. job_id must be valid."""
+    path = os.path.join(jobs_dir, job_id, "observations.md")
+    if not os.path.lexists(path):
+        return "missing", None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return "ok", f.read().splitlines()
+    except UnicodeDecodeError:
+        return "unreadable", "is not UTF-8"
+    except OSError as error:
+        return "unreadable", f"cannot be read ({error.strerror or type(error).__name__})"
+
+def check_observations(job_id=None):
+    """Print one FAIL line per problem in jobs/<job_id>/observations.md, or with no job_id in that of every job folder
+    (any job type; names starting '_' and plain files are skipped), by job id then line number, then a count line.
+    Reads only. Returns the exit status: 1 with any problem, else 0."""
+    if job_id is None:
+        try:
+            names = os.listdir(jobs_dir)
+        except OSError:  # no jobs folder
+            names = []
+        ids = sorted(name for name in names if re.fullmatch(r"[\w-]+", name) and not name.startswith("_")
+                     and os.path.isdir(os.path.join(jobs_dir, name)))
+    elif re.fullmatch(r"[\w-]+", job_id):
+        ids = [job_id]
+    else:
+        sys.exit("assess: invalid job id")
+    found, files = [], 0
+    for name in ids:
+        state, data = read_observations(name)
+        if state == "missing":
+            continue
+        files += 1
+        if state == "unreadable":
+            found.append((name, 0, f"FAIL {name} observations.md: unreadable: {data}"))
+        else:
+            found += [(name, number, f"FAIL {name} observations.md:{number}: {rule}: {detail}")
+                      for number, rule, detail in observation_problems(data)]
+    if job_id is not None and not files:
+        print(f"Checked 0 observations files: {job_id} has no observations.md")
+        return 0
+    for _, _, line in sorted(found, key=lambda item: item[:2]):
+        print(line)
+    print(f"Checked {files} observations files: {len(found)} problems")
+    return 1 if found else 0
+
 def closures():
     """{(job_id, observation_id): record} from the closure store; the first record for a pair wins."""
     if not os.path.isfile(closures_store):
@@ -221,5 +337,9 @@ elif sys.argv[1:] == ["open-suggestions"]:
     open_suggestions()
 elif len(sys.argv) == 5 and sys.argv[1] == "close-suggestion":
     close_suggestion(*sys.argv[2:])
+elif sys.argv[1:] == ["check-observations"]:
+    sys.exit(check_observations())
+elif len(sys.argv) == 3 and sys.argv[1] == "check-observations":
+    sys.exit(check_observations(sys.argv[2]))
 else:
     sys.exit(__doc__)

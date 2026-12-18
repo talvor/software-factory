@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Send one desktop notification: notify-send if it works, else osascript.
+usage: notify <message>
+
+The message is one argument, not empty or only whitespace, and not starting with '-'. Otherwise one usage line goes
+to stderr and the exit status is 2, before any notifier is looked up.
+Notifiers are found on PATH (a folder, or a file that is not executable, counts as not found) and tried in order:
+notify-send, with the message as its only argument; then osascript, which gets the message as its run handler's
+argument, never as part of the script text, so nothing in the message runs. Each gets 10 seconds: one that runs longer
+is stopped with every process it started, and the next is tried. A notifier's own output is discarded.
+Exit status 0 whether or not a notification was sent. When none was, exactly one stderr line says why, in fixed words
+and exit codes (never the message)."""
+import os, shutil, signal, subprocess, sys
+
+LIMIT = 10  # seconds per notifier; no environment override
+USAGE = "usage: notify <message>   (one argument, not empty, not starting with '-')"
+OSASCRIPT = ["-e", "on run argv", "-e", "display notification (item 1 of argv)", "-e", "end run"]
+
+
+def attempt(cmd):
+    """None when cmd exited 0 within LIMIT seconds, else why not. On a timeout its whole process group is stopped."""
+    try:
+        child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+    except OSError:
+        return "could not run"
+    try:
+        code = child.wait(timeout=LIMIT)
+    except subprocess.TimeoutExpired:
+        try:  # the leader is not reaped yet, so its group id still names only what it started
+            os.killpg(child.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        child.wait()
+        return f"timed out after {LIMIT} s"
+    if code == 0:
+        return None
+    return f"stopped by signal {-code}" if code < 0 else f"exited {code}"
+
+
+def main(argv):
+    if len(argv) != 1 or not argv[0].strip() or argv[0].startswith("-"):
+        print(USAGE, file=sys.stderr)
+        return 2
+    message = argv[0]
+    reasons = []
+    for name, args in (("notify-send", [message]), ("osascript", OSASCRIPT + [message])):
+        path = shutil.which(name)
+        why = "not found" if path is None else attempt([path, *args])
+        if why is None:
+            return 0
+        reasons.append(f"{name}: {why}")
+    print(f"notify: no notification sent ({'; '.join(reasons)})", file=sys.stderr)
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
