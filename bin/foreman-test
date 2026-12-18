@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/foreman-state, bin/start-foreman and the factory settings' Notification hook.
 usage: foreman-test        exit 1 if any case fails
 
-Runs copies of the scripts in a throwaway factory root, with stubs first on PATH: `notify-send` records each
-notification, `claude` records its working folder, arguments and FACTORY_* environment, and `tmux` keeps a
-made-up server's windows in a JSON file (and runs a new window's command at once, so the stub claude records
-it). No real tmux session, notification or Claude session is touched. Writes only to a temporary directory."""
+Runs copies of the scripts (bin/notify included) in a throwaway factory root, with stubs first on PATH:
+`notify-send` records each notification, `osascript` records its arguments, `claude` records its working folder,
+arguments and FACTORY_* environment, and `tmux` keeps a made-up server's windows in a JSON file (and runs a new
+window's command at once, so the stub claude records it). The rest of PATH is a hand-picked list of tools (TOOLS)
+that holds no tmux, notify-send, osascript, claude or notify, so no real one is ever found. No real tmux session,
+notification or Claude session is touched. Writes only to a temporary directory."""
 import json, os, re, shutil, subprocess, sys, tempfile, traceback
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -19,6 +22,36 @@ NESTING = ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CL
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 NOTIFY = "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$FOREMAN_TEST/notifications\"\n"
+# Records its arguments as one JSON line in $FOREMAN_TEST/<its folder>-<its name>.calls; used for osascript
+# (stubs-osascript), for a `notify` elsewhere on PATH that must never run (stubs-notify) and for a stand-in
+# bin/notify (bin-notify).
+ARGV_RECORDER = """#!/usr/bin/env python3
+import json, os, sys
+name = os.path.basename(os.path.dirname(os.path.abspath(sys.argv[0]))) + "-" + os.path.basename(sys.argv[0])
+with open(os.path.join(os.environ["FOREMAN_TEST"], name + ".calls"), "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+"""
+# The only programs on PATH besides the stubs: what the scripts need, so a real tmux, notify-send, osascript,
+# claude or notify is never found.
+TOOLS = ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
+         "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep")
+_tools = []
+
+
+def tools_dir():
+    """One shared folder of links to TOOLS as found on the caller's PATH."""
+    if _tools:
+        return _tools[0]
+    where = os.path.join(base, "_tools")
+    os.makedirs(where)
+    for tool in TOOLS:
+        found = shutil.which(tool)
+        if found:
+            os.symlink(found, os.path.join(where, tool))
+    _tools.append(where)
+    return where
+
+
 CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 out = os.environ["FOREMAN_TEST"]
@@ -26,14 +59,27 @@ n = len([f for f in os.listdir(out) if f.startswith("claude-")])
 env = {k: v for k, v in os.environ.items() if k.startswith(("FACTORY_", "CLAUDE"))}
 json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env}, open(os.path.join(out, f"claude-{n}.json"), "w"))
 """
-# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}.
+# A made-up tmux: state.json holds {"sessions": [names], "windows": [{id, session, name, dead, options}]}, and
+# optionally "global" (the developer's global window-status-format / window-status-current-format; a missing one is
+# tmux's default) and "global_unreadable" (true: reading a global format fails).
 TMUX = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
+DEFAULT_FORMAT = "#I:#W#{?window_flags,#{window_flags}, }"
+FORMATS = ("window-status-format", "window-status-current-format")
+WINDOW_OPTIONS = ("remain-on-exit", "@factory_job", "automatic-rename", "allow-rename") + FORMATS
 out = os.environ["FOREMAN_TEST"]
 path = os.path.join(out, "tmux-state.json")
 state = json.load(open(path)) if os.path.exists(path) else {"sessions": [], "windows": []}
 with open(os.path.join(out, "tmux-calls"), "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
+# A failing tmux: tmux-fail.json maps a command (or "*" for any) to [exit code, stderr].
+fail_path = os.path.join(out, "tmux-fail.json")
+if os.path.exists(fail_path):
+    fails = json.load(open(fail_path))
+    hit = fails.get(sys.argv[1] if len(sys.argv) > 1 else "") or fails.get("*")
+    if hit:
+        sys.stderr.write(hit[1])
+        sys.exit(hit[0])
 args = sys.argv[1:]
 verb, rest = args[0], args[1:]
 VALUED = {"-s", "-n", "-t", "-c", "-F", "-e"}
@@ -52,14 +98,19 @@ def save():
     json.dump(state, open(path, "w"))
 def open_window(session, name, cwd):
     # The window's first command is recorded, not run: start-foreman opens a placeholder, then respawns the window.
-    wid = "@%d" % (len(state["windows"]) + 1)
+    # Like tmux, a window id is never reused, even after its window is closed.
+    used = [int(w["id"][1:]) for w in state["windows"]] + [state.get("last_id", 0)]
+    state["last_id"] = max(used) + 1
+    wid = "@%d" % state["last_id"]
     state["windows"].append({"id": wid, "session": session, "name": name, "dead": 0, "options": {},
                              "first": command})
     save()
     if "-P" in opts:
         print(wid)
 if verb == "has-session":
-    sys.exit(0 if session_of(opts["-t"]) in state["sessions"] else 1)
+    if session_of(opts["-t"]) not in state["sessions"]:
+        sys.exit("can't find session: " + session_of(opts["-t"]))  # tmux's real message, exit 1
+    sys.exit(0)
 if verb == "new-session":
     if opts["-s"] in state["sessions"]:
         sys.exit("duplicate session")
@@ -73,11 +124,15 @@ elif verb == "new-window":
 elif verb == "list-windows":
     session = session_of(opts["-t"])
     if session not in state["sessions"]:
-        sys.exit("no such session")
+        sys.exit("can't find session: " + session)
     for w in state["windows"]:
         if w["session"] == session:
-            print(opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
-                  .replace("#{pane_dead}", str(w["dead"])))
+            line = (opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
+                    .replace("#{pane_dead}", str(w["dead"]))
+                    .replace("#{@factory_job}", w["options"].get("@factory_job", "")))
+            if "#{" in line:
+                sys.exit("stub tmux: unknown format in list-windows -F: " + line)
+            print(line)
 elif verb == "kill-window":
     target = opts["-t"]
     state["windows"] = [w for w in state["windows"] if w["id"] != target]
@@ -89,11 +144,29 @@ elif verb == "respawn-window":
             w["respawned"] = command
     save()
     subprocess.run(command, cwd=opts.get("-c", "."))
+elif verb == "show-options":
+    # Only the read of a global window-list format, given a window id to pin the server.
+    if sorted(opts) != ["-gwv", "-t"] or not opts["-t"].startswith("@") or len(command) != 1 or command[0] not in FORMATS:
+        sys.exit("stub tmux: unexpected show-options " + " ".join(rest))
+    if state.get("global_unreadable"):
+        sys.exit("stub tmux: cannot read " + command[0])
+    print(state.get("global", {}).get(command[0], DEFAULT_FORMAT))
 elif verb == "set-option":
-    target = opts["-t"]
-    for w in state["windows"]:
-        if w["id"] == target:
-            w["options"][command[0]] = command[1]
+    # Only window options on a window id: no global (-g), server (-s) or session option.
+    target = opts.get("-t", "")
+    if sorted(opts) != ["-t", "-w"] or not target.startswith("@") or len(command) != 2 or command[0] not in WINDOW_OPTIONS:
+        sys.exit("stub tmux: unexpected set-option " + " ".join(rest))
+    value = command[1]
+    # tmux's command line: a trailing ';' ends the command, and '\;' passes a literal ';'.
+    if value.endswith("\\;"):
+        value = value[:-2] + ";"
+    elif value.endswith(";"):
+        sys.exit("stub tmux: a value ending in ';' would end the command")
+    windows = [w for w in state["windows"] if w["id"] == target]
+    if not windows:
+        sys.exit("stub tmux: no such window " + target)
+    for w in windows:
+        w["options"][command[0]] = value
     save()
 else:
     sys.exit("stub tmux: unknown command " + verb)
@@ -129,7 +202,8 @@ class Factory:
         self.out = os.path.join(base, "out")
         os.makedirs(self.out)
         os.makedirs(os.path.join(self.root, "bin"))
-        for script in ("foreman-state", "start-foreman", "close-foreman"):
+        for script in ("foreman-state", "start-foreman", "close-foreman", "foreman-title", "foreman-window-format",
+                       "notify"):
             if os.path.exists(os.path.join(root, "bin", script)):
                 shutil.copy(os.path.join(root, "bin", script), os.path.join(self.root, "bin", script))
         self.project = os.path.join(base, "project")
@@ -137,19 +211,15 @@ class Factory:
         write(os.path.join(self.root, "jobs", JOB, "job.md"), job_md("feature", self.project))
         write(os.path.join(self.root, "jobs", IMPROVE, "job.md"), job_md("improve", None))
         bins = os.path.join(base, "stubs")
-        sources = {"claude": CLAUDE, "tmux": TMUX, "notify-send": NOTIFY}
+        sources = {"claude": CLAUDE, "tmux": TMUX, "notify-send": NOTIFY, "osascript": ARGV_RECORDER,
+                   "notify": ARGV_RECORDER}
         for name in stubs:
             write(os.path.join(bins, name), sources[name], 0o755)
         os.makedirs(bins, exist_ok=True)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
-        # A PATH of the stubs plus only what the scripts need, so a real tmux or notify-send is never found.
+        # A PATH of the stubs plus TOOLS only, so a real tmux, notify-send, osascript, claude or notify is never found.
         tools = os.path.join(base, "tools")
-        os.makedirs(tools)
-        for tool in ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
-                     "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep"):
-            found = shutil.which(tool)
-            if found:
-                os.symlink(found, os.path.join(tools, tool))
+        os.symlink(tools_dir(), tools)
         self.env.update(PATH=bins + os.pathsep + tools, FOREMAN_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
                         FACTORY_PROJECT="/stale/project", FACTORY_JOB="stale-job")
         # As if the tmux server (or this script) was started from inside a Claude Code session.
@@ -171,6 +241,13 @@ class Factory:
         except OSError:
             return []
 
+    def calls(self, name):
+        """The argument lists an ARGV_RECORDER named name ('stubs-osascript', 'stubs-notify', 'bin-notify') got."""
+        try:
+            return [json.loads(l) for l in open(os.path.join(self.out, name + ".calls")) if l.strip()]
+        except OSError:
+            return []
+
     def claude_runs(self):
         names = sorted((f for f in os.listdir(self.out) if f.startswith("claude-")), key=lambda f: int(f[7:-5]))
         return [json.load(open(os.path.join(self.out, f))) for f in names]
@@ -181,6 +258,10 @@ class Factory:
 
     def set_tmux(self, state):
         json.dump(state, open(os.path.join(self.out, "tmux-state.json"), "w"))
+
+    def fail_tmux(self, fails):
+        """fails: {tmux command or "*": (exit code, stderr)}; {} makes tmux work again."""
+        json.dump(fails, open(os.path.join(self.out, "tmux-fail.json"), "w"))
 
 
 def state_of(factory, job=JOB):
@@ -254,6 +335,93 @@ def test_foreman_state_without_notify(base):
     done = f.run("foreman-state", JOB, "waiting=review/03-gate.html")
     report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == "review/03-gate.html",
            "with no notify-send the state is still written", f"exit {done.returncode}: {done.stderr}")
+
+
+# bin/notify through foreman-state (spec of job 20261218-notify-sandbox-checks; "N" in a name is its acceptance
+# criterion N).
+PAGE = "review/03-gate.html"
+WAITING = f"{JOB}: waiting on {PAGE}"
+
+
+def one_line_naming(text, page):
+    lines = [l for l in text.splitlines() if l.strip()]
+    return len(lines) == 1 and page in lines[0]
+
+
+def test_notify_osascript(base):
+    """25: the requested case: a stub osascript and no notify-send on PATH."""
+    f = Factory(base, stubs=("claude", "tmux", "osascript"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+           "25: with only osascript on PATH, foreman-state exits 0 and writes foreman.state",
+           f"exit {done.returncode}: {done.stderr}")
+    calls = f.calls("stubs-osascript")
+    report(len(calls) == 1 and WAITING in calls[0],
+           "25: with only osascript on PATH, a new waiting page makes osascript receive '<job-id>: waiting on <page>'",
+           str(calls))
+
+
+def test_notify_none(base):
+    """26: no notifier, a missing bin/notify, or one that cannot run: the state is written and one stderr line says
+    the notification for the page was not sent."""
+    f = Factory(os.path.join(base, "none"), stubs=("claude", "tmux"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+           "26: with neither notifier, foreman-state exits 0 and writes foreman.state", f"exit {done.returncode}")
+    report(one_line_naming(done.stderr, PAGE),
+           "26: with neither notifier, foreman-state writes one stderr line naming the page that was not notified",
+           repr(done.stderr))
+    def make_dir(path):
+        os.remove(path)
+        os.makedirs(path)
+
+    for i, (label, spoil) in enumerate((("missing", os.remove), ("a directory, so it cannot run", make_dir))):
+        f = Factory(os.path.join(base, f"spoilt{i}"), stubs=("claude", "tmux", "notify-send", "notify"))
+        helper = os.path.join(f.root, "bin", "notify")
+        if not os.path.exists(helper):
+            report(False, f"26: bin/notify {label}: set up", "no bin/notify in this tree to copy")
+            continue
+        spoil(helper)
+        done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+        report(done.returncode == 0 and (state_of(f) or {}).get("waiting") == PAGE,
+               f"26: with the factory root's bin/notify {label}, foreman-state exits 0 and writes foreman.state",
+               f"exit {done.returncode}: {done.stderr}")
+        report(one_line_naming(done.stderr, PAGE),
+               f"26: with bin/notify {label}, one stderr line names the page that was not notified", repr(done.stderr))
+        report(f.calls("stubs-notify") == [] and f.notifications() == [],
+               f"24/26: with bin/notify {label}, no notify found elsewhere on PATH is run and nothing is sent",
+               f"{f.calls('stubs-notify')} {f.notifications()}")
+
+
+def test_notify_own_root(base):
+    """24: the notification goes through the bin/notify of foreman-state's own factory root."""
+    f = Factory(os.path.join(base, "decoy"), stubs=("claude", "tmux", "notify-send", "notify"))
+    done = f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(done.returncode == 0 and f.notifications() == [WAITING],
+           "24: a new waiting page sends '<job-id>: waiting on <page>' (through bin/notify, to notify-send)",
+           f"{done.stderr} {f.notifications()}")
+    report(f.calls("stubs-notify") == [], "24: a notify found elsewhere on PATH is never run",
+           str(f.calls("stubs-notify")))
+
+    f = Factory(os.path.join(base, "stand-in"), stubs=("claude", "tmux", "notify-send", "notify"))
+    write(os.path.join(f.root, "bin", "notify"), ARGV_RECORDER, 0o755)
+    done = f.run("foreman-state", JOB, "stage=build")
+    report(done.returncode == 0 and f.calls("bin-notify") == [], "24: a stage change sends nothing through bin/notify",
+           str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(f.calls("bin-notify") == [[WAITING]],
+           "24: a new waiting page runs the factory root's own bin/notify with '<job-id>: waiting on <page>'",
+           str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, f"waiting={PAGE}")
+    report(len(f.calls("bin-notify")) == 1, "24: the same page again sends nothing", str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, "waiting=")
+    report(len(f.calls("bin-notify")) == 1, "24: clearing the page sends nothing", str(f.calls("bin-notify")))
+    f.run("foreman-state", JOB, "waiting=review/04-question.html")
+    report(f.calls("bin-notify") == [[WAITING], [f"{JOB}: waiting on review/04-question.html"]],
+           "24: a different page sends again", str(f.calls("bin-notify")))
+    report(f.notifications() == [] and f.calls("stubs-notify") == [],
+           "24: notify-send is reached only through bin/notify, and no notify elsewhere on PATH is run",
+           f"{f.notifications()} {f.calls('stubs-notify')}")
 
 
 def test_start(base):
@@ -427,6 +595,352 @@ def test_close_and_prefix(base):
     report(done.returncode == 0, "close-foreman with no tmux session 'factory' succeeds", done.stderr)
 
 
+def job_windows(f, job=JOB):
+    """The windows of a job by its identity: its @factory_job option, else (an older window) its exact name."""
+    return [w for w in f.tmux()["windows"] if (w["options"].get("@factory_job") or w["name"]) == job]
+
+
+def test_identity(base):
+    """Windows are found by the job they carry, whatever their name, and older windows by their exact name."""
+    f, _ = started(os.path.join(base, "renamed"))
+    windows = f.tmux()["windows"]
+    report(len(windows) == 1 and windows[0]["options"].get("@factory_job") == JOB
+           and windows[0].get("options_at_respawn", {}).get("@factory_job") == JOB,
+           "start-foreman gives the window its job (@factory_job) before the foreman's command starts", str(windows))
+    state = f.tmux()
+    state["windows"][0]["name"] = "renamed by hand"
+    f.set_tmux(state)
+    for option in ("--resume", "--restart"):
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+               f"{option} is refused while a live window carrying the job has another name", done.stderr)
+    state = f.tmux()
+    state["windows"][0]["dead"] = 1
+    f.set_tmux(state)
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["dead"] for w in windows] == [0]
+           and len(job_windows(f)) == 1,
+           "--resume closes a dead window carrying the job under another name and opens one live window",
+           f"{done.stderr} {windows}")
+    state = f.tmux()
+    state["windows"][0]["name"] = f"{JOB} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes a window carrying the job whatever its name", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window opened by an earlier factory version: named by the job id, no @factory_job option.
+    f, _ = started(os.path.join(base, "older"))
+    older = {"id": "@9", "session": "factory", "name": JOB, "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older)]})
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode != 0 and "still running" in done.stderr and len(f.claude_runs()) == 1,
+           "--resume is refused while an older live window named by the job id exists", done.stderr)
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and f.tmux()["windows"] == [],
+           "close-foreman closes an older window named by the job id", f"{done.stdout} {f.tmux()['windows']}")
+    f.set_tmux({"sessions": ["factory"], "windows": [dict(older, dead=1)]})
+    done = f.run("start-foreman", JOB, "--restart")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and len(f.claude_runs()) == 2 and [w["id"] for w in windows] != ["@9"]
+           and len(job_windows(f)) == 1 and windows[0]["dead"] == 0,
+           "--restart closes a dead older window and opens one live window", f"{done.stderr} {windows}")
+
+    # J and J-two, both retitled: neither is ever taken for the other.
+    f, _ = started(os.path.join(base, "prefix"))
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    f.run("start-foreman", PREFIXED)
+    state = f.tmux()
+    for w in state["windows"]:
+        w["name"] = f"{w['options'].get('@factory_job')} [build]"
+    f.set_tmux(state)
+    done = f.run("close-foreman", JOB[:-2])
+    report(done.returncode == 0 and len(f.tmux()["windows"]) == 2, "a prefix of a job id closes no retitled window",
+           f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and job_windows(f) == []
+           and len(job_windows(f, PREFIXED)) == 1,
+           "close-foreman J leaves J-two's retitled window open", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    report(done.returncode == 0 and len(job_windows(f)) == 1 and len(job_windows(f, PREFIXED)) == 1,
+           "--resume of J is not blocked by J-two's live retitled window, and closes nothing of it",
+           f"{done.stderr} {f.tmux()['windows']}")
+    done = f.run("close-foreman", PREFIXED)
+    report(done.returncode == 0 and "closed 1 window(s)" in done.stdout and len(job_windows(f)) == 1,
+           "close-foreman J-two leaves J's window open", f"{done.stdout} {f.tmux()['windows']}")
+
+    # A window the developer opened and titled like a job is not the job's window.
+    f, _ = started(os.path.join(base, "notes"))
+    notes = {"id": "@9", "session": "factory", "name": f"{JOB} [notes]", "dead": 0, "options": {}}
+    f.set_tmux({"sessions": ["factory"], "windows": [notes]})
+    done = f.run("close-foreman", JOB)
+    report(done.returncode == 0 and "closed 0 window(s)" in done.stdout and f.tmux()["windows"] == [notes],
+           "close-foreman leaves a developer window titled 'J [notes]'", f"{done.stdout} {f.tmux()['windows']}")
+    done = f.run("start-foreman", JOB, "--resume")
+    windows = f.tmux()["windows"]
+    report(done.returncode == 0 and notes in windows and len(job_windows(f)) == 1,
+           "--resume is not refused by a developer window titled 'J [notes]', and leaves it", f"{done.stderr} {windows}")
+
+
+RECORDER = "#!/usr/bin/env bash\nprintf '%s %s\\n' \"$(basename \"$0\")\" \"$*\" >> \"$FOREMAN_TEST/recorded\"\n"
+
+
+def test_title(base):
+    """bin/foreman-title, called directly: the title rule, the # escape, failures and bad arguments."""
+    f = Factory(base)
+    # Every program it could call records itself instead; the PATH has nothing else that could reach tmux.
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(base, "tools"), LC_ALL="C", LANG="C")
+    env.pop("PYTHONIOENCODING", None)
+
+    def title(*args):
+        done = subprocess.run([os.path.join(f.root, "bin", "foreman-title"), *args], cwd=base, env=env,
+                              capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    def state(text):
+        write(os.path.join(f.root, "jobs", JOB, "foreman.state"), text)
+
+    want = lambda text: (0, (text + "\n").encode("utf-8"))
+    path = os.path.join(f.root, "jobs", JOB, "foreman.state")
+    cases = [
+        ("no foreman.state gives the bare job id", None, JOB),
+        ("a stage gives 'J [S]'", "stage=build\nwaiting=\nwaiting_since=\nfinished=\n", f"{JOB} [build]"),
+        ("an empty stage gives the bare job id, no empty brackets", "stage=\nwaiting=\nwaiting_since=\nfinished=\n", JOB),
+        ("finished gives 'J [finished]' whatever the stage", "stage=build\nfinished=gate-answered\n", f"{JOB} [finished]"),
+        ("finished with no stage gives 'J [finished]'", "stage=\nfinished=stop-failed\n", f"{JOB} [finished]"),
+        ("a waiting page changes nothing", "stage=gate\nwaiting=review/03-gate.html\nwaiting_since=2026-12-17 10:00\n",
+         f"{JOB} [gate]"),
+        ("a waiting page with no stage still gives the bare job id", "waiting=review/01.html\n", JOB),
+        ("unknown keys and lines without '=' are ignored, and the last stage wins",
+         "colour=red\nnonsense\nstage=spec\n=x\nstage=design\n", f"{JOB} [design]"),
+        ("a stage is shown verbatim, spaces, brackets, % and non-ASCII included",
+         "stage=a b [c] %d ; é\n", f"{JOB} [a b [c] %d ; é]"),
+        ("every # is doubled: 'a#b ##c' gives 'J [a##b ####c]'", "stage=a#b ##c\n", f"{JOB} [a##b ####c]"),
+        ("format and style text in a stage is only escaped", "stage=#{b} #(touch M) #W #[fg=red]\n",
+         f"{JOB} [##{{b}} ##(touch M) ##W ##[fg=red]]"),
+    ]
+    for name, text, expected in cases:
+        if text is None:
+            if os.path.exists(path):
+                os.remove(path)
+        else:
+            state(text)
+        code, out, err = title(JOB)
+        report((code, out) == want(expected) and err == b"", f"foreman-title: {name}", f"{code} {out!r} {err!r}")
+
+    with open(path, "wb") as handle:
+        handle.write(b"stage=build\nfinished=\nstage=\xff\xfe bad\n")
+    code, out, err = title(JOB)
+    report((code, out) == want(f"{JOB} [build]") and err == b"",
+           "foreman-title: a line that is not UTF-8 is ignored, and the lines before it still count",
+           f"{code} {out!r} {err!r}")
+    if os.geteuid() != 0:  # root reads a file whatever its mode
+        state("stage=build\n")
+        os.chmod(path, 0)
+        code, out, err = title(JOB)
+        os.chmod(path, 0o644)
+        report((code, out) == want(JOB) and err == b"", "foreman-title: an unreadable foreman.state gives the bare job id",
+               f"{code} {out!r} {err!r}")
+    code, out, err = title("20261211-no-folder")
+    report((code, out) == want("20261211-no-folder") and err == b"",
+           "foreman-title: a missing job folder gives the bare job id and exits 0", f"{code} {out!r} {err!r}")
+
+    for args, name in [(["../x"], "a path"), ([".."], "'..'"), ([""], "an empty string"), (["a/b"], "a slash"),
+                       (["a..b"], "'..' inside"), (["--format"], "a flag"), ([], "no argument"),
+                       ([JOB, JOB], "two arguments")]:
+        code, out, err = title(*args)
+        report(code != 0 and out == b"" and b"usage" in err, f"foreman-title: {name} is not a job id: nothing on stdout, "
+               "a non-zero exit", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-title runs no other program (no tmux, claude, git, notify-send or curl)", recorded)
+    leftovers = sorted(os.listdir(os.path.join(f.root, "jobs", JOB)))
+    report(leftovers == ["foreman.state", "job.md"], "foreman-title writes no file", str(leftovers))
+
+
+def title_source(factory_root, job=JOB):
+    """S, the #() that runs the factory's title command: its root quoted for /bin/sh."""
+    script = os.path.join(factory_root, "bin", "foreman-title").replace("'", "'\\''")
+    return f"#('{script}' {job} 2>/dev/null)"
+
+
+def title_expression(factory_root, job=JOB):
+    """T, the never-blank title that stands where the window name stood."""
+    s = title_source(factory_root, job)
+    return "#{?" + s + "," + s + "," + job + "}"
+
+
+def default_entry(title):
+    return "#I:" + title + "#{?window_flags,#{window_flags}, }"
+
+
+def test_window_format(base):
+    """bin/foreman-window-format, called directly: the splice of the title into a global format."""
+    f = Factory(os.path.join(base, "it's a root"))
+    recorders = os.path.join(base, "recorders")
+    for name in ("tmux", "claude", "git", "notify-send", "curl"):
+        write(os.path.join(recorders, name), RECORDER, 0o755)
+    env = dict(f.env, PATH=recorders + os.pathsep + os.path.join(f.base, "tools"))
+    script = os.path.join(f.root, "bin", "foreman-window-format")
+
+    def splice(*args):
+        done = subprocess.run([script, *args], cwd=base, env=env, capture_output=True)
+        return done.returncode, done.stdout, done.stderr
+
+    t = title_expression(f.root)
+    d = default_entry(t)
+    cases = [
+        ("#W is replaced", "#W", t),
+        ("#{window_name} is replaced", "#{window_name}", t),
+        ("##W is the literal text #W, not a reference", "##W #W", "##W " + t),
+        ("##{window_name} is literal, not a reference", "##{window_name} #{window_name}", "##{window_name} " + t),
+        ("###W is a literal # followed by a reference", "###W", "##" + t),
+        ("a format whose only mention is ##W has no reference: the default entry", "##W", d),
+        ("every reference is replaced, one inside a conditional branch included",
+         "#[fg=red]#I:#W#{?window_active,(#{window_name}),-}#[default]",
+         "#[fg=red]#I:" + t + "#{?window_active,(" + t + "),-}#[default]"),
+        ("a reference inside a comparison is replaced", "#{?#{==:#{window_name},x},yes,no} #W",
+         "#{?#{==:" + t + ",x},yes,no} " + t),
+        ("a nested reference inside a modifier is replaced", "#{=10:#{window_name}}", "#{=10:" + t + "}"),
+        ("a modified form alone (#{=10:window_name}) is no reference: the default entry", "#{=10:window_name}", d),
+        ("an empty format gives the default entry", "", d),
+        ("the developer's own #() commands, styles and other variables are copied as they are",
+         "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H #W ,}", "#[fg=colour1,bold] #(echo hi) #I#F #{pane_title} %H "
+         + t + " ,}"),
+        ("a result ending in ; gets a \\ before it", "#W;", t + "\\;"),
+        ("a ; elsewhere is copied as it is", "a;#W;b", "a;" + t + ";b"),
+    ]
+    for name, value, expected in cases:
+        code, out, err = splice(JOB, value)
+        report((code, out) == (0, expected.encode()) and err == b"", f"foreman-window-format: {name}",
+               f"{code} {out!r} {err!r} want {expected!r}")
+    code, out, err = splice(JOB.encode(), b"\xff#[fg=red]\xfe#W\x80")
+    report((code, out) == (0, b"\xff#[fg=red]\xfe" + t.encode() + b"\x80"),
+           "foreman-window-format: bytes that are not UTF-8 are copied byte for byte", f"{code} {out!r} {err!r}")
+
+    # The title source, run the way the tmux server runs #(): through /bin/sh, from a root with a space and a '.
+    write(os.path.join(f.root, "jobs", JOB, "foreman.state"), "stage=build\n")
+    code, out, _ = splice(JOB, "#W")
+    source = out.decode()[len("#{?"):].split(",", 1)[0]
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(source == title_source(f.root) and sh.returncode == 0 and sh.stdout == f"{JOB} [build]\n",
+           "foreman-window-format: the title source quotes a root holding a space and a ' for /bin/sh",
+           f"{source!r} {sh.returncode} {sh.stdout!r} {sh.stderr!r}")
+    os.remove(os.path.join(f.root, "bin", "foreman-title"))
+    sh = subprocess.run(["/bin/sh", "-c", source[2:-1]], cwd=base, capture_output=True, text=True,
+                        env={"PATH": os.path.join(f.base, "tools")})
+    report(sh.stdout == "" and sh.stderr == "",
+           "with bin/foreman-title missing the title source prints nothing (the title falls back to the job id)",
+           f"{sh.stdout!r} {sh.stderr!r}")
+
+    for args, name in [([JOB], "one argument"), ([JOB, "#W", "x"], "three arguments"), (["../x", "#W"], "a path"),
+                       (["", "#W"], "an empty job id"), (["a..b", "#W"], "'..' in the job id")]:
+        code, out, err = splice(*args)
+        report(code == 2 and out == b"" and b"usage" in err,
+               f"foreman-window-format: {name} is refused with nothing on stdout", f"{code} {out!r} {err!r}")
+    try:
+        recorded = open(os.path.join(f.out, "recorded")).read()
+    except OSError:
+        recorded = ""
+    report(recorded == "", "foreman-window-format runs no other program", recorded)
+
+
+FORMATS = ("window-status-format", "window-status-current-format")
+THEME = {"window-status-format": "#[fg=blue]<#I:#W#F>", "window-status-current-format": "#[fg=red]{#I:#{window_name}#F};"}
+LATER = {"window-status-format": "#[fg=green]#W", "window-status-current-format": "#[fg=yellow]#W"}
+
+
+def themed(f, theme):
+    """The two formats start-foreman must give J's window for the global theme: the title where the name stood."""
+    t = title_expression(f.root)
+    return {opt: theme[opt].replace("#{window_name}", t).replace("#W", t) for opt in FORMATS}
+
+
+def test_window_setup(base):
+    """start-foreman sets up the window before the foreman's command starts: job, rename locks and the theme."""
+    def check(f, mode, want, name):
+        windows = job_windows(f)
+        at = windows[-1].get("options_at_respawn", {}) if windows else {}
+        report(at.get("@factory_job") == JOB and at.get("automatic-rename") == "off" and at.get("allow-rename") == "off"
+               and at.get("remain-on-exit") == "on",
+               f"{mode}: the job, both rename locks and remain-on-exit are set before the respawn", str(at))
+        report({opt: at.get(opt) for opt in FORMATS} == want, f"{mode}: both window-list formats are {name}",
+               f"{ {opt: at.get(opt) for opt in FORMATS} } want {want}")
+
+    def calls(f):
+        return [json.loads(l) for l in open(os.path.join(f.out, "tmux-calls"))]
+
+    f = Factory(os.path.join(base, "start"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME)})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0, "start-foreman starts with a theme set", done.stderr)
+    check(f, "start", themed(f, THEME), "the global ones with the title for the name (a trailing ; kept)")
+    report(f.tmux().get("global") == THEME, "the global formats are unchanged", str(f.tmux().get("global")))
+    writes = [c for c in calls(f) if c[0] == "set-option"]
+    report(writes and all(c[1:3] == ["-w", "-t"] and c[3].startswith("@") for c in writes),
+           "every option written is a window option on a window id: no global or session option", str(writes))
+    reads = [c for c in calls(f) if c[0] == "show-options"]
+    report(sorted(c[-1] for c in reads) == sorted(FORMATS) and all(c[1] == "-gwv" for c in reads),
+           "the two global formats are only read", str(reads))
+    record = session_of(f)
+    report(record.get("window") == f"factory:{JOB}" and record.get("name") == JOB and record.get("mode") == "start"
+           and re.fullmatch(UUID, record.get("session_id", "")) and re.fullmatch(STAMP, record.get("started", "")),
+           "foreman.session still records window=factory:J, the session id, name=J, the start time and the mode",
+           str(record))
+    report([w["name"] for w in f.tmux()["windows"]] == [JOB], "the window's name stays the job id",
+           str(f.tmux()["windows"]))
+
+    # A later theme change: the open window keeps its formats, a window opened afterwards takes the new ones.
+    state = f.tmux()
+    state["global"] = dict(LATER)
+    state["windows"].append({"id": "@50", "session": "factory", "name": "dispatcher", "dead": 0, "options": {}})
+    f.set_tmux(state)
+    write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+    done = f.run("start-foreman", PREFIXED)
+    windows = {w["name"]: w for w in f.tmux()["windows"]}
+    report({opt: windows[JOB]["options"].get(opt) for opt in FORMATS} == themed(f, THEME),
+           "an open foreman window keeps the formats it was opened with after a theme change", str(windows[JOB]))
+    later = {opt: windows.get(PREFIXED, {}).get("options", {}).get(opt) for opt in FORMATS}
+    want = {opt: LATER[opt].replace("#W", title_expression(f.root, PREFIXED)) for opt in FORMATS}
+    report(done.returncode == 0 and later == want, "a foreman window opened after the change takes the new theme",
+           f"{done.stderr} {later}")
+    report(windows["dispatcher"]["options"] == {}, "another window's options are left alone", str(windows["dispatcher"]))
+
+    for option in ("--resume", "--restart"):
+        f, _ = started(os.path.join(base, option.strip("-")))
+        state = f.tmux()
+        state["windows"][0]["dead"] = 1
+        state["global"] = dict(THEME)
+        f.set_tmux(state)
+        done = f.run("start-foreman", JOB, option)
+        report(done.returncode == 0 and len(job_windows(f)) == 1, f"{option} starts a new window", done.stderr)
+        check(f, option, themed(f, THEME), "built from the global theme as it is at the recovery")
+        report(f.tmux().get("global") == THEME, f"{option}: the global formats are unchanged", str(f.tmux().get("global")))
+        report(session_of(f).get("mode") == option.strip("-"), f"{option}: foreman.session records the mode",
+               str(session_of(f)))
+
+    f = Factory(os.path.join(base, "default"))
+    f.set_tmux({"sessions": [], "windows": []})
+    done = f.run("start-foreman", JOB)
+    t = title_expression(f.root)
+    check(f, "no theme", {opt: default_entry(t) for opt in FORMATS}, "tmux's default entry with the title")
+
+    f = Factory(os.path.join(base, "unreadable"))
+    f.set_tmux({"sessions": [], "windows": [], "global": dict(THEME), "global_unreadable": True})
+    done = f.run("start-foreman", JOB)
+    report(done.returncode == 0 and len(f.claude_runs()) == 1, "global formats that cannot be read do not stop the start",
+           done.stderr)
+    check(f, "unreadable theme", {opt: default_entry(title_expression(f.root)) for opt in FORMATS},
+          "tmux's default entry with the title")
+
+
 def test_restart_stalled(base):
     """A stalled foreman is alive: restart (and stop) close its window first, then start a fresh one."""
     f, first = started(base)
@@ -440,6 +954,107 @@ def test_restart_stalled(base):
            "after close-foreman, --restart starts a fresh foreman in one live window", f"{done.stderr} {windows}")
 
 
+# bin/close-foreman when tmux can't be read (job 20261218-part-b-developer-built, AC B8-B12; names carry [Bn]).
+# A timeout case is not tested (B12: it would add the full timeout to the suite).
+SANDBOX_ERROR = "error connecting to /private/tmp/tmux-501/default (Operation not permitted)"
+CLOSED_0 = f"close-foreman: {JOB}: closed 0 window(s)"
+NO_SESSION = [("can't find session", "can't find session: factory\n"),
+              ("no server running", "no server running on /private/tmp/tmux-501/default\n")]
+OTHER_FAILURES = [("the sandbox's 'Operation not permitted'", 1, SANDBOX_ERROR + "\n", SANDBOX_ERROR),
+                  ("another message on several lines", 1, "lost server\nmore text\n", "lost server"),
+                  ("non-zero exit with empty stderr", 4, "", "tmux exited 4 with no message")]
+
+
+def window_names(f):
+    return [w["name"] for w in f.tmux()["windows"]]
+
+
+def test_close_unreadable(base):
+    n = iter(range(100))
+    for label, message in NO_SESSION:
+        f, _ = started(os.path.join(base, f"c{next(n)}"))
+        f.fail_tmux({"has-session": (1, message)})
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+               f"[B8] session check fails with '{label}': 'closed 0 window(s)', exit 0",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+        f.fail_tmux({"list-windows": (1, message)})
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+               f"[B10] session check succeeds, then the window listing says '{label}': 'closed 0 window(s)', exit 0",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+    g = Factory(os.path.join(base, f"c{next(n)}"))  # no session factory at all: the stub's own message
+    done = g.run("close-foreman", JOB)
+    report(done.returncode == 0 and done.stdout.splitlines() == [CLOSED_0],
+           "[B8] no session 'factory' (stub's real message): 'closed 0 window(s)', exit 0",
+           f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+
+    for verb in ("has-session", "list-windows"):
+        for label, code, message, detail in OTHER_FAILURES:
+            f, _ = started(os.path.join(base, f"c{next(n)}"))
+            f.fail_tmux({verb: (code, message)})
+            done = f.run("close-foreman", JOB)
+            name = f"[B9] {verb} fails with {label}"
+            report(done.returncode == 1, f"{name}: exit 1", f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+            want = f"close-foreman: {JOB}: can't read tmux windows: {detail}"
+            report(want in done.stderr.splitlines(), f"{name}: stderr is '{want}'", repr(done.stderr))
+            report("closed" not in done.stdout + done.stderr, f"{name}: no 'closed N window(s)' line", done.stdout)
+            f.fail_tmux({})
+            report(window_names(f) == [JOB], f"{name}: no window is closed", str(f.tmux()["windows"]))
+
+    f = Factory(os.path.join(base, f"c{next(n)}"), stubs=("claude", "notify-send"))  # tmux can't be run
+    done = f.run("close-foreman", JOB)
+    prefix = f"close-foreman: {JOB}: can't read tmux windows: "
+    report(done.returncode == 1, "[B9] tmux not on PATH: exit 1", f"exit {done.returncode}: {done.stderr!r}")
+    report(any(l.startswith(prefix) and l[len(prefix):].strip() for l in done.stderr.splitlines()),
+           f"[B9] tmux not on PATH: stderr is '{prefix}<detail>'", repr(done.stderr))
+    report("closed" not in done.stdout, "[B9] tmux not on PATH: no 'closed N window(s)' line", done.stdout)
+
+    f, _ = started(os.path.join(base, f"c{next(n)}"))
+    state = f.tmux()  # J's window carries its job; add an older J-two window, named by its id with no @factory_job
+    state["windows"].append({"id": "@90", "session": "factory", "name": PREFIXED, "dead": 0, "options": {}})
+    f.set_tmux(state)
+    f.fail_tmux({"*": (1, SANDBOX_ERROR + "\n")})
+    for label, args in (("no job id", []), ("two job ids", [JOB, PREFIXED]), ("a job id with a path in it", ["../x"]),
+                        ("an empty job id", [""])):
+        done = f.run("close-foreman", *args)
+        report(done.returncode == 1, f"[B11] usage or bad id ({label}) exits 1, even with tmux failing",
+               f"exit {done.returncode}: {done.stderr!r}")
+    f.fail_tmux({})
+    report(window_names(f) == [JOB, PREFIXED], "[B11] usage errors close no window (with and without @factory_job)",
+           str(f.tmux()["windows"]))
+
+
+def test_close_exact_after_change(base):
+    """B11: with tmux readable, close-foreman still closes only the job's own window, never one whose job id it is a
+    prefix of: for windows carrying their job (@factory_job) and for older windows named by the job id without it."""
+    variants = (("both windows carry their job", JOB, PREFIXED),
+                ("neither window carries its job (older windows)", None, None),
+                ("only J-two's window carries its job", None, PREFIXED),
+                ("only J's window carries its job", JOB, None))
+    for i, (label, job_option, prefixed_option) in enumerate(variants):
+        f, _ = started(os.path.join(base, f"v{i}"))
+        write(os.path.join(f.root, "jobs", PREFIXED, "job.md"), job_md("feature", f.project))
+        f.run("start-foreman", PREFIXED)
+        state = f.tmux()
+        for w in state["windows"]:
+            carried = job_option if w["name"] == JOB else prefixed_option
+            if carried is None:
+                w["options"].pop("@factory_job", None)
+        f.set_tmux(state)
+        report(window_names(f) == [JOB, PREFIXED]
+               and [w["options"].get("@factory_job") for w in f.tmux()["windows"]] == [job_option, prefixed_option],
+               f"[B11] setup ({label}): windows J and J-two", str(f.tmux()["windows"]))
+        done = f.run("close-foreman", JOB[:-2])
+        report(done.returncode == 0 and window_names(f) == [JOB, PREFIXED],
+               f"[B11] a prefix of a job id closes nothing and succeeds ({label})", f"{done.stderr} {window_names(f)}")
+        done = f.run("close-foreman", JOB)
+        report(done.returncode == 0 and done.stdout.splitlines() == [f"close-foreman: {JOB}: closed 1 window(s)"]
+               and window_names(f) == [PREFIXED],
+               f"[B11] the job's own window is closed ('closed 1 window(s)'), not the one it is a prefix of ({label})",
+               f"{done.stdout!r} {window_names(f)}")
+
+
 def test_notification_hook():
     settings = json.load(open(os.path.join(root, "claude-config", "factory-settings.json")))
     entries = settings.get("hooks", {}).get("Notification", [])
@@ -450,19 +1065,75 @@ def test_notification_hook():
     command = entries[0]["hooks"][0]["command"]
     base = tempfile.mkdtemp(prefix="foreman-test-hook-")
     try:
-        write(os.path.join(base, "stubs", "notify-send"), NOTIFY, 0o755)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FACTORY_")}
-        env.update(PATH=os.path.join(base, "stubs") + os.pathsep + env.get("PATH", ""), FOREMAN_TEST=base)
+        # 27: the hook runs the bin/notify of the install directory the session runs from (CLAUDE_PROJECT_DIR).
+        # inst is a stand-in install directory holding this tree's bin/notify.
+        inst = os.path.join(base, "install")
+        os.makedirs(os.path.join(inst, "bin"))
+        if os.path.exists(os.path.join(root, "bin", "notify")):
+            shutil.copy(os.path.join(root, "bin", "notify"), os.path.join(inst, "bin", "notify"))
+        stubs = os.path.join(base, "stubs")
+        write(os.path.join(stubs, "notify-send"), NOTIFY, 0o755)
+        write(os.path.join(stubs, "notify"), ARGV_RECORDER, 0o755)  # a notify elsewhere on PATH: never to be run
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "CLAUDE_PROJECT_DIR"))}
+        env.update(PATH=stubs + os.pathsep + tools_dir(), FOREMAN_TEST=base, CLAUDE_PROJECT_DIR=inst)
         payload = json.dumps({"hook_event_name": "Notification", "notification_type": "permission_prompt"})
-        for job, want in [(JOB, f"{JOB}: approval needed in window"), (None, "dispatcher: approval needed in window")]:
-            run_env = dict(env, **({"FACTORY_JOB": job} if job else {}))
-            subprocess.run(["bash", "-c", command], input=payload, env=run_env, capture_output=True, text=True)
-            got = open(os.path.join(base, "notifications")).read().splitlines()[-1]
-            report(got == want, f"the Notification hook sends '{want}'", got)
-        os.remove(os.path.join(base, "stubs", "notify-send"))
-        done = subprocess.run([shutil.which("bash"), "-c", command], input=payload, env=dict(env, PATH="/nonexistent"),
-                              capture_output=True, text=True)
-        report(done.returncode == 0, "with no notify-send the hook still exits 0", f"exit {done.returncode}")
+
+        def hook(run_env):
+            return subprocess.run([shutil.which("bash") or "/bin/bash", "-c", command], input=payload, env=run_env,
+                                  capture_output=True, text=True, timeout=60)
+
+        def last_notification():
+            try:
+                return (open(os.path.join(base, "notifications")).read().splitlines() or [None])[-1]
+            except OSError:
+                return None
+
+        def recorded(name):
+            try:
+                return [json.loads(l) for l in open(os.path.join(base, name + ".calls")) if l.strip()]
+            except OSError:
+                return []
+
+        for label, job, want in [(JOB, JOB, f"{JOB}: approval needed in window"),
+                                 ("unset", None, "dispatcher: approval needed in window"),
+                                 ("empty", "", "dispatcher: approval needed in window")]:
+            run_env = dict(env, **({"FACTORY_JOB": job} if job is not None else {}))
+            done = hook(run_env)
+            got = last_notification()
+            report(got == want and done.returncode == 0,
+                   f"27: the Notification hook sends '{want}' (FACTORY_JOB {label})", f"{got!r} exit {done.returncode}")
+            if os.path.exists(os.path.join(base, "notifications")):
+                os.remove(os.path.join(base, "notifications"))
+        report(recorded("stubs-notify") == [], "27: a notify found elsewhere on PATH is never run by the hook",
+               str(recorded("stubs-notify")))
+
+        # Only a stub osascript on PATH: the text reaches it.
+        osa = os.path.join(base, "osa")
+        write(os.path.join(osa, "osascript"), ARGV_RECORDER, 0o755)
+        done = hook(dict(env, PATH=osa + os.pathsep + tools_dir(), FACTORY_JOB=JOB))
+        calls = recorded("osa-osascript")
+        report(len(calls) == 1 and f"{JOB}: approval needed in window" in calls[0] and done.returncode == 0,
+               "27: with only a stub osascript on PATH, the hook's text reaches osascript", f"{calls} {done.stderr!r}")
+
+        # A stand-in bin/notify in another install directory: the hook runs that one, with the text as its argument.
+        other = os.path.join(base, "other", "bin")
+        write(os.path.join(other, "notify"), ARGV_RECORDER, 0o755)
+        done = hook(dict(env, CLAUDE_PROJECT_DIR=os.path.dirname(other), FACTORY_JOB=JOB))
+        report(recorded("bin-notify") == [[f"{JOB}: approval needed in window"]] and last_notification() is None,
+               "27: the hook runs the bin/notify of the session's install directory (CLAUDE_PROJECT_DIR) with the text",
+               f"{recorded('bin-notify')} {last_notification()!r}")
+
+        # Q8: with no notifier, the hook discards bin/notify's line and still exits 0.
+        done = hook(dict(env, PATH=tools_dir(), FACTORY_JOB=JOB))
+        report(done.returncode == 0 and done.stdout == "" and done.stderr == "",
+               "Q8 / 27: with no notifier on PATH the hook exits 0 and prints nothing",
+               f"exit {done.returncode}: {done.stdout!r} {done.stderr!r}")
+        for label, run_env in [("PATH holds nothing", dict(env, PATH="/nonexistent")),
+                               ("CLAUDE_PROJECT_DIR is unset",
+                                {k: v for k, v in env.items() if k != "CLAUDE_PROJECT_DIR"}),
+                               ("the helper is missing", dict(env, CLAUDE_PROJECT_DIR=os.path.join(base, "empty")))]:
+            done = hook(run_env)
+            report(done.returncode == 0, f"27: the hook still exits 0 when {label}", f"exit {done.returncode}")
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -470,8 +1141,12 @@ def test_notification_hook():
 base = os.path.realpath(tempfile.mkdtemp(prefix="foreman-test-"))
 try:
     for name, test in [("state", test_foreman_state), ("state-quiet", test_foreman_state_without_notify),
-                       ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
-                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled)]:
+                       ("notify-osascript", test_notify_osascript), ("notify-none", test_notify_none),
+                       ("notify-own-root", test_notify_own_root), ("start", test_start), ("improve", test_start_improvement), ("refuse", test_refusals),
+                       ("close", test_close_and_prefix), ("stalled", test_restart_stalled),
+                       ("close-unreadable", test_close_unreadable), ("close-exact", test_close_exact_after_change),
+                       ("identity", test_identity), ("title", test_title), ("window-format", test_window_format),
+                       ("setup", test_window_setup)]:
         test(os.path.join(base, name))
     for option in ("--resume", "--restart"):
         test_recovery(os.path.join(base, option.strip("-")), option)

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/skill-check's limit on the skills an agent loads, against a throwaway installed configuration.
 usage: skill-check-test        exit 1 if any case fails
 

@@ -7,10 +7,13 @@ copy of bin/factory-check and checks whether `WARN timestamps` appears. Entries 
 Decisions section must be read from the clock: not in the future, not earlier than the entry before, and
 (Log only) not earlier than the time the job opened.
 The second part tests stack order, the CI record, statuses, cleaned-up worktrees, the `INFO self-job`
-line and the foreman checks (see below). Writes only to a temporary directory."""
+line and the foreman checks (see below). A last part (2g) tests the PR title warnings, the check of test-writer
+tasks' Files lines against path-guard's tests mode, and the WARN for the SendMessage guard's event. The last part (2i)
+tests the observations check's FAIL lines and the known-failures WARN. Writes only to a temporary directory."""
 import datetime, json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+LIMIT = 120  # seconds any one child process (the check, git, a hook, bin/install) may take
 JOB = """# Job: {id}
 
 - **Type:** feature
@@ -76,7 +79,7 @@ try:
         with open(os.path.join(folder, "job.md"), "w", encoding="utf-8") as handle:
             handle.write(JOB.format(id=job_id, opened=opened, decisions="\n".join(decisions), log="\n".join(log)))
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(temp, "bin", "factory-check"), job_id],
-                              capture_output=True, text=True, cwd=temp)
+                              capture_output=True, text=True, cwd=temp, timeout=LIMIT)
         got = sum(1 for line in done.stdout.splitlines() if line.startswith("WARN timestamps"))
         ok = got == want
         failed += not ok
@@ -145,7 +148,8 @@ TEMPLATE_LIST = " | ".join(s for s in STATUSES if s != "merged")  # the unfilled
 
 
 def gitrun(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True,
+                          timeout=LIMIT).stdout.strip()
 
 
 def put(path, text):
@@ -452,6 +456,34 @@ def make_root(base, with_git):
     return {"{OLD}": old, "{NEW}": new, "{OLD8}": old[:8], "{NEW8}": new[:8]}
 
 
+QUESTION = "Remove the worktree and branch after you merge?"
+
+
+def make_partb_root(base):
+    """A factory root for checks A and D of job 20261218-part-b-developer-built: a copy of the check and three
+    commits. OLDB has no foreman instructions, NOQ has foreman instructions without the merge-gate question, and
+    PARTB has foreman instructions that ask it (a part-B version). NOQ and PARTB both have pr-shepherd."""
+    os.makedirs(os.path.join(base, "bin"))
+    shutil.copy(os.path.join(root, "bin", "factory-check"), os.path.join(base, "bin", "factory-check"))
+    gitrun(base, "init", "-q", "-b", "main")
+    put(os.path.join(base, "README.md"), "# factory\n")
+    gitrun(base, "add", "README.md", "bin/factory-check")
+    gitrun(base, "commit", "-q", "-m", "old")
+    old = gitrun(base, "rev-parse", "HEAD")
+    foreman = os.path.join(base, "claude-config", "agents", "foreman.md")
+    put(os.path.join(base, "claude-config", "agents", "pr-shepherd.md"), "# pr-shepherd\n")
+    put(foreman, "# foreman\n\n- **1 Merge:** Approve and Request changes.\n")
+    gitrun(base, "add", "claude-config")
+    gitrun(base, "commit", "-q", "-m", "no question")
+    noq = gitrun(base, "rev-parse", "HEAD")
+    put(foreman, f"# foreman\n\n- **1 Merge:** Approve and Request changes, then the question \"{QUESTION}\" with Yes "
+                 "and No.\n")
+    gitrun(base, "add", "claude-config")
+    gitrun(base, "commit", "-q", "-m", "part b")
+    partb = gitrun(base, "rev-parse", "HEAD")
+    return {"{OLDB}": old, "{NOQ}": noq, "{PARTB}": partb, "{PARTB8}": partb[:8]}
+
+
 def fill(text, ids):
     for key, value in ids.items():
         text = text.replace(key, value)
@@ -469,6 +501,8 @@ def problem(check, out, code):
         return None if last == want else f"last line '{last}', expected '{want}'"
     if kind == "last-prefix":
         return None if last.startswith(want) else f"last line '{last}', expected it to start '{want}'"
+    if kind == "func":  # want(lines, exit code) returns the problem or None
+        return want(lines, code)
     n = check[2]
     test = {"count": lambda l: l.startswith(want), "line": lambda l: l == want,
             "contains": lambda l: want in l, "regex": lambda l: re.search(want, l)}[kind]
@@ -479,12 +513,17 @@ def problem(check, out, code):
 def run_job(job_id, job):
     """Write job_id's job.md (and any ci.md, outputs and worktree) as `job` says, then run the check on it."""
     kind = job.get("kind", "feature")
-    factory = plain_root if job.get("root") == "plain" else git_root
+    factory = {"plain": plain_root, "partb": partb_root}.get(job.get("root"), git_root)
     folder = os.path.join(factory, "jobs", job_id)
     branch = f"factory/{job_id}"
     worktree = job.get("worktree", "missing")
     if worktree == "missing":
         worktree = f"/nonexistent/{job_id}"
+    elif worktree == "factory-real":  # a git worktree of the test project at <factory>/worktrees/<project>/<job-id>
+        path = os.path.join(factory, "worktrees", job.get("project", "p"), job_id)
+        if not os.path.isdir(path):
+            gitrun(project, "worktree", "add", "-q", "-b", branch, path, base_commit)
+        worktree = path
     elif worktree.startswith("real"):
         path = os.path.join(temp, "wt", job_id)
         if not os.path.isdir(path):  # a job run twice (with_and_without) keeps its first worktree
@@ -503,11 +542,19 @@ def run_job(job_id, job):
     project_path = job.get("project_path")
     project_path = ("" if project_path is None
                     else f"- **Project path:** {fill(project_path, ids).replace('{JOB}', job_id)}\n")
-    put(os.path.join(folder, "job.md"), JOB2.format(
+    decisions = job.get("decisions", f"- {past} go ahead")
+    text = JOB2.format(
         id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
         status=job.get("status", "awaiting-human-merge"), opened=past,
         log=fill(log_text(job.get("log", FINISHED_LOG)), ids), project_path=project_path,
-        request=job.get("request", "A request."), decisions=job.get("decisions", f"- {past} go ahead")))
+        request=job.get("request", "A request."), decisions=decisions)
+    if job.get("no_decisions"):  # a job.md with no Decisions section at all
+        text = text.replace(f"## Decisions by the developer\n\n{decisions}\n\n", "")
+    if "project" in job:  # the Project field (default p)
+        text = text.replace("- **Project:** p\n", f"- **Project:** {job['project']}\n", 1)
+    if "edit" in job:  # a function that changes the job.md text
+        text = job["edit"](text)
+    put(os.path.join(folder, "job.md"), text)
     if "ci" in job:
         put(os.path.join(folder, "ci.md"), job["ci"])
     for key, name in (("session", "foreman.session"), ("state", "foreman.state"), ("instructions", "instructions.md")):
@@ -519,9 +566,15 @@ def run_job(job_id, job):
                 put(os.path.join(folder, output), "content\n")
     if "summary" in job:  # the text of summary.md, written last (no file when absent; "" gives an empty file)
         put(os.path.join(folder, "summary.md"), job["summary"])
+    if "plan" in job:  # the text of plan.md, written after the outputs so it replaces their placeholder
+        put(os.path.join(folder, "plan.md"), job["plan"])
+    elif job.get("no_plan") and os.path.exists(os.path.join(folder, "plan.md")):
+        os.remove(os.path.join(folder, "plan.md"))
     env = dict(GIT_ENV, PATH=no_git_path) if job.get("nogit") else GIT_ENV
+    if job.get("no_tmpdir"):  # the throwaway root sits in the temp area; keep TMPDIR from making it a scratch area
+        env = {k: v for k, v in env.items() if k != "TMPDIR"}
     return subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
-                          capture_output=True, text=True, cwd=factory, env=env)
+                          capture_output=True, text=True, cwd=factory, env=env, timeout=LIMIT)
 
 
 def verdict(name, problems, output):
@@ -563,11 +616,310 @@ def passes_with_self_line(before, before_code, after, after_code):
             else [f"exit {after_code} vs {before_code}"])
 
 
+# ---------------------------------------------------------------------------------------------------------
+# 2g. PR title warnings (P1), test-writer Files lines (F1) and the SendMessage guard's event (F2.9). "P1.N", "F1.N"
+# and "F2.9" are acceptance criteria of the spec of job 20261217-improvement-checks-hooks, and "edge" one of its edge
+# cases. These run after every case above, so the cases above run as before. A third commit, TITLE, gives the factory
+# root a pr-shepherd whose Output block has the `Title:` line (NEW's has none: a version before the Title line).
+SHEPHERD_WITH_TITLE = """# pr-shepherd
+
+## Output
+
+```
+<verdict line>
+PR: <url>                       (absent on NO PR)
+Title: <PR title>               (absent on NO PR)
+Head: <sha>
+```
+"""
+PR = "PR: https://github.com/o/r/pull/1"
+T65 = "Add a " + "x" * 59  # 65 characters
+T66 = "Add a " + "x" * 60  # 66 characters
+U65 = "é" * 65  # 65 characters, 130 bytes
+U66 = "é" * 66
+
+
+def ci(title_line, first="CI: GREEN", eol="\n"):
+    lines = [first, PR] + ([title_line] if title_line is not None else []) + ["Head: abc"]
+    return eol.join(lines) + eol
+
+
+def titled(title, **kw):
+    return ci(f"Title: {title}", **kw)
+
+
+TITLE_LINES = r"^\w+ pr-title\b"
+NO_TITLE_LINES = matching(TITLE_LINES, 0)
+NO_TITLE_WARN = matching(r"(?i)^WARN pr-title: .*\bno\b.*title", 1)  # P1.1: ci.md records no PR title
+
+
+def drop_request(text):
+    return re.sub(r"^## Request\n.*?(?=^## )", "", text, flags=re.M | re.S)
+
+
+def p1(name, checks, **job):
+    """A finished feature job on version TITLE, as the P1 criteria assume, unless job says otherwise."""
+    return case(name, checks, **dict({"version": "{TITLE}"}, **job))
+
+
+CASES_P1 = [
+    p1("P1.1: no Title: line warns once", [count("WARN pr-title", 1), NO_TITLE_WARN], ci=ci(None)),
+    p1("P1.1 / edge: 'Title:' with nothing after it is no title", [count("WARN pr-title", 1), NO_TITLE_WARN], ci=ci("Title:")),
+    p1("P1.1 / edge: 'Title:' with only spaces after it is no title", [count("WARN pr-title", 1), NO_TITLE_WARN],
+       ci=ci("Title:    ")),
+    p1("P1.2: a 66-character title warns with its length and the limit 65",
+       [count("WARN pr-title", 1), matching(r"^WARN pr-title: (?=.*\b66\b)(?=.*\b65\b)", 1)], ci=titled(T66)),
+    p1("P1.2: a title of exactly 65 characters gets no length warning", [NO_TITLE_LINES], ci=titled(T65)),
+    p1("P1.2: 65 two-byte characters are 65 characters, not 130 bytes", [NO_TITLE_LINES], ci=titled(U65)),
+    p1("P1.2: 66 two-byte characters warn with length 66",
+       [count("WARN pr-title", 1), matching(r"^WARN pr-title: .*\b66\b", 1)], ci=titled(U66)),
+    p1("P1.2: spaces around the title are trimmed before counting", [NO_TITLE_LINES], ci=ci(f"Title:   {T65}   ")),
+    p1("P1.3: a title with an https:// URL warns once", [count("WARN pr-title", 1)],
+       ci=titled("Fix https://github.com/o/r/issues/3")),
+    p1("P1.3: a title with an http:// URL warns once", [count("WARN pr-title", 1)], ci=titled("See http://example.com now")),
+    p1("P1.3 / Q3: the URL rule ignores case", [count("WARN pr-title", 1)], ci=titled("See HTTPS://example.com now")),
+    p1("P1.3 / Q3: 'HTTP' without :// is no URL", [NO_TITLE_LINES], ci=titled("Retry HTTP requests on timeouts")),
+    p1("P1.4: a title equal to the Request warns once", [count("WARN pr-title", 1)],
+       request="Add a retry button to the upload page", ci=titled("Add a retry button to the upload page")),
+    p1("P1.4: runs of spaces, tabs and newlines in the Request are one space, ends trimmed", [count("WARN pr-title", 1)],
+       request="  Add  a\tretry\nbutton   to the\t\tupload page  ", ci=titled("Add a retry button to the upload page")),
+    p1("P1.4: runs of spaces in the title are one space too", [count("WARN pr-title", 1)],
+       request="Add a retry button", ci=titled("Add  a   retry button")),
+    p1("P1.4 / edge: a short request that would make a fine title still warns", [count("WARN pr-title", 1)],
+       request="Add a retry button", ci=titled("Add a retry button")),
+    p1("P1.4: a title that differs from the Request does not warn", [NO_TITLE_LINES],
+       request="Please add a retry button somewhere", ci=titled("Add a retry button to the upload page")),
+    p1("edge: no ## Request section skips the equality rule", [NO_TITLE_LINES], edit=drop_request,
+       ci=titled("A request.")),
+    p1("P1.5: a title that breaks three rules gets three lines", [count("WARN pr-title", 3)],
+       request="Fix https://example.com/page " + "y" * 50, ci=titled("Fix https://example.com/page " + "y" * 50)),
+    p1("P1.5: a long title with a URL gets two lines", [count("WARN pr-title", 2)],
+       ci=titled("Fix https://example.com/page " + "y" * 50)),
+    p1("P1.6: a short title with no URL that differs from the Request gives no pr-title line", [NO_TITLE_LINES],
+       ci=titled("Make bin/test find its tests itself")),
+    p1("P1.7: NO PR with no Title: line gives no pr-title line", [NO_TITLE_LINES], ci="NO PR: no remote\nReason: none\n"),
+    p1("P1.7: NO PR with a long Title: line gives no pr-title line", [NO_TITLE_LINES],
+       ci="NO PR: no remote\nTitle: " + "z" * 80 + "\n"),
+    p1("P1 scope: no ci.md gives no pr-title line", [NO_TITLE_LINES, count("WARN ci-record", 1)]),
+    p1("P1 scope: an empty ci.md gives no pr-title line", [NO_TITLE_LINES], ci=""),
+    p1("P1.9: a release job gets no pr-title line", [NO_TITLE_LINES], kind="release", status="awaiting-human-approval",
+       ci=ci(None), log=[STACK, ("release", "release-manager", "notes", "`release.md`")]),
+    p1("P1.9: an incident job gets no pr-title line", [NO_TITLE_LINES], kind="incident", status="done", ci=ci(None),
+       log=[STACK, ("investigate", "incident-investigator", "found", "`incident.md`")]),
+    *[p1(f"P1.9: unfinished status '{status}' gets no pr-title line", [NO_TITLE_LINES], status=status, ci=ci(None))
+      for status in ["build", "review", "escalated", "abandoned"]],
+    p1("P1.9: a bug job is checked like a feature job", [count("WARN pr-title", 1)], kind="bug",
+       log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD], ci=ci(None)),
+    p1("P1.9: a version with no pr-shepherd gets no pr-title line", [NO_TITLE_LINES], version="{OLD}", ci=ci(None)),
+    p1("P1.9: an unknown version gets no pr-title line", [NO_TITLE_LINES], version="unknown", ci=ci(None)),
+    p1("P1.9 / Q4: a version whose pr-shepherd has no Title: line gets one INFO skip and no WARN",
+       [count("INFO pr-title: skipped", 1), count("WARN pr-title", 0), matching(TITLE_LINES, 1)], version="{NEW}",
+       ci=ci(None)),
+    p1("P1.10: no ci-record line counts pr-title findings", [count("WARN ci-record", 0)], ci=titled(T66)),
+    p1("edge: several Title: lines, the first counts (first fine)", [NO_TITLE_LINES],
+       ci=f"CI: GREEN\n{PR}\nTitle: Fix the retry\nTitle: {T66}\n"),
+    p1("edge: several Title: lines, the first counts (first too long)", [count("WARN pr-title", 1)],
+       ci=f"CI: GREEN\n{PR}\nTitle: {T66}\nTitle: Fix the retry\n"),
+    p1("edge: a Title: with leading spaces does not count", [count("WARN pr-title", 1), NO_TITLE_WARN],
+       ci=ci("  Title: Fix the retry")),
+    p1("edge: a Title: in the middle of a line does not count", [count("WARN pr-title", 1), NO_TITLE_WARN],
+       ci=f"CI: GREEN\n{PR} Title: Fix the retry\n"),
+    p1("edge: a ci.md whose first line is not a verdict still gets title checks",
+       [count("WARN pr-title", 1), count("WARN ci-record", 1)], ci=titled(T66, first="Something else")),
+    p1("edge: Windows line endings: a 65-character title does not warn", [NO_TITLE_LINES], ci=titled(T65, eol="\r\n")),
+    p1("edge: Windows line endings: a title equal to the Request warns", [count("WARN pr-title", 1)],
+       request="Add a retry button", ci=titled("Add a retry button", eol="\r\n")),
+]
+
+# F1: each path on a test-writer task's Files line, as path-guard's tests mode judges a write at it in the worktree.
+F1_PATHS = {  # path: allowed (the list in F1.2, then globs, absolute paths and other names)
+    "bin/x-test": True, "bin/x-test.py": True, "tests/a.py": True, "src/a_test.go": True,
+    "bin/test": False, "README.md": False, "package.json": False, "src/app.py": False,
+    "tests/**": True, "/etc/hosts": False, "docs/guide.md": False, "spec/models/user_spec.rb": True,
+}
+GUARD = next((p for p in (os.path.join(root, "claude-config", "hooks", "path-guard.sh"),
+                          os.path.join(root, ".claude", "hooks", "path-guard.sh")) if os.path.isfile(p)), None)
+F1_LINE = "FAIL test-writer-files"
+
+
+def plan(*tasks):
+    """tasks: (number, owner tag text, Files line text or None)."""
+    lines = ["# Plan: x", "", "## Tasks", ""]
+    for number, owner, files in tasks:
+        lines.append(f"{number}. [owner: {owner}] Do part {number}.")
+        indent = " " * (len(str(number)) + 2)
+        if files is not None:
+            lines.append(f"{indent}- Files: {files}")
+        lines.append(f"{indent}- Done when: it works.")
+    return "\n".join(lines) + "\n"
+
+
+def ticks(paths, sep=", "):
+    return sep.join(f"`{p}`" for p in paths)
+
+
+def f1_line(task, path, n=1):
+    return matching(rf"^FAIL test-writer-files: task {task}: {re.escape(path)}(\s|$)", n)
+
+
+def f1(name, checks, plan_text, **job):
+    """A feature job at status build with a real worktree under the factory's worktrees/ and every output written,
+    so the check passes but for what plan.md gives."""
+    settings = dict(status="build", worktree="factory-real", outputs=True, log=[STACK, IMPL], no_tmpdir=True,
+                    plan=plan_text)
+    settings.update(job)
+    if settings["plan"] is None:  # no plan.md at all
+        del settings["plan"]
+        settings["no_plan"] = True
+    return case(name, checks, **settings)
+
+
+BAD = plan((1, "implementer", ticks(["src/app.py", "README.md"])), (2, "test-writer", ticks(["bin/x-test", "bin/test"])))
+CASES_F1 = [
+    f1("F1.1: a test-writer task naming bin/test fails once, naming the task and the path",
+       [f1_line(2, "bin/test"), count(F1_LINE, 1), ("last", "RESULT: FAILED"), ("exit", 1)], BAD),
+    f1("F1.3: several paths split by commas and 'and', notes in parentheses are not paths",
+       [f1_line(2, "bin/test"), f1_line(2, "README.md"), count(F1_LINE, 2), contains("src/app.py", 0)],
+       plan((2, "test-writer", "`bin/a-test`, `bin/test` and `README.md` (only these three; not `src/app.py`)"))),
+    f1("F1.3 / edge: a path followed by a note in parentheses", [f1_line(1, "bin/test"), count(F1_LINE, 1)],
+       plan((1, "test-writer", "`bin/test` (about 90 lines)"))),
+    f1("F1.4: tasks with other owners are not judged", [matching(r"^\w+ test-writer-files\b", 0), ("last", "RESULT: OK")],
+       plan((1, "implementer", ticks(["README.md", "bin/test"])), (2, "refactorer", ticks(["src/app.py"])))),
+    f1("F1.4: a test-writer Files line naming only allowed paths gives no line",
+       [matching(r"^\w+ test-writer-files\b", 0), ("last", "RESULT: OK"), ("exit", 0)],
+       plan((1, "test-writer", ticks(["bin/x-test", "tests/a.py", "src/a_test.go"])))),
+    f1("F1.5 / edge: a plan with no test-writer task gives no line", [matching(r"^\w+ test-writer-files\b", 0)],
+       plan((1, "implementer", ticks(["bin/test"])))),
+    f1("F1.5: a feature job without plan.md gives no line", [matching(r"^\w+ test-writer-files\b", 0)], None),
+    *[f1(f"F1.6: the check runs at status '{status}'", [f1_line(2, "bin/test"), count(F1_LINE, 1)], BAD, status=status)
+      for status in ["plan", "build", "review", "docs", "awaiting-human-merge", "merged", "escalated", "abandoned"]],
+    f1("F1.6 scope: a bug job with a plan.md is not a feature job", [matching(r"^\w+ test-writer-files\b", 0)], BAD,
+       kind="bug"),
+    f1("edge: a two-digit task number indented four spaces", [f1_line(10, "bin/test"), count(F1_LINE, 1)],
+       plan(*[(n, "implementer", ticks(["src/app.py"])) for n in range(1, 10)], (10, "test-writer", ticks(["bin/test"])))),
+    f1("edge / Q2: a test-writer task among several owners is judged", [f1_line(1, "bin/test"), count(F1_LINE, 1)],
+       plan((1, "implementer, test-writer", ticks(["bin/x-test", "bin/test"])))),
+    f1("edge / Q2: a test-writer Files line with no backticked path warns once",
+       [count("WARN test-writer-files", 1), count(F1_LINE, 0)], plan((1, "test-writer", "the tests folder, as before"))),
+    f1("edge / Q2: a test-writer Files line with no paths at all warns once",
+       [count("WARN test-writer-files", 1), count(F1_LINE, 0)], plan((1, "test-writer", "none"))),
+    f1("edge / Q2: unbackticked text beside backticked paths is not a path", [count(F1_LINE, 0)],
+       plan((1, "test-writer", "`bin/x-test` plus README.md notes"))),
+]
+
+
+def guard_allows(path, project_name, job_id, factory):
+    """path-guard's tests mode on a write at path in the job's worktree: True if it allows it."""
+    full = path if path.startswith("/") else f"{factory}/worktrees/{project_name}/{job_id}/{path}"
+    payload = {"tool_name": "Write", "tool_input": {"file_path": full, "content": "x"}, "agent_type": "test-writer"}
+    env = {k: v for k, v in os.environ.items() if k not in ("FACTORY_JOB", "TMPDIR")}
+    env.update(CLAUDE_PROJECT_DIR=factory, FACTORY_JOB=job_id)
+    done = subprocess.run(["bash", GUARD, "tests", "test-writer"], input=json.dumps(payload), capture_output=True,
+                          text=True, env=env, cwd="/", timeout=60)
+    return done.returncode == 0
+
+
+def run_cases(cases, prefix):
+    for number, (name, job, checks) in enumerate(cases):
+        done = run_job(f"{prefix}-case{number}", job)
+        problems = [p for p in (problem((c[0], fill(c[1], ids) if isinstance(c[1], str) else c[1], *c[2:]),
+                                        done.stdout, done.returncode) for c in checks) if p]
+        verdict(name, problems, done.stdout + done.stderr)
+
+
+def same_verdicts_as_path_guard(project_name, job_id):
+    """F1.2 / edge: factory-check fails exactly the paths path-guard's tests mode refuses in the job's worktree."""
+    task = plan((1, "test-writer", ticks(F1_PATHS)))
+    verdicts = {p: guard_allows(p, project_name, job_id, git_root) for p in F1_PATHS}
+    return verdicts, f1("", [], task, project=project_name)[1]
+
+
+def later_sections():
+    put(os.path.join(git_root, "claude-config", "agents", "pr-shepherd.md"), SHEPHERD_WITH_TITLE)
+    gitrun(git_root, "add", "claude-config/agents/pr-shepherd.md")
+    gitrun(git_root, "commit", "-q", "-m", "title")
+    ids["{TITLE}"] = gitrun(git_root, "rev-parse", "HEAD")
+    run_cases(CASES_P1, "20260105")
+
+    # P1.8: pr-title lines are WARN only: the same job with a fine and a bad title has the same RESULT and exit.
+    for label, extra in [("a passing job", dict(worktree="real", outputs=True)), ("a failing job", {})]:
+        job_id = f"20260106-pair{next(pair_ids)}"
+        fine = run_job(job_id, dict(extra, version="{TITLE}", ci=titled("Fix the retry")))
+        bad = run_job(job_id, dict(extra, version="{TITLE}", ci=titled("See https://x.y/" + "q" * 70)))
+        warned = sum(1 for l in bad.stdout.splitlines() if l.startswith("WARN pr-title"))
+        last = lambda r: (r.stdout.splitlines() or [""])[-1]
+        problems = [] if warned and (last(fine), fine.returncode) == (last(bad), bad.returncode) else [
+            f"{warned} pr-title warning(s); fine: {last(fine)} exit {fine.returncode}, bad: {last(bad)} exit {bad.returncode}"]
+        verdict(f"P1.8: pr-title warnings change neither RESULT nor the exit status ({label})", problems,
+                "fine:\n" + fine.stdout + "\nbad:\n" + bad.stdout)
+
+    # F1.2: the verdict for every path is path-guard's own. path-guard runs here before the factory root has
+    # bin/observe-event, so these runs log nothing.
+    same = []
+    if GUARD is None:
+        print("skip F1.2: no path-guard.sh in claude-config/hooks/ or .claude/hooks/")
+    else:
+        for project_name, label in [("p", "a plain project"), ("tests", "edge: a project named like a test folder")]:
+            job_id = f"20260107-{project_name}-same"
+            verdicts, job = same_verdicts_as_path_guard(project_name, job_id)
+            same.append((label, job_id, verdicts, job))
+            if project_name == "p":
+                wrong = [p for p, allowed in verdicts.items() if allowed != F1_PATHS[p]]
+                verdict("F1.2: path-guard's tests mode gives the listed verdicts (fixture)",
+                        [f"path-guard differs from the spec's list on {wrong}"] if wrong else [], "")
+
+    # The factory root gets the rest of bin/ and the hooks, as the source repository has them, then the F1 cases run.
+    for name in os.listdir(os.path.join(root, "bin")):
+        src, dst = os.path.join(root, "bin", name), os.path.join(git_root, "bin", name)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy(src, dst)
+    for hooks in (os.path.join(root, "claude-config", "hooks"), os.path.join(root, ".claude", "hooks")):
+        if os.path.isdir(hooks):
+            for where in ("claude-config", ".claude"):
+                shutil.copytree(hooks, os.path.join(git_root, where, "hooks"), dirs_exist_ok=True)
+            break
+    for label, job_id, verdicts, job in same:
+        done = run_job(job_id, job)
+        lines = done.stdout.splitlines()
+        problems = []
+        for path, allowed in verdicts.items():
+            n = sum(1 for l in lines if re.match(rf"^FAIL test-writer-files: task 1: {re.escape(path)}(\s|$)", l))
+            if n != (0 if allowed else 1):
+                problems.append(f"{path}: {n} FAIL line(s), path-guard {'allows' if allowed else 'refuses'} it")
+        verdict(f"F1.2: factory-check's verdict on each path equals path-guard's ({label})", problems,
+                done.stdout + done.stderr)
+    run_cases(CASES_F1, "20260108")
+    events_path = os.path.join(git_root, "metrics", "events.jsonl")
+    try:
+        logged = [l for l in open(events_path, encoding="utf-8") if '"PathGuardBlock"' in l]
+    except OSError:
+        logged = []
+    verdict("F1: judging a plan logs no blocked event (factory-check is read-only)", [f"{len(logged)} event(s)"] if logged else [],
+            "".join(logged[:5]))
+
+    # F2.9: the SendMessage guard's event is a WARN, like the other guard blocks.
+    job_id = "20260109-message-guard"
+    os.makedirs(os.path.dirname(events_path), exist_ok=True)
+    with open(events_path, "a", encoding="utf-8") as handle:
+        for agent in ("foreman", "foreman", "implementer"):
+            handle.write(json.dumps({"time": "2026-12-17T10:00:00+00:00", "event": "MessageGuardBlock", "agent": agent,
+                                     "job": job_id, "session": "s-1", "tool": "SendMessage",
+                                     "target": "ad6cd16f8386af460", "error": None}) + "\n")
+    done = run_job(job_id, {})
+    lines = done.stdout.splitlines()
+    want = ["WARN MessageGuardBlock: foreman x2", "WARN MessageGuardBlock: implementer x1"]
+    missing = [w for w in want if w not in lines]
+    verdict("F2.9: a MessageGuardBlock event is reported as WARN", [f"missing {missing}"] if missing else [],
+            done.stdout)
+
+
 temp = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-test-"))
 try:
     git_root, plain_root = os.path.join(temp, "root"), os.path.join(temp, "plain")
     ids = make_root(git_root, True)
     make_root(plain_root, False)
+    partb_root = os.path.join(temp, "partb")
+    ids.update(make_partb_root(partb_root))
     os.makedirs(os.path.join(temp, "other"))  # a sibling of the factory root
     os.makedirs(git_root + "-other")  # shares the factory root's name as a string prefix
     os.symlink(git_root, os.path.join(temp, "link-to-root"))
@@ -696,6 +1048,264 @@ try:
         problems = [p for p in (problem((c[0], fill(c[1], ids) if isinstance(c[1], str) else c[1], *c[2:]),
                                         done.stdout, done.returncode) for c in checks) if p]
         verdict(name, problems, done.stdout + done.stderr)
+
+    # -----------------------------------------------------------------------------------------------------
+    # 2g. The removal-answer check (check A) and 2h. the guard-retry warning (check D), from the spec of job
+    # 20261218-part-b-developer-built. "A<n>" / "D<n>" is its acceptance criterion and "edge" one of its edge cases.
+    # These cases run in the partb root (see make_partb_root) unless they say otherwise. Defaults: feature job at
+    # Factory version PARTB, status awaiting-human-merge, foreman.state 'finished=gate-answered', no answer phrase.
+    # {JOB} is the case's job id and {WT} its worktree path (worktree="real"). events are lines appended to the
+    # partb root's metrics/events.jsonl for the run: dicts are written as JSON, strings as they are.
+    YES = f"{QUESTION} → Yes"
+    NO = f"{QUESTION} → No"
+    FAIL_A = f"FAIL removal-answer: no '{QUESTION} → Yes|No' in Decisions by the developer"
+    A_FAILS = count("FAIL removal-answer", 1)
+    NO_A_FAIL = count("FAIL removal-answer", 0)
+    A_QUIET = matching(r"^(FAIL|WARN) removal-answer\b", 0)  # nothing at FAIL or WARN level
+    A_SKIPPED = count("INFO removal-answer: skipped", 1)
+    WARN_A = "WARN removal-answer: answered Yes and merged, but {WT} is still there"
+    A_WARNS = [count(WARN_A, 1), count("WARN removal-answer", 1)]
+    NO_A_WARN = count("WARN removal-answer", 0)
+    GATE = "stage=gate\nwaiting=\nwaiting_since=\nfinished=gate-answered\n"
+    PASSING = dict(worktree="real", outputs=True, ci="CI: GREEN\n")  # a job whose other checks pass
+
+    def gate(*answers):
+        """The Decisions section: an approval entry for each answer phrase (or other text), in order."""
+        return "\n".join(f"- {past}: Merge gate (review/04-merge-gate.html): Approve. {a}" for a in answers)
+
+    def cleanup_row(outcome):
+        return ("cleanup", "dispatcher", outcome, "-")
+
+    REMOVED = cleanup_row("merged PR #5; worktree and branch removed")
+    WARN_JOB = dict(PASSING, status="merged", decisions=gate(YES), log=[*FINISHED_LOG, REMOVED])  # all of A10 hold
+
+    def a_case(name, checks, **job):
+        return case(name, checks, **{"root": "partb", "version": "{PARTB}", "state": GATE, **job})
+
+    CASES4 = [
+        # A1, A2, A3: a gate-answered part-B job with no answer phrase fails
+        a_case("A1/A2: awaiting-human-merge with finished=gate-answered and no phrase: FAIL line, exit 1",
+               [line(FAIL_A), A_FAILS, count("FAIL", 1), ("last", "RESULT: FAILED"), ("exit", 1)],
+               decisions=gate("no answer phrase here"), **PASSING),
+        a_case("A1/A2: merged and no phrase: FAIL line, exit 1",
+               [line(FAIL_A), A_FAILS, count("FAIL", 1), ("exit", 1)], status="merged", **PASSING),
+        a_case("A1/A2: merged, no foreman.state at all, no phrase: still FAILs (merged is answered)",
+               [line(FAIL_A)], status="merged", state=None),
+        a_case("A3: bug job at awaiting-human-merge, no phrase: FAIL", [line(FAIL_A), A_FAILS], kind="bug",
+               log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD]),
+        a_case("A3: bug job at merged, no phrase: FAIL", [line(FAIL_A), A_FAILS], kind="bug", status="merged",
+               log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD]),
+        a_case("edge: a short id of the part-B commit is a part-B version", [line(FAIL_A)], version="{PARTB8}"),
+        a_case("edge: no Decisions section at all: FAIL", [line(FAIL_A)], no_decisions=True),
+        a_case("edge: an empty Decisions section: FAIL", [line(FAIL_A)], decisions=""),
+
+        # A4: either answer passes
+        a_case("A4: '→ Yes' gives no FAIL, and the job passes (exit 0)",
+               [NO_A_FAIL, A_QUIET, count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)],
+               decisions=gate(YES), **PASSING),
+        a_case("A4: '→ No' gives no FAIL, and the job passes (exit 0)",
+               [NO_A_FAIL, A_QUIET, count("FAIL", 0), ("exit", 0)], decisions=gate(NO), **PASSING),
+        a_case("A4: '→ Yes' at merged gives no FAIL", [NO_A_FAIL], status="merged", decisions=gate(YES)),
+        a_case("A4: '→ No' in a bug job gives no FAIL", [NO_A_FAIL], kind="bug", decisions=gate(NO)),
+        *[a_case(f"A4: the phrase followed by '{after}' counts", [NO_A_FAIL], decisions=gate(f"{QUESTION} → {after}"))
+          for after in ["Yes.", "Yes, remove them", "No (keep it for now)", "No; developer"]],
+        a_case("A4: the phrase alone as the bullet's text counts", [NO_A_FAIL], decisions=f"- {past}: {YES}"),
+        a_case("edge: Request changes, then Approve: only the final entry has the phrase, no FAIL", [NO_A_FAIL],
+               decisions=f"- {past}: Merge gate: Request changes: rename the flag.\n" + gate(YES)),
+
+        # A5: the phrase outside the Decisions section does not count
+        a_case("A5: the phrase only in the Request: FAIL", [line(FAIL_A)], request=f"A request. {YES}"),
+        a_case("A5: the phrase only in a Log row: FAIL", [line(FAIL_A)],
+               log=[*FINISHED_LOG, ("gate", "foreman", f"merge gate answered: {YES}", "-")]),
+        a_case("A5: the phrase only in a bullet-style Log line: FAIL", [line(FAIL_A)],
+               log=["- {t} foreman: stack.md", "- {t} pr-shepherd: no PR: no remote", "- {t} foreman: " + YES]),
+        a_case("A5: in Decisions but not in a bullet entry: FAIL", [line(FAIL_A)],
+               decisions=f"- {past} go ahead\n\n{YES}"),
+
+        # A6: near-misses count as missing
+        *[a_case(f"A6: near-miss '{label}': FAIL", [line(FAIL_A), A_FAILS], decisions=gate(text))
+          for label, text in [("ASCII ->", f"{QUESTION} -> Yes"), ("lower-case yes", f"{QUESTION} → yes"),
+                              ("lower-case no", f"{QUESTION} → no"), ("→ Yesterday", f"{QUESTION} → Yesterday"),
+                              ("→ Noted", f"{QUESTION} → Noted"),
+                              ("reworded question", "Remove the worktree and the branch after you merge? → Yes"),
+                              ("reworded question, no question mark", "Remove the worktree and branch after you merge → Yes"),
+                              ("→ Maybe", f"{QUESTION} → Maybe"), ("no space after the arrow", f"{QUESTION} →Yes")]],
+
+        # A7: versions without part B are skipped (INFO), never FAIL or WARN
+        *[a_case(f"A7: Factory version {label}: INFO skipped, no FAIL or WARN", [A_SKIPPED, A_QUIET], version=value)
+          for label, value in [("whose foreman instructions lack the question", "{NOQ}"),
+                               ("with no foreman instructions", "{OLDB}"), ("not hex", "v2.0"),
+                               ("'unknown'", "unknown"),
+                               ("hex but not in the history", "1234567890abcdef1234567890abcdef12345678"),
+                               ("empty", ""), ("missing", None)]],
+        a_case("A7: no source repository (factory root not a git repository): INFO skipped, no FAIL or WARN",
+               [A_SKIPPED, A_QUIET, ("last-prefix", "RESULT: ")], root="plain"),
+        a_case("A7 / edge: an old version is skipped even when every A10 condition holds", [A_SKIPPED, A_QUIET],
+               **dict(WARN_JOB, version="{NOQ}")),
+
+        # A8: awaiting-human-merge with the gate not answered is skipped
+        a_case("A8: awaiting-human-merge, no foreman.state: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET], state=None),
+        a_case("A8: awaiting-human-merge, finished= empty: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET],
+               state="stage=gate\nwaiting=review/04-merge-gate.html\nwaiting_since=\nfinished=\n"),
+        a_case("A8: awaiting-human-merge, no finished key: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET],
+               state="stage=gate\n"),
+        a_case("A8 (Gate answered term): finished=stop-failed is not gate-answered: INFO skipped",
+               [A_SKIPPED, A_QUIET], state="stage=gate\nfinished=stop-failed\n"),
+
+        # A9: other statuses and job types print nothing at FAIL or WARN level
+        *[a_case(f"A9: status '{status}': no removal-answer FAIL or WARN", [A_QUIET], status=status)
+          for status in [s for s in STATUSES if s not in ("awaiting-human-merge", "merged")] + ["merged (PR #5)"]],
+        *[a_case(f"A9: a {kind} job at {status}: no removal-answer FAIL or WARN", [A_QUIET], kind=kind, status=status,
+                 log=[STACK])
+          for kind in ["release", "incident"] for status in ["awaiting-human-merge", "merged"]],
+
+        # A10, A11, A12, A13: answered Yes, merged, cleaned up, and the worktree is still there
+        a_case("A10: Yes, merged, a cleanup row without 'kept:' or 'per developer', worktree there: WARN naming it",
+               [*A_WARNS, NO_A_FAIL, count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)], **WARN_JOB),
+        a_case("A10: the same for a bug job", A_WARNS, **dict(WARN_JOB, kind="bug")),
+        a_case("A11: answered No: no WARN", [NO_A_WARN, NO_A_FAIL], **dict(WARN_JOB, decisions=gate(NO))),
+        a_case("A11: status awaiting-human-merge (gate answered): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, status="awaiting-human-merge")),
+        a_case("A11: no cleanup row: no WARN", [NO_A_WARN], **dict(WARN_JOB, log=FINISHED_LOG)),
+        a_case("A11 / edge: the last cleanup row says 'kept:' (sandboxed removal): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row(
+                   "merged PR #5; remove-worktree: kept: can't read tmux windows: error connecting to "
+                   "/private/tmp/tmux-501/default (Operation not permitted)")])),
+        a_case("A11: the last cleanup row says 'per developer': no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("merged PR #5; worktree and branch left in place per developer")])),
+        a_case("A11: the worktree directory is gone: no WARN", [NO_A_WARN], **dict(WARN_JOB, worktree="missing")),
+        a_case("A11: only the last cleanup row counts (an earlier 'kept:' row, then a plain one): WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("remove-worktree: kept: uncommitted changes"), REMOVED])),
+        a_case("A11: only the last cleanup row counts (a plain row, then a 'kept:' row): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, REMOVED, cleanup_row("remove-worktree: kept: uncommitted changes")])),
+        a_case("A12: the last cleanup row says 'failed:': WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("remove-worktree: failed: git worktree remove exited 1")])),
+        a_case("A12: 'worktree and branch left in place' without 'per developer': WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("developer merged PR #5; worktree and branch left in place")])),
+        a_case("A13: Yes, then No in a later entry: the last (No) decides, no WARN", [NO_A_WARN, NO_A_FAIL],
+               **dict(WARN_JOB, decisions=gate(YES, NO))),
+        a_case("A13: No, then Yes in a later entry: the last (Yes) decides, WARN", A_WARNS,
+               **dict(WARN_JOB, decisions=gate(NO, YES))),
+    ]
+
+    EV_OTHER = "20260105-otherjob"
+    TARGET = "/inst/jobs/{JOB}/notes.md"
+
+    def at(seconds):
+        """An events-record time, as bin/observe-event writes it, `seconds` after 09:00:00."""
+        return f"2026-12-18T09:{seconds // 60:02d}:{seconds % 60:02d}+11:00"
+
+    def ev(seconds, agent="foreman", target=TARGET, event="PathGuardBlock", job="{JOB}", **extra):
+        record = {"time": at(seconds) if isinstance(seconds, int) else seconds, "event": event, "agent": agent,
+                  "job": job, "session": "s-1", "tool": "Bash", "target": target, "error": "shell write blocked"}
+        for key in ("time", "job", "target"):
+            if extra.get(f"no_{key}"):
+                record.pop(key)
+        return record
+
+    GR = "WARN guard-retry"
+    NO_GR = matching(r"^\w+ guard-retry\b", 0)
+
+    def gr_line(agent, target, n, *times):
+        """The WARN line: agent, target, count, then the times (as hh:mm:ss) in order."""
+        return matching(rf"^WARN guard-retry: {re.escape(agent)} refused on {re.escape(target)} {n} times within 10 s "
+                        rf"\(.*" + r".*".join(re.escape(t) for t in times) + r".*\)$", 1)
+
+    def d_case(name, checks, events, **job):
+        return case(name, checks, **{"root": "partb", "version": "{PARTB}", "state": GATE, "decisions": gate(YES),
+                                     "events": events, **job})
+
+    CASES5 = [
+        d_case("D1: two PathGuardBlock events 10 s apart (inclusive): one WARN naming agent, target and times",
+               [count(GR, 1), gr_line("foreman", TARGET, 2, "09:00:00", "09:00:10")], [ev(0), ev(10)]),
+        d_case("D1: two events 3 s apart: one WARN", [count(GR, 1), gr_line("foreman", TARGET, 2, "09:00:00", "09:00:03")],
+               [ev(0), ev(3)]),
+        d_case("D1: two events in the same second: one WARN", [count(GR, 1)], [ev(5), ev(5)]),
+        d_case("D1: a dispatcher's retry on a relative target is named as recorded",
+               [count(GR, 1), gr_line("dispatcher", "jobs/{JOB}/job.md", 2, "09:01:00", "09:01:04")],
+               [ev(60, agent="dispatcher", target="jobs/{JOB}/job.md"),
+                ev(64, agent="dispatcher", target="jobs/{JOB}/job.md")]),
+        d_case("D2: 11 s apart: no WARN", [NO_GR], [ev(0), ev(11)]),
+        d_case("D3: different agents, same target: no WARN", [NO_GR], [ev(0), ev(2, agent="dispatcher")]),
+        d_case("D3: same agent, different targets: no WARN", [NO_GR], [ev(0), ev(2, target="/inst/jobs/{JOB}/other.md")]),
+        d_case("D4: both events for another job: no WARN", [NO_GR], [ev(0, job=EV_OTHER), ev(2, job=EV_OTHER)]),
+        d_case("D4: one event for this job, one for another: no WARN", [NO_GR], [ev(0), ev(2, job=EV_OTHER)]),
+        d_case("D4: one event for this job, one with job null: no WARN", [NO_GR], [ev(0), ev(2, job=None)]),
+        d_case("D4: one event for this job, one with no job field: no WARN", [NO_GR], [ev(0), ev(2, no_job=True)]),
+        d_case("D5: empty targets are never paired", [NO_GR], [ev(0, target=""), ev(2, target="")]),
+        d_case("D5: null targets are never paired", [NO_GR], [ev(0, target=None), ev(2, target=None)]),
+        d_case("D5: missing targets are never paired", [NO_GR], [ev(0, no_target=True), ev(2, no_target=True)]),
+        d_case("D6: a chain of three, each within 10 s of the one before: one WARN with the count 3",
+               [count(GR, 1), gr_line("foreman", TARGET, 3, "09:00:00", "09:00:16")], [ev(0), ev(8), ev(16)]),
+        d_case("D6: a chain of four: one WARN with the count 4", [count(GR, 1), contains(" 4 times within 10 s", 1)],
+               [ev(0), ev(5), ev(10), ev(15)]),
+        d_case("D7: two PushGuardBlock events are never paired", [NO_GR],
+               [ev(0, event="PushGuardBlock"), ev(2, event="PushGuardBlock")]),
+        d_case("D7: PathGuardBlock and PushGuardBlock on the same target are not paired", [NO_GR],
+               [ev(0), ev(2, event="PushGuardBlock")]),
+        d_case("D7: other events are never paired", [NO_GR],
+               [ev(0, event="PostToolUseFailure", agent="implementer"), ev(2, event="PostToolUseFailure", agent="implementer")]),
+        d_case("D8: an event with no time is not paired, and the check does not fail because of it",
+               [NO_GR, ("last-prefix", "RESULT: "), count("FAIL", 0), ("exit", 0)], [ev(0), ev(0, no_time=True)], **PASSING),
+        d_case("D8: an event with an unparseable time is not paired, and the check does not fail because of it",
+               [NO_GR, ("last-prefix", "RESULT: "), count("FAIL", 0), ("exit", 0)], [ev(0), ev("soon")], **PASSING),
+        d_case("D8: an event with a null time is not paired", [NO_GR, ("last-prefix", "RESULT: ")], [ev(0), ev(None)]),
+        d_case("D8: a pair still warns with an unparseable event between them", [count(GR, 1)],
+               [ev(0), ev("yesterday"), ev(4)]),
+        d_case("D9: the per-event count line is unchanged",
+               [line("WARN PathGuardBlock: foreman x2"), line("WARN PushGuardBlock: foreman x1"),
+                line("INFO PostToolUseFailure: implementer x1")],
+               [ev(0), ev(30), ev(40, event="PushGuardBlock"), ev(50, event="PostToolUseFailure", agent="implementer")]),
+        d_case("D11: a guard-retry WARN alone leaves RESULT OK and exit 0",
+               [count(GR, 1), count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)], [ev(0), ev(10)], **PASSING),
+        d_case("D12: a relative and an absolute spelling of one path are compared as recorded: no WARN", [NO_GR],
+               [ev(0, target="jobs/{JOB}/notes.md"), ev(2, target="/inst/jobs/{JOB}/notes.md")]),
+        d_case("D12: './x' and 'x' are different targets: no WARN", [NO_GR],
+               [ev(0, target="./jobs/{JOB}/notes.md"), ev(2, target="jobs/{JOB}/notes.md")]),
+        d_case("edge (concurrency): a pair still warns when the record ends in a half-written line",
+               [count(GR, 1), ("last-prefix", "RESULT: ")], [ev(0), ev(6), '{"time": "2026-12-18T09:00:0']),
+        d_case("edge (concurrency): a line that is not JSON is skipped", [count(GR, 1), ("last-prefix", "RESULT: ")],
+               ["not json at all", ev(0), ev(6)]),
+    ]
+
+    events_path = os.path.join(partb_root, "metrics", "events.jsonl")
+    for number, (name, job, checks) in enumerate(CASES4 + CASES5):
+        job_id = f"20260105-case{number}"
+        where = ids.copy()
+        where.update({"{JOB}": job_id, "{WT}": os.path.join(temp, "wt", job_id)})
+        # Each case gets an events record holding only its own lines (none: no record), so cases stay independent.
+        # A string as the last line is written with no line break after it: a line another session is still writing.
+        if os.path.exists(events_path):
+            os.remove(events_path)
+        items = job.get("events") or []
+        if items:
+            os.makedirs(os.path.dirname(events_path), exist_ok=True)
+            text = "\n".join(fill(i if isinstance(i, str) else json.dumps(i, ensure_ascii=False), where) for i in items)
+            put(events_path, text + ("" if isinstance(items[-1], str) else "\n"))
+        state = job.get("state")
+        job = {k: v for k, v in job.items() if k != "events" and not (k == "state" and v is None)}
+        if state is not None:
+            job["state"] = state
+        job["decisions"] = job.get("decisions", f"- {past} go ahead").replace("{t}", past)
+        done = run_job(job_id, job)
+
+        def filled(c):
+            if not isinstance(c[1], str):
+                return c
+            text = c[1]
+            if c[0] == "regex":  # placeholders inside a pattern were escaped with it
+                text = fill(text, {re.escape(k): re.escape(v) for k, v in where.items()})
+            return (c[0], fill(text, where), *c[2:])
+        problems = [p for p in (problem(filled(c), done.stdout, done.returncode) for c in checks) if p]
+        verdict(name, problems, done.stdout + done.stderr)
+
+    # D10: no events record at all (the git root has no metrics/ folder): nothing from check D.
+    assert not os.path.exists(os.path.join(git_root, "metrics")), "fixture: the git root must have no events record"
+    done = run_job("20260105-noevents", {"status": "merged"})
+    verdict("D10: a missing events record prints nothing for guard-retry",
+            [p for p in (problem(c, done.stdout, done.returncode) for c in (NO_GR, ("last-prefix", "RESULT: "))) if p],
+            done.stdout + done.stderr)
+    later_sections()
 finally:
     shutil.rmtree(temp, ignore_errors=True)
 # ---------------------------------------------------------------------------------------------------------
@@ -724,7 +1334,8 @@ def installed_checks():
         xdg, home = os.path.join(area, "xdg"), os.path.join(area, "home")
         os.makedirs(home)
         env = dict(GIT_ENV, XDG_DATA_HOME=xdg, HOME=home)
-        done = subprocess.run(["bash", os.path.join(src, "bin", "install")], cwd=src, env=env, capture_output=True, text=True)
+        done = subprocess.run(["bash", os.path.join(src, "bin", "install")], cwd=src, env=env, capture_output=True, text=True,
+                              timeout=LIMIT)
         inst = os.path.join(xdg, "ai-factory")
         if done.returncode != 0:
             return [("16: bin/install makes the install the checks run from", False, done.stderr)]
@@ -735,20 +1346,20 @@ def installed_checks():
         payload = {"hook_event_name": "PostToolUseFailure", "session_id": "s-1", "cwd": "/x", "agent_type": "implementer",
                    "tool_name": "Bash", "tool_input": {"command": "false"}, "error": "exit 1"}
         observed = subprocess.run([os.path.join(inst, "bin", "observe-event")], input=json.dumps(payload), cwd=inst, env=env,
-                                  capture_output=True, text=True)
+                                  capture_output=True, text=True, timeout=LIMIT)
         events = os.path.join(inst, "metrics", "events.jsonl")
         results.append(("16: observe-event run from the install creates metrics/events.jsonl in the install",
                         observed.returncode == 0 and os.path.isfile(events), observed.stderr))
         checked = subprocess.run([os.path.join(inst, "bin", "factory-check"), INSTALL_JOB], cwd=inst, env=env,
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, timeout=LIMIT)
         results.append(("16: factory-check run from the install finds a job that exists only in the install",
                         "no job.md" not in (checked.stdout + checked.stderr) and "RESULT:" in checked.stdout, checked.stdout + checked.stderr))
         state = subprocess.run([os.path.join(inst, "bin", "foreman-state"), INSTALL_JOB, "stage=build"], cwd=inst, env=env,
-                               capture_output=True, text=True)
+                               capture_output=True, text=True, timeout=LIMIT)
         results.append(("16: foreman-state run from the install writes the install's job folder",
                         state.returncode == 0 and os.path.isfile(os.path.join(inst, "jobs", INSTALL_JOB, "foreman.state")), state.stderr))
         report_run = subprocess.run([os.path.join(inst, "bin", "assess"), "open-suggestions"], cwd=inst, env=env,
-                                    capture_output=True, text=True)
+                                    capture_output=True, text=True, timeout=LIMIT)
         results.append(("16: assess run from the install reads the install's jobs/", report_run.returncode == 0, report_run.stderr))
         results.append(("16: none of them wrote to the source repository", sorted(os.listdir(src)) == src_listing and
                         not os.path.exists(os.path.join(src, "metrics")) and not os.path.exists(os.path.join(src, "jobs", INSTALL_JOB)),
@@ -759,6 +1370,550 @@ def installed_checks():
 
 
 for name, ok, detail in installed_checks():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
+
+# ---------------------------------------------------------------------------------------------------------
+# 2h. Review round 1 of job 20261217-improvement-checks-hooks. "F1.10" and "F1.11" are acceptance criteria of its
+# spec, "edge" one of its edge cases.
+# F1.10: a job's worktree is a linked worktree of a project whose main checkout's config (which the worktree shares)
+# names a command for fsmonitor, an external diff, a diff driver named in .gitattributes, a textconv filter and a
+# clean filter. Each command creates its own marker file. The worktree has a commit on top of Base (a deleted test,
+# a secret-pattern file, a skip marker) and uncommitted changes. An identical repository without that config, built
+# with the same fixed commit dates so Base and every commit id are equal, gives the findings to compare with.
+GIT_FIXED = dict(GIT_ENV, GIT_AUTHOR_DATE="2026-12-01T10:00:00 +0000", GIT_COMMITTER_DATE="2026-12-01T10:00:00 +0000")
+COMMANDS = ("fsmonitor", "external-diff", "diff-driver", "textconv", "clean-filter")
+NAMED = COMMANDS[:4]  # the ones F1.10 names; a clean filter is its edge case ("at least")
+GIT_FINDINGS = r"^(FAIL|WARN|INFO) (branch|uncommitted|base|read-only-job|test-deleted|secret-file|test-skipped)\b"
+FEATURE_JOB, RELEASE_JOB = "20261218-gitcfg-feature", "20261218-gitcfg-release"
+
+
+def git_fixed(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, env=GIT_FIXED, check=True, capture_output=True, text=True,
+                          timeout=LIMIT).stdout.strip()
+
+
+def command_scripts(area):
+    """One script per kind of command; each creates <area>/marker-<kind> and passes its input through."""
+    scripts = {}
+    for kind in COMMANDS:
+        path = os.path.join(area, "commands", kind)
+        put(path, "#!/bin/sh\n"
+                  f": > '{os.path.join(area, 'marker-' + kind)}'\n"
+                  'if [ "$#" -eq 0 ]; then cat; elif [ "$#" -eq 1 ] && [ -f "$1" ]; then cat "$1"; fi\n'
+                  "exit 0\n")
+        os.chmod(path, 0o755)
+        scripts[kind] = path
+    return scripts
+
+
+def markers(area):
+    return [k for k in COMMANDS if os.path.exists(os.path.join(area, "marker-" + k))]
+
+
+def clear_markers(area):
+    for kind in COMMANDS:
+        if os.path.exists(os.path.join(area, "marker-" + kind)):
+            os.remove(os.path.join(area, "marker-" + kind))
+
+
+def command_repo(where, factory, scripts):
+    """A project at where/project with commits base and work, and linked worktrees on work for the feature job, the
+    release job and a probe under factory/worktrees/p/, each with uncommitted changes. With scripts, the main
+    checkout's config names them. Returns the base commit and the worktree paths."""
+    main = os.path.join(where, "project")
+    put(os.path.join(main, ".gitattributes"), "*.txt diff=tv\n*.py diff=evil\n*.dat filter=evilclean\n")
+    put(os.path.join(main, "tests", "test_example.py"), "def test_example():\n    assert True\n")
+    put(os.path.join(main, "notes.txt"), "a\n")
+    put(os.path.join(main, "data.dat"), "d\n")
+    put(os.path.join(main, "README.md"), "# p\n")
+    git_fixed(main, "init", "-q", "-b", "main")
+    git_fixed(main, "add", "-A")
+    git_fixed(main, "commit", "-q", "-m", "base")
+    base = git_fixed(main, "rev-parse", "HEAD")
+    git_fixed(main, "checkout", "-q", "-b", "work")
+    git_fixed(main, "rm", "-q", "tests/test_example.py")
+    put(os.path.join(main, "id_rsa"), "placeholder\n")
+    put(os.path.join(main, "tests", "test_new.py"), "import pytest\n\n@pytest.mark.skip\ndef test_new():\n    assert True\n")
+    put(os.path.join(main, "notes.txt"), "a\nb\n")
+    git_fixed(main, "add", "-A")
+    git_fixed(main, "commit", "-q", "-m", "work")
+    git_fixed(main, "checkout", "-q", "main")
+    worktrees = {}
+    for job, branch in ((FEATURE_JOB, f"factory/{FEATURE_JOB}"), (RELEASE_JOB, f"factory/{RELEASE_JOB}"),
+                        ("probe", "probe")):
+        path = os.path.join(factory, "worktrees", "p", job)
+        git_fixed(main, "worktree", "add", "-q", "-b", branch, path, "work")
+        put(os.path.join(path, "README.md"), "# p\nchanged\n")
+        put(os.path.join(path, "data.dat"), "d\nchanged\n")
+        put(os.path.join(path, "notes.txt"), "a\nb\nc\n")
+        worktrees[job] = path
+    if scripts:
+        for key, kind in (("core.fsmonitor", "fsmonitor"), ("diff.external", "external-diff"),
+                          ("diff.evil.command", "diff-driver"), ("diff.tv.textconv", "textconv"),
+                          ("filter.evilclean.clean", "clean-filter")):
+            git_fixed(main, "config", key, scripts[kind])
+    return base, worktrees
+
+
+def check_job(factory, job_id, env=None):
+    """Run the check on job_id; (exit code, output lines), exit None if it ran past the limit."""
+    try:
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), job_id],
+                              capture_output=True, text=True, cwd=factory, env=env or GIT_ENV, timeout=LIMIT)
+        return done.returncode, (done.stdout + done.stderr).splitlines()
+    except subprocess.TimeoutExpired:
+        return None, [f"(ran past {LIMIT} s)"]
+
+
+def copy_bin(factory):
+    os.makedirs(os.path.join(factory, "bin"))
+    for name in os.listdir(os.path.join(root, "bin")):
+        if os.path.isfile(os.path.join(root, "bin", name)):
+            shutil.copy(os.path.join(root, "bin", name), os.path.join(factory, "bin", name))
+
+
+def write_job(factory, job_id, kind, worktree, branch, base, plan_text=None):
+    put(os.path.join(factory, "jobs", job_id, "job.md"), JOB2.format(
+        id=job_id, kind=kind, project_path="", worktree=worktree, branch=branch, base=base, version="",
+        status="build", opened=past, log=log_text([STACK, IMPL]), request="A request.", decisions=f"- {past} go ahead"))
+    if plan_text is not None:
+        put(os.path.join(factory, "jobs", job_id, "plan.md"), plan_text)
+
+
+def command_config_checks():
+    area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-gitcfg-test-"))
+    results = []
+    try:
+        scripts = command_scripts(area)
+        runs = {}
+        for label in ("plain", "commands"):
+            factory = os.path.join(area, label, "root")
+            copy_bin(factory)
+            base, worktrees = command_repo(os.path.join(area, label), factory, scripts if label == "commands" else None)
+            write_job(factory, FEATURE_JOB, "feature", worktrees[FEATURE_JOB], f"factory/{FEATURE_JOB}", base)
+            # No Branch field: a read-only job, so changed files give read-only-job and the branch gives branch.
+            write_job(factory, RELEASE_JOB, "release", worktrees[RELEASE_JOB], "", base)
+            if label == "commands":  # the fixture: plain git in the probe worktree runs every command named
+                probe = worktrees["probe"]
+                for args in (["status", "--porcelain"], ["diff", "-U0", base], ["diff", "--no-ext-diff", "-U0", base]):
+                    subprocess.run(["git", *args], cwd=probe, env=GIT_ENV, capture_output=True, text=True, timeout=LIMIT)
+                ran = markers(area)
+                results.append(("F1.10 fixture: plain git in the repository runs each command its config names",
+                                ran == list(COMMANDS), f"markers made: {ran}"))
+                clear_markers(area)
+            runs[label] = {job: check_job(factory, job) for job in (FEATURE_JOB, RELEASE_JOB)}
+        left = markers(area)
+        plain, commands = runs["plain"], runs["commands"]
+        found = {label: {job: [l for l in lines if re.match(GIT_FINDINGS, l)] for job, (_, lines) in run.items()}
+                 for label, run in runs.items()}
+        want_plain = {FEATURE_JOB: ["WARN uncommitted", "FAIL test-deleted: tests/test_example.py", "FAIL secret-file: id_rsa",
+                                    "WARN test-skipped: tests/test_new.py"],
+                      RELEASE_JOB: ["FAIL branch", "FAIL read-only-job"]}
+        missing = [f"{job}: {w}" for job, wants in want_plain.items() for w in wants
+                   if not any(l.startswith(w) for l in found["plain"][job])]
+        results.append(("F1.10 fixture: the repository without that config gives the findings compared below",
+                        not missing, f"missing {missing}; got {found['plain']}"))
+        done_ok = all(code in (0, 1) and lines and lines[-1].startswith("RESULT: ") for code, lines in commands.values())
+        results.append(("F1.10: factory-check completes on worktrees whose repository config runs commands",
+                        done_ok, str({job: (code, lines[-3:]) for job, (code, lines) in commands.items()})))
+        ran = [k for k in left if k in NAMED]
+        results.append(("F1.10: no fsmonitor, external diff, diff-driver command or textconv filter the shared config "
+                        "names has run", not ran, f"markers made: {ran}"))
+        results.append(("F1.10 / edge: no clean filter named in the repository's attributes has run",
+                        "clean-filter" not in left, f"markers made: {left}"))
+        for job, label in ((FEATURE_JOB, "uncommitted, test-deleted, secret-file, test-skipped and base"),
+                           (RELEASE_JOB, "branch and read-only-job")):
+            same = found["commands"][job] == found["plain"][job]
+            results.append((f"F1.10: the {label} findings are the same as for an identical repository without that config",
+                            same, f"with config: {found['commands'][job]}; without: {found['plain'][job]}"))
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+    return results
+
+
+# F1.11: where the root has an installed path-guard under .claude/hooks/, it judges even when claude-config/ holds a
+# path-guard stand-in that allows every write. With no installed copy (the source repository), claude-config/ judges:
+# its stand-in there refuses every write, so even an allowed test path gets a FAIL line.
+def installed_guard_checks():
+    hooks = next((p for p in (os.path.join(root, "claude-config", "hooks"), os.path.join(root, ".claude", "hooks"))
+                  if os.path.isfile(os.path.join(p, "path-guard.sh"))), None)
+    if hooks is None:
+        return [("F1.11: a path-guard to install", False, "no path-guard.sh in claude-config/hooks/ or .claude/hooks/")]
+    area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-guard-test-"))
+    results = []
+    env = {k: v for k, v in GIT_ENV.items() if k != "TMPDIR"}  # the root sits in the temp area
+    try:
+        for number, (name, installed, stand_in_exit, path) in enumerate((
+                ("F1.11: an install's .claude/hooks/ path-guard judges, not a claude-config/ stand-in that allows "
+                 "every write: README.md still fails", True, 0, "README.md"),
+                ("F1.11 / edge: with no installed path-guard (the source repository), the claude-config/ copy judges",
+                 False, 2, "bin/x-test"))):
+            factory = os.path.join(area, str(number), "root")
+            copy_bin(factory)
+            if installed:
+                shutil.copytree(hooks, os.path.join(factory, ".claude", "hooks"))
+            shutil.copytree(hooks, os.path.join(factory, "claude-config", "hooks"))
+            stand_in = os.path.join(factory, "claude-config", "hooks", "path-guard.sh")
+            put(stand_in, f"#!/usr/bin/env bash\n# stand-in path-guard: exit {stand_in_exit} on every write\n"
+                          f"cat > /dev/null\nexit {stand_in_exit}\n")
+            os.chmod(stand_in, 0o755)
+            job_id = "20261218-guard-copy"
+            worktree = os.path.join(factory, "worktrees", "p", job_id)
+            os.makedirs(worktree)
+            write_job(factory, job_id, "feature", worktree, f"factory/{job_id}", "abc",
+                      plan((1, "test-writer", ticks([path]))))
+            code, lines = check_job(factory, job_id, env)
+            n = sum(1 for l in lines if re.match(rf"^FAIL test-writer-files: task 1: {re.escape(path)}(\s|$)", l))
+            results.append((name, n == 1, f"{n} FAIL test-writer-files line(s) for {path}; output {lines}"))
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+    return results
+
+
+for name, ok, detail in command_config_checks() + installed_guard_checks():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
+
+# ---------------------------------------------------------------------------------------------------------
+# 2i. The observations check (O1) and the known-failures WARN (O5 (a)), from the spec of job
+# 20261218-notify-sandbox-checks. "N" in a case name is its acceptance criterion N, "edge" one of its edge cases.
+# They run in a factory root holding all of bin/ (factory-check may use bin/assess, as an install has it) with two
+# commits, OLD without pr-shepherd and NEW with it. Jobs default to a finished feature job on NEW; a "passing" job also
+# has a real worktree, every output and a green ci.md, so its check passes but for what a case adds. Only the wiring of
+# the observations check is tested here; its rules are tested in bin/assess-test.
+OBS_LINE = "FAIL observations"
+OBS_ANY = r"^\w+ observations\b"
+KF = "WARN known-failures"
+KF_ANY = r"^\w+ known-failures\b"
+OBS_BAD = "".join(l + "\n" for l in ("OBSERVATIONS", "", "**O1 — should-fix**", "- **Suggestion:** x.",
+                                     "- **developer-built:** hooks", "**O2 (nit): y.**", "- developer-built:", "check"))
+OBS_BAD_LINES = [3, 5, 7]  # its three problems: a bad header, a bad kind and an empty value
+OBS_SHARED = "".join(l + "\n" for l in (
+    "OBSERVATIONS", "", "**O1: should-fix**", "- developer-built: hook", "", "### O2 — nit", "",
+    "**O3 (nit): x.**", "- **developer-built:** check (in factory-check)", "", "**O4 (nit): y.**",
+    "  - **Developer-built:** hook", "- **developer-built:** check", "", "**O5 (nit): z.**", "- **developer-built:**",
+    "hook"))
+OBS_VALID = "".join(l + "\n" for l in (
+    "OBSERVATIONS", "", "O1 (should-fix) category: automated checks", "Suggestion: a hook.", "developer-built: hook", "",
+    "**O2 (blocking): bold title.**", "- **Suggestion:** a check.", "- **Developer-built:** check", "",
+    "**O3 (nit): no category, a script.**", "- Suggestion: a script.", "- DEVELOPER-BUILT: script", "",
+    "RECOMMEND IMPROVEMENT: no"))
+STEPS = "**Known environment failures:** `alpha-test` can hang here, and `beta-check` crashes in the sandbox.\n"
+
+
+def stack_md(*fields):
+    """A stack.md with a Tests line (its backticked command is not in the field) and the given field text."""
+    return "# Stack: p\n\n- **Tests:** `bash bin/test`\n\n" + "".join(fields) + "\n**Baseline:** all green.\n"
+
+
+def notify_sandbox_checks():
+    area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-obs-test-"))
+    results = []
+    try:
+        factory = os.path.join(area, "root")
+        copy_bin(factory)
+        gitrun(factory, "init", "-q", "-b", "main")
+        put(os.path.join(factory, "README.md"), "# factory\n")
+        gitrun(factory, "add", "-A")
+        gitrun(factory, "commit", "-q", "-m", "old")
+        old = gitrun(factory, "rev-parse", "HEAD")
+        put(os.path.join(factory, "claude-config", "agents", "pr-shepherd.md"), "# pr-shepherd\n")
+        gitrun(factory, "add", "claude-config/agents/pr-shepherd.md")
+        gitrun(factory, "commit", "-q", "-m", "new")
+        new = gitrun(factory, "rev-parse", "HEAD")
+        project = os.path.join(area, "project")
+        put(os.path.join(project, "tests", "test_example.py"), "def test_example():\n    assert True\n")
+        gitrun(project, "init", "-q", "-b", "main")
+        gitrun(project, "add", ".")
+        gitrun(project, "commit", "-q", "-m", "base")
+        base = gitrun(project, "rev-parse", "HEAD")
+        numbering = iter(range(10000))
+
+        def write_file(path, content):
+            if content == "dir":
+                os.makedirs(path)
+            elif isinstance(content, bytes):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as handle:
+                    handle.write(content)
+            else:
+                put(path, content)
+
+        def make_job(kind="feature", status="awaiting-human-merge", version="new", passing=False, log=None, ci=None,
+                     stack=None, observations=None, plan=None):
+            """Write a job as the arguments say; returns its id. ci, stack and observations: text, bytes, 'dir' or None
+            (no file). A passing job has a real worktree, every output and ci.md 'CI: GREEN' unless ci says otherwise."""
+            job_id = f"20260110-obs{next(numbering)}"
+            folder = os.path.join(factory, "jobs", job_id)
+            worktree = f"/nonexistent/{job_id}"
+            if passing:
+                worktree = os.path.join(area, "wt", job_id)
+                gitrun(project, "worktree", "add", "-q", "-b", f"factory/{job_id}", worktree, base)
+                for output in ["stack.md", *OUTPUTS[kind]]:
+                    put(os.path.join(folder, output), "content\n")
+                ci = "CI: GREEN\n" if ci is None else ci
+            stamp = {"new": new, "old": old}.get(version, version)
+            put(os.path.join(folder, "job.md"), JOB2.format(
+                id=job_id, kind=kind, project_path="", worktree=worktree, branch=f"factory/{job_id}", base=base,
+                version="" if stamp is None else f"- **Factory version:** {stamp}\n", status=status, opened=past,
+                log=log_text(log or FINISHED_LOG), request="A request.", decisions=f"- {past} go ahead"))
+            for name, content in (("ci.md", ci), ("stack.md", stack), ("observations.md", observations),
+                                  ("plan.md", plan)):
+                if content is not None:
+                    path = os.path.join(folder, name)
+                    if os.path.isfile(path):
+                        os.remove(path)
+                    write_file(path, content)
+            return job_id
+
+        def check(*args):
+            done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), *args],
+                                  capture_output=True, text=True, errors="replace", cwd=factory, env=GIT_ENV, timeout=LIMIT)
+            return done.returncode, done.stdout.splitlines(), done.stderr
+
+        def assess(job_id):
+            done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "assess"), "check-observations",
+                                   job_id], capture_output=True, text=True, cwd=factory, env=GIT_ENV, timeout=LIMIT)
+            return done.returncode, done.stdout.splitlines()
+
+        def numbers(line, job_id):
+            return [int(n) for n in re.findall(r"\b\d+\b", line.replace(job_id, " "))]
+
+        def add(name, ok, detail=""):
+            results.append((name, ok, detail))
+
+        def last(lines):
+            return lines[-1] if lines else ""
+
+        def show(code, lines, err=""):
+            return f"exit {code}: " + " | ".join(lines[-25:]) + (f" stderr {err[-300:]!r}" if err else "")
+
+        # Fixtures: a passing job passes, and keeps passing with a valid observations.md
+        job = make_job(passing=True)
+        code, lines, err = check(job)
+        add("O1 fixture: a passing job without observations.md gives RESULT: OK, exit 0",
+            code == 0 and last(lines) == "RESULT: OK", show(code, lines, err))
+
+        # 1 / 9: no observations line for a valid, missing or empty file
+        for label, text in (("a valid file (plain-line, bold-title and no-category shapes)", OBS_VALID),
+                            ("no observations.md", None), ("an empty observations.md", "")):
+            job = make_job(passing=True, observations=text)
+            code, lines, err = check(job)
+            add(f"1 / 9: {label} gives no observations line and RESULT: OK",
+                not [l for l in lines if re.match(OBS_ANY, l)] and code == 0 and last(lines) == "RESULT: OK",
+                show(code, lines, err))
+
+        # 9: each problem is one FAIL observations line, and the result is FAILED with exit 1
+        job = make_job(passing=True, observations=OBS_BAD)
+        code, lines, err = check(job)
+        found = [l for l in lines if l.startswith(OBS_LINE)]
+        add("9: each problem is one 'FAIL observations:' line naming its line number (3 problems, 3 lines)",
+            len(found) == 3 and all(l.startswith(OBS_LINE + ":") for l in found)
+            and sorted(min([n for n in numbers(l, job) if n in OBS_BAD_LINES] or [0]) for l in found) == OBS_BAD_LINES,
+            show(code, lines, err))
+        add("9 (Q2): an otherwise passing job with observations problems gives RESULT: FAILED, exit 1",
+            code == 1 and last(lines) == "RESULT: FAILED", show(code, lines, err))
+        for kind in ("feature", "bug", "release", "incident"):
+            for status in ("new", "build", "awaiting-human-approval", "awaiting-human-merge", "merged", "abandoned",
+                           "shipped"):
+                job = make_job(kind=kind, status=status, observations=OBS_BAD, log=[STACK, IMPL])
+                code, lines, err = check(job)
+                add(f"9: a {kind} job at status '{status}' gets the 3 FAIL observations lines and RESULT: FAILED",
+                    sum(1 for l in lines if l.startswith(OBS_LINE)) == 3 and code == 1 and last(lines) == "RESULT: FAILED",
+                    show(code, lines, err))
+        bad = [("not UTF-8", b"**O1 (nit): x.**\n- developer-built: hook\n\xff\xfe broken\n"), ("a directory", "dir")]
+        if os.geteuid() != 0:  # root reads a file whatever its mode
+            bad.append(("unreadable", "unreadable"))
+        for label, content in bad:
+            job = make_job(passing=True, observations=None if content == "unreadable" else content)
+            path = os.path.join(factory, "jobs", job, "observations.md")
+            if content == "unreadable":
+                put(path, "**O1 (nit): x.**\n- developer-built: hook\n")
+                os.chmod(path, 0)
+            code, lines, err = check(job)
+            if content == "unreadable":
+                os.chmod(path, 0o600)
+            add(f"9 / edge: an observations.md that is {label} gives one FAIL saying so",
+                sum(1 for l in lines if re.match(OBS_ANY, l)) == 1 and sum(1 for l in lines if l.startswith(OBS_LINE)) == 1
+                and "Traceback" not in err and last(lines) == "RESULT: FAILED", show(code, lines, err))
+
+        # 9: `factory-check --plan` output is unchanged by observations.md
+        plan_text = plan((1, "implementer", ticks(["src/app.py"])), (2, "test-writer", ticks(["bin/x-test", "bin/test"])))
+        job = make_job(status="build", passing=True, plan=plan_text)
+        without = check("--plan", job)
+        put(os.path.join(factory, "jobs", job, "observations.md"), OBS_BAD)
+        with_bad = check("--plan", job)
+        add("9: 'factory-check --plan' gives the same output and exit with or without observations problems",
+            without == with_bad and not [l for l in with_bad[1] if re.match(OBS_ANY, l)],
+            f"without: {show(*without)}; with: {show(*with_bad)}")
+
+        # 10: a shared fixture gives the same problems, with the same line numbers, in factory-check and bin/assess
+        job = make_job(observations=OBS_SHARED)
+        code, lines, err = check(job)
+        at = {3, 6, 9, 12, 13, 16}  # the lines of OBS_SHARED's problems; other numbers in a line are not line numbers
+        from_check = sorted(tuple(sorted(set(numbers(l, job)) & at)) for l in lines if l.startswith(OBS_LINE))
+        a_code, a_lines = assess(job)
+        from_assess = sorted(tuple(sorted(set(numbers(l, job)) & at)) for l in a_lines if l.startswith("FAIL"))
+        add("10: factory-check and 'bin/assess check-observations' report the same problems with the same line numbers",
+            bool(from_check) and from_check == from_assess and a_code == 1,
+            f"factory-check {from_check}; assess {from_assess} (exit {a_code}): {' | '.join(a_lines)}")
+        add("10: the shared fixture has its five problems (two headers, a kind, two markers, an empty value)",
+            from_check == [(3,), (6,), (9,), (12, 13), (16,)], str(from_check))
+
+        # O5 (a): the known-failures WARN. want: None (no known-failures line at all), 0 (no WARN), or a dict with
+        # 'names' (each named, in order), 'quote' (ci.md's first line), 'has' and 'absent' (text in or not in the line),
+        # 'once' (each name exactly once).
+        def kf(name, stack, ci, want, **job):
+            job_id = make_job(stack=stack, ci=ci, **job)
+            code, lines, err = check(job_id)
+            found = [l for l in lines if l.startswith(KF)]
+            problems = []
+            if want is None:
+                if [l for l in lines if re.match(KF_ANY, l)]:
+                    problems.append("a known-failures line")
+            elif want == 0:
+                if found:
+                    problems.append("a known-failures WARN")
+            elif len(found) != 1:
+                problems.append(f"{len(found)} WARN known-failures lines, expected 1")
+            else:
+                warn = found[0]
+                at = [warn.find(n) for n in want.get("names", [])]
+                if -1 in at or at != sorted(at):
+                    problems.append(f"names {want.get('names')} not all named in order")
+                if want.get("once") and any(warn.count(n) != 1 for n in want["names"]):
+                    problems.append("a name named more than once")
+                if want.get("quote") is not None and want["quote"] not in warn:
+                    problems.append(f"ci.md's first line {want['quote']!r} not quoted")
+                problems += [f"{t!r} missing" for t in want.get("has", []) if t not in warn]
+                problems += [f"{t!r} present" for t in want.get("absent", []) if t in warn]
+            if "Traceback" in err or not last(lines).startswith("RESULT: "):
+                problems.append("no result line, or a traceback")
+            add(name, not problems, "; ".join(problems) + ": " + show(code, lines, err))
+            return code, lines
+
+        NAMES = ["alpha-test", "beta-check"]
+        NOT_GREEN = "NO PR: no remote\n"
+        # 36: finished feature and bug jobs
+        kf("36: stack.md names steps and ci.md is NO PR: one WARN quoting ci.md's first line and naming each step",
+           stack_md(STEPS), NOT_GREEN, {"names": NAMES, "quote": "NO PR: no remote", "absent": ["bash bin/test"]})
+        kf("36: a bug job gets the WARN too", stack_md(STEPS), NOT_GREEN, {"names": NAMES}, kind="bug",
+           log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD])
+        for status in ("awaiting-human-approval", "done", "merged"):
+            kf(f"36: finished status '{status}' gets the WARN", stack_md(STEPS), NOT_GREEN, {"names": NAMES}, status=status)
+        # 37: missing or empty ci.md
+        for label, ci_text in (("missing", None), ("empty", "")):
+            code, lines = kf(f"37: a {label} ci.md gives the WARN, saying ci.md is missing", stack_md(STEPS), ci_text,
+                             {"names": NAMES, "has": ["ci.md", "missing"]})
+            add(f"37: a {label} ci.md also keeps the ci-record WARN", LINE_CI_MISSING in lines, show(code, lines))
+        # 38: what counts as not green
+        for first in ("NO PR: no remote", "CI: NO CI", "CI: PENDING", "CI: ESCALATED", "CI: green", "Something else"):
+            kf(f"38: ci.md first line '{first}' is not green: WARN quoting it", stack_md(STEPS), first + "\nmore\n",
+               {"names": NAMES, "quote": first})
+        kf("38: 'CI: GREEN' after a byte-order mark is not green", stack_md(STEPS), "﻿CI: GREEN\n",
+           {"names": NAMES, "quote": "CI: GREEN"})
+        # 39: green
+        for label, ci_text in (("exactly", "CI: GREEN\nall passed\n"), ("with trailing spaces", "CI: GREEN   \nmore\n"),
+                               ("with a carriage return", "CI: GREEN\r\nPR: x\r\n"),
+                               ("with a space and a carriage return", "CI: GREEN \r\n")):
+            kf(f"39: 'CI: GREEN' {label} gives no known-failures line", stack_md(STEPS), ci_text, None)
+        # 40: no steps named
+        kf("40: no stack.md gives no WARN", None, NOT_GREEN, 0)
+        kf("40: an empty stack.md gives no WARN", "", NOT_GREEN, 0)
+        kf("40: a stack.md without the field gives no WARN", stack_md(), NOT_GREEN, 0)
+        kf("40: an empty field gives no WARN", stack_md("**Known environment failures:**\n"), NOT_GREEN, 0)
+        for text in ("none", "None.", "**none**", "none found", "`none`", "NONE: every step passes",
+                     "None. `alpha-test` was fixed"):
+            kf(f"40: a field starting with the word none ('{text}') gives no WARN",
+               stack_md(f"**Known environment failures:** {text}\n"), NOT_GREEN, 0)
+        kf("40: a field starting with 'Nonetheless' does not start with the word none: WARN",
+           stack_md("**Known environment failures:** Nonetheless `alpha-test` hangs.\n"), NOT_GREEN, {"names": ["alpha-test"]})
+        # 41: the field's shape
+        for label in ("- **Known environment failures:**", "Known environment failures:",
+                      "- known ENVIRONMENT failures:", "**known environment failures**:",
+                      "* **Known Environment Failures:**"):
+            kf(f"41: the label written '{label}' is read", stack_md(f"{label} `alpha-test` hangs.\n"), NOT_GREEN,
+               {"names": ["alpha-test"]})
+        kf("41: nested lines under the label are the field's text, up to the next unindented line",
+           stack_md("- **Known environment failures:**\n  - `alpha-test` hangs.\n  - `beta-check` crashes.\n"
+                    "- **Other:** `gamma-step` is fine.\n"), NOT_GREEN, {"names": NAMES, "absent": ["gamma-step"]})
+        kf("41: a blank line ends the field",
+           stack_md("**Known environment failures:** `alpha-test` hangs.\n  `beta-check` too.\n\n"
+                    "  `gamma-step` after a blank line.\n"), NOT_GREEN, {"names": NAMES, "absent": ["gamma-step"]})
+        kf("41: the next unindented line ends the field",
+           stack_md("**Known environment failures:** `alpha-test` hangs.\n`gamma-step` on the next unindented line.\n"),
+           NOT_GREEN, {"names": ["alpha-test"], "absent": ["gamma-step"]})
+        kf("41: a label inside a fenced block does not count",
+           stack_md("```\n**Known environment failures:** `gamma-step` in a fence.\n```\n"), NOT_GREEN, 0)
+        kf("41: a label in a fence beside a real one: only the real one's names",
+           stack_md("~~~\n**Known environment failures:** `gamma-step` in a fence.\n~~~\n\n"
+                    "**Known environment failures:** `alpha-test` hangs.\n"), NOT_GREEN,
+           {"names": ["alpha-test"], "absent": ["gamma-step"]})
+        kf("41: two fields: names from both, each once, in order",
+           stack_md("**Known environment failures:** `alpha-test` and `beta-check`.\n\n",
+                    "- **Known environment failures:** `beta-check` again, and `gamma-step`.\n"), NOT_GREEN,
+           {"names": ["alpha-test", "beta-check", "gamma-step"], "once": True})
+        # 42: naming
+        kf("42: distinct backticked names in order of first appearance, each once",
+           stack_md("**Known environment failures:** `beta-check` first, then `alpha-test`, then `beta-check` again.\n"),
+           NOT_GREEN, {"names": ["beta-check", "alpha-test"], "once": True})
+        kf("42: a field with no backticked name is quoted",
+           stack_md("**Known environment failures:** the improve step hangs when no pty can be opened.\n"), NOT_GREEN,
+           {"has": ["the improve step hangs when no pty can be opened"]})
+        long_text = "the improve step hangs " * 15
+        code, lines = kf("42: a long field with no backticked name is quoted, shortened",
+                         stack_md(f"**Known environment failures:** {long_text}\n"), NOT_GREEN,
+                         {"has": [long_text[:40]]})
+        warn = next((l for l in lines if l.startswith(KF)), "")
+        add("42: the quoted field text is shortened to 100 characters",
+            not any(long_text.strip()[i:i + 101] in warn for i in range(len(long_text.strip()) - 100)), warn)
+        kf("edge: backticked error text in the field is listed as a name",
+           stack_md("**Known environment failures:** `beta-check` crashes with `FileNotFoundError: maintenance.lock`.\n"),
+           NOT_GREEN, {"names": ["beta-check", "FileNotFoundError: maintenance.lock"]})
+        kf("edge: a field written in a table is not read",
+           stack_md("| Field | Value |\n|---|---|\n| Known environment failures | `alpha-test` hangs |\n"), NOT_GREEN, 0)
+        kf("edge: a ci.md that is not UTF-8 is read with replacement characters: one WARN",
+           stack_md(STEPS), b"NO PR: \xff\xfe no remote\n", {"names": NAMES, "has": ["no remote"]})
+        # 43: WARN only
+        for label, passing in (("a passing job", True), ("a failing job", False)):
+            runs = []
+            for text in (stack_md(STEPS), stack_md("**Known environment failures:** none.\n")):
+                job_id = make_job(passing=passing, stack=text, ci="CI: PENDING\n")
+                code, lines, err = check(job_id)
+                runs.append((code, last(lines), sum(1 for l in lines if l.startswith(KF))))
+            add(f"43: the WARN changes neither RESULT nor the exit status ({label})",
+                runs[0][2] == 1 and runs[1][2] == 0 and runs[0][:2] == runs[1][:2]
+                and runs[0][:2] == ((0, "RESULT: OK") if passing else (1, "RESULT: FAILED")), str(runs))
+        # 44: where it does not run
+        for status in ("spec", "build", "review", "escalated", "abandoned"):
+            kf(f"44: unfinished status '{status}' gets no known-failures line", stack_md(STEPS), NOT_GREEN, None,
+               status=status)
+        kf("44: a release job gets no known-failures line", stack_md(STEPS), NOT_GREEN, None, kind="release",
+           status="awaiting-human-approval", log=[STACK, ("release", "release-manager", "notes", "`release.md`")])
+        kf("44: an incident job gets no known-failures line", stack_md(STEPS), NOT_GREEN, None, kind="incident",
+           status="done", log=[STACK, ("investigate", "incident-investigator", "found", "`incident.md`")])
+        for label, version in (("without pr-shepherd", "old"), ("'unknown'", "unknown"), ("absent", None)):
+            kf(f"44: a factory version {label} gets no known-failures line", stack_md(STEPS), NOT_GREEN, None,
+               version=version, log=[STACK, IMPL])
+        # 45: safe output
+        CONTROLS = ("\x1b", "\x07", "\x9b", "\x7f")
+        for label, text, ci_text in (
+                ("backticked names and ci.md's first line",
+                 "**Known environment failures:** `alpha\x1b[31m-test` hangs and `beta\x07-check\x9b`.\n",
+                 "NO PR: \x1b]0;title\x07 no remote\x9b1m\x7f\n"),
+                ("a field quoted whole", "**Known environment failures:** the step \x1b[2J hangs\x07 here\x7f.\n", NOT_GREEN)):
+            job_id = make_job(stack=stack_md(text), ci=ci_text)
+            code, lines, err = check(job_id)
+            found = [l for l in lines if l.startswith(KF)]
+            add(f"45: no control character from stack.md or ci.md reaches the output ({label})",
+                len(found) == 1 and not any(c in "\n".join(lines) for c in CONTROLS), ascii(found))
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+    return results
+
+
+for name, ok, detail in notify_sandbox_checks():
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")

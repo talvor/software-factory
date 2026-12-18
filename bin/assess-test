@@ -6,7 +6,9 @@ The first part writes a grades file into a temporary copy and runs `assess repor
 report (existing grade files load unchanged) and `report --version <v>` (average grade and job count per
 agent before and after a factory version).
 The second part writes observations files into a temporary jobs folder and runs `assess open-suggestions`
-and `assess close-suggestion` (see below). Writes only to temporary directories, removed on exit."""
+and `assess close-suggestion` (see below). The third part runs `assess check-observations` on such folders: the
+rules for header lines, marker lines and kinds, one job or every job, and that the other subcommands are unchanged.
+Writes only to temporary directories, removed on exit."""
 import atexit, datetime, os, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -506,6 +508,330 @@ for args, label in [([], "no arguments"), (["bogus"], "an unknown subcommand")]:
     code, out, err = call(repo, *args)
     case(f"AC 20: usage for {label} lists open-suggestions and close-suggestion",
          "open-suggestions" in out + err and "close-suggestion" in out + err and "report" in out + err, out + err)
+
+# ---------------------------------------------------------------------------------------------------------
+# The observations check: `assess check-observations [<job-id>]`. "N" in a case name is acceptance criterion N of the
+# spec of job 20261218-notify-sandbox-checks, and "edge" one of its edge cases. Each problem is one line starting
+# FAIL; it names its line number (and the job id in the all-jobs form). Fixtures hold no other standalone number, so
+# the numbers in a problem line, once the job id is taken out, are its line numbers. Wording is not pinned.
+import itertools, re
+
+
+def check(repo, *job):
+    return call(repo, "check-observations", *job)
+
+
+def fail_lines(out):
+    return [l for l in out.splitlines() if l.startswith("FAIL")]
+
+
+def numbers(line, *jobs):
+    for job in jobs:
+        line = line.replace(job, " ")
+    return [int(n) for n in re.findall(r"\b\d+\b", line)]
+
+
+def text_of(*lines):
+    return "".join(l + "\n" for l in lines)
+
+
+def judge(lines, want, jobs=()):
+    """None if lines match want, one line per item: each item (line numbers, texts) is named by a line of its own."""
+    if len(lines) != len(want):
+        return f"{len(lines)} FAIL line(s), expected {len(want)}"
+    for order in itertools.permutations(lines):
+        if all(set(nums) <= set(numbers(l, *jobs)) and all(t in l for t in texts) for l, (nums, texts) in zip(order, want)):
+            return None
+    return f"the FAIL lines do not name {want}"
+
+
+obs_repo = new_copy()
+obs_ids = iter(range(1000))
+
+
+def obs_case(name, text, want, mode="text"):
+    """Write text (str, or bytes) as a fresh job's observations.md and check that job alone. want: the problems as
+    (line numbers, texts) items; [] means the file passes (exit 0), else exit 1."""
+    job = f"20260201-obs{next(obs_ids)}"
+    write(obs_repo, os.path.join("jobs", job, "observations.md"), text)
+    code, out, err = check(obs_repo, job)
+    problem = judge(fail_lines(out), want, (job,))
+    if problem is None and code != (1 if want else 0):
+        problem = f"exit {code}, expected {1 if want else 0}"
+    case(name, problem is None and "Traceback" not in out + err, f"{problem}: {out!r} {err!r}")
+    return job, code, out, err
+
+
+# 1: valid files pass, in every shape bin/assess reads, with at most one marker per observation
+VALID_MORE = text_of(
+    "OBSERVATIONS", "",
+    "### O1 (nit): a heading header.", "- developer-built: script", "",
+    "**O2 (BLOCKING): upper-case severity.**", "- **Developer-Built:** `Hook`", "",
+    "O3 (should-fix) category: standards", "developer-built: CHECK", "",
+    "**O4 (nit): a bold value**", "- developer-built: **check**", "",
+    "**O5 (should-fix): nested fields and one marker**",
+    "- **What happened:** the note said `- **developer-built:**` was empty, and `**O1 — nit**` was dropped.",
+    "  - **Suggestion:** add a check.", "  - **developer-built:** hook", "",
+    "**O6 (nit): no marker at all.**", "- **Suggestion:** reword.", "",
+    "RECOMMEND IMPROVEMENT: no")
+for label, text in (("plain-line", PLAIN.replace("{job}", "x")), ("bold-title", BOLD), ("no-category", NOCAT.replace("{job}", "x")),
+                    ("heading, upper-case, backticked, bold-value and nested shapes", VALID_MORE)):
+    obs_case(f"1: a valid {label} file reports no problem and exits 0", text, [])
+
+# 2: the header rule
+for header in ("**O1 — should-fix**", "**O1: should-fix**", "**O4 (major): …**", "**o2 — nit**", "*O6 - nit*",
+               "***O7: nit***", "### O3 — nit", "## **O5: should-fix**"):
+    obs_case(f"2: header-like line '{header}' gives one FAIL naming its line and text",
+             text_of("OBSERVATIONS", "", header, "- **Suggestion:** x."), [({3}, [header])])
+obs_case("2 / edge: a bare O<n> line, a header-like line in a bullet and an indented one are not judged",
+         text_of("**O1 (nit): fine.**", "- developer-built: hook", "O7 — nit", "- **O8 — nit**", "  **O9: nit**",
+                 "Observation O1 — see above."), [])
+
+# 3: the empty value rule
+for label, marker in (("plain", "developer-built:"), ("bold bulleted", "- **developer-built:**"),
+                      ("only backticks", "- developer-built: ``"), ("bold, trailing spaces", "**developer-built:**   "),
+                      ("only asterisks", "developer-built: ****")):
+    obs_case(f"3: an empty value ({label}) gives one FAIL naming its line", text_of("**O1 (nit): x.**", marker), [({2}, [])])
+obs_case("3 / 4: an empty marker with its kind on the next line gives only the empty-value FAIL",
+         text_of("**O1 (nit): x.**", "- **developer-built:**", "check"), [({2}, [])])
+
+# 4: the kind rule; letter case is ignored (Q4)
+for marker, value in (("developer-built: hooks", "hooks"),
+                      ("- **developer-built:** check (in factory-check)", "check (in factory-check)"),
+                      ("- **developer-built:** finish the hook in the other job", "finish the hook in the other job"),
+                      ("developer-built: Hooks", "Hooks"), ("- **developer-built:** `checks`", "checks")):
+    obs_case(f"4: kind '{value}' gives one FAIL naming its line and the value as written",
+             text_of("**O1 (nit): x.**", marker), [({2}, [value])])
+for marker in ("developer-built: Hook", "- **developer-built:** CHECK", "developer-built: Script", "- developer-built: `hook`",
+               "developer-built: **script**"):
+    obs_case(f"4 (Q4): '{marker}' passes", text_of("**O1 (nit): x.**", marker), [])
+
+# 5: the two-marker rule
+obs_case("5: a nested marker two lines before the real one gives one FAIL naming the observation and both lines",
+         text_of("**O3 (should-fix): two markers.**", "- **Suggestion:** x.", "  - **Developer-built:** hook",
+                 "  - more text.", "- **developer-built:** hook"), [({3, 5}, ["O3"])])
+obs_case("5: three markers give one FAIL naming every marker line",
+         text_of("O2 (nit) category: standards", "developer-built: hook", "- developer-built: check",
+                 "**developer-built:** script"), [({2, 3, 4}, ["O2"])])
+
+# 6: a bad header starts its own observation
+obs_case("6: a marker under a bad header is not a second marker of the observation before it",
+         text_of("**O1 (nit): good.**", "- **developer-built:** hook", "", "**O2 — nit**", "- **developer-built:** check"),
+         [({4}, ["**O2 — nit**"])])
+obs_case("6: the markers under a bad header are judged under it (kind and two-marker rules)",
+         text_of("**O1 — nit**", "- **developer-built:** hooks", "- developer-built: check"),
+         [({1}, ["**O1 — nit**"]), ({2}, ["hooks"]), ({2, 3}, ["O1"])])
+
+# 7: fences
+obs_case("7: lines in a ``` fence are not judged; the lines after it are",
+         text_of("**O1 (nit): x.**", "- **developer-built:** hook", "```text", "**O2 — nit**", "developer-built: bogus",
+                 "- developer-built: hook", "```", "**O3: nit**"), [({8}, ["**O3: nit**"])])
+obs_case("7: a ~~~ fence is closed only by ~~~, not by ```",
+         text_of("**O1 (nit): x.**", "- developer-built: hook", "~~~", "```", "**O2 — nit**", "- developer-built: hooks",
+                 "~~~", "**O3 — nit**", "- developer-built: checks"), [({8}, ["**O3 — nit**"]), ({9}, ["checks"])])
+obs_case("edge: an unclosed fence hides everything after it",
+         text_of("**O1 (nit): x.**", "- developer-built: hook", "```", "**O2 — nit**", "- developer-built: hooks"), [])
+
+# 8: mentions in passing are not marker lines (the shapes open-suggestions already ignores, with bad values)
+for label, body in (("in a quote", ["- **What happened:** the agent wrote this note:", "  > developer-built: hooks"]),
+                    ("in a quote at column 0", ["- **What happened:** the agent wrote this note:", "> developer-built: hooks"]),
+                    ("in another field's text", ["- **What happened:** the agent wrote developer-built: hooks in a note."]),
+                    ("in quoted text", ["- **What happened:** the log said", "  \"developer-built: checks\" in a reply."]),
+                    ("on a backtick line", ["- **What happened:** the note held", "`developer-built: hooks`"]),
+                    ("on an indented backtick line", ["- **What happened:** the note held", "  `developer-built: hooks`"]),
+                    ("in an indented fence", ["- **What happened:** the output was:", "  ```", "  - developer-built: hooks",
+                                              "  ```"])):
+    obs_case(f"8: marker text {label} is not a marker line",
+             text_of("**O1 (nit): a passing mention.**", "- **Category:** standards", *body,
+                     "- **Suggestion:** nothing to build.", "- **developer-built:** hook"), [])
+
+# 15: the four loss shapes of the source observation
+obs_case("15: an em-dash header gives the header FAIL",
+         text_of("OBSERVATIONS", "", "Job x (feature). factory-check: RESULT OK.", "", "**O1 — should-fix**",
+                 "- **category:** standards", "- **What happened:** the plan gave test-writer bin/test.",
+                 "- **developer-built:** check"), [({5}, ["**O1 — should-fix**"])])
+obs_case("15: a colon header gives the header FAIL",
+         text_of("OBSERVATIONS", "", "Scope: one job only.", "", "**O1: should-fix**", "- **category:** information access",
+                 "- **what happened:** the plan gave test-writer bin/test.", "- **developer-built:** check"),
+         [({5}, ["**O1: should-fix**"])])
+obs_case("15: an empty marker with its value on the next line gives the empty-value FAIL",
+         text_of("OBSERVATIONS", "", "**O1 (should-fix): the PR title is the request line**", "- **category:** standards",
+                 "- **suggestion:**", "  - **Mechanical part, a check:** flag ci.md.", "- **developer-built:**", "check", "",
+                 "**O2 (should-fix): next**", "- **category:** tool economy"), [({7}, [])])
+obs_case("15: a nested marker before the real one gives the two-marker FAIL (and the kind FAIL for its value)",
+         text_of("OBSERVATIONS", "", "**O1 (should-fix): a shell write slipped past the guard**",
+                 "- **category:** automated checks", "- **suggestion:**", "  - **Instruction edit (improver):** one clause.",
+                 "  - **Developer-built:** finish the hook in the other job, and add cases.",
+                 "  - An appender would remove the most common reason.", "- **developer-built:** hook"),
+         [({7, 9}, ["O1"]), ({7}, ["finish the hook in the other job, and add cases."])])
+
+# 14: safe output
+_, _, out, err = obs_case("14: a long header still gives one FAIL", text_of("**O1 — " + "x" * 300 + "**"), [({1}, [])])
+case("14: text quoted from the file is shortened to at most 100 characters (header)",
+     "x" * 101 not in out + err and "x" * 40 in out, out)
+_, _, out, err = obs_case("14: a long value still gives one FAIL", text_of("**O1 (nit): x.**", "developer-built: " + "y" * 300),
+                          [({2}, [])])
+case("14: text quoted from the file is shortened to at most 100 characters (value)",
+     "y" * 101 not in out + err and "y" * 40 in out, out)
+UNSAFE = ["\x1b", "\x07", "\x7f", "\x9b", "\x9d", "‮", "⁦", "​", "‎", "﻿"]
+_, _, out, err = obs_case("14: a header and a value holding control, bidi and format characters still give their FAILs",
+                          text_of("**O1 — bad\x1b[31m red\x07 \x7f \x9b1m \x9d0;t\x9c ‮evil ⁦iso⁩ ​zw "
+                                  "‎lrm ﻿bom**", "- developer-built: hoo\x1b[0mk‮\x07​"),
+                          [({1}, []), ({2}, [])])
+case("14: no control, bidi or format character from the file reaches the output",
+     not set(UNSAFE) & set(out + err), ascii(out + err))
+
+# Edge cases of the file
+lf = text_of("OBSERVATIONS", "**O1 — nit**", "- **Suggestion:** x.", "**O2 (nit): y.**", "developer-built: hooks", "",
+             "**O3 (nit): z.**", "- **developer-built:**", "check")
+crlf_runs = []
+repo = new_copy()
+for eol in ("\n", "\r\n"):  # the same file in the same place, written with each line ending in turn
+    write(repo, os.path.join("jobs", "20260201-crlf", "observations.md"), lf.replace("\n", eol).encode("utf-8"))
+    crlf_runs.append(check(repo, "20260201-crlf"))
+case("edge: CRLF line endings are judged the same as LF, with the same line numbers",
+     crlf_runs[0] == crlf_runs[1] and len(fail_lines(crlf_runs[0][1])) == 3
+     and judge(fail_lines(crlf_runs[0][1]), [({2}, ["**O1 — nit**"]), ({5}, ["hooks"]), ({8}, [])], ("20260201-crlf",)) is None,
+     f"{crlf_runs}")
+obs_case("edge: a byte-order mark does not hide a bad header on line 1",
+         "﻿**O1 — nit**\n- developer-built: hook\n".encode("utf-8"), [({1}, ["**O1 — nit**"])])
+obs_case("edge: a byte-order mark does not hide a valid header on line 1 (its empty marker is judged)",
+         "﻿**O1 (nit): x.**\n- developer-built:\n".encode("utf-8"), [({2}, [])])
+obs_case("edge: a marker line before the first header, after a # line or after RECOMMEND IMPROVEMENT is not judged",
+         text_of("OBSERVATIONS", "developer-built: bogus", "- **developer-built:** hooks", "", "**O1 (nit): x.**",
+                 "- developer-built: hook", "", "## Notes", "- developer-built: hooks", "", "**O2 (nit): y.**",
+                 "- developer-built: check", "", "RECOMMEND IMPROVEMENT: no", "developer-built: bogus",
+                 "- developer-built: hook"), [])
+obs_case("9 / 10: an empty observations.md reports no problem", "", [])
+obs_case("9 / 10: a file that is not UTF-8 gives one FAIL", b"**O1 (nit): x.**\n- developer-built: hook\n\xff\xfe broken\n",
+         [(set(), [])])
+dir_job = "20260201-obsdir"
+os.makedirs(os.path.join(obs_repo, "jobs", dir_job, "observations.md"))
+code, out, err = check(obs_repo, dir_job)
+case("edge / 10: a directory named observations.md counts as unreadable: one FAIL, exit 1",
+     code == 1 and len(fail_lines(out)) == 1 and "Traceback" not in out + err, out + err)
+if os.geteuid() != 0:  # root reads a file whatever its mode
+    locked = "20260201-obslocked"
+    write(obs_repo, os.path.join("jobs", locked, "observations.md"), "**O1 (nit): x.**\n- developer-built: hook\n")
+    os.chmod(os.path.join(obs_repo, "jobs", locked, "observations.md"), 0)
+    code, out, err = check(obs_repo, locked)
+    os.chmod(os.path.join(obs_repo, "jobs", locked, "observations.md"), 0o600)
+    case("9 / 10: a file that cannot be read gives one FAIL, exit 1",
+         code == 1 and len(fail_lines(out)) == 1 and "Traceback" not in out + err, out + err)
+
+# 10: one job; a job with no observations.md; invalid job ids are refused and nothing is read
+os.makedirs(os.path.join(obs_repo, "jobs", "20260201-nofile"))
+write(obs_repo, os.path.join("jobs", "20260201-nofile", "job.md"), "# Job: 20260201-nofile\n")
+code, out, err = check(obs_repo, "20260201-nofile")
+said = [l for l in (out + err).splitlines() if l.strip()]
+case("10: a job with no observations.md gets one line saying so and exit 0",
+     code == 0 and len(said) == 1 and not fail_lines(out), out + err)
+write(obs_repo, os.path.join("x", "observations.md"), "**O1 — PROBE-outside**\n")
+write(obs_repo, os.path.join("jobs", "x.y", "observations.md"), "**O1 — PROBE-dot**\n")
+write(obs_repo, os.path.join("jobs", "a b", "observations.md"), "**O1 — PROBE-space**\n")
+for label, job in (("'../x'", "../x"), ("a path through jobs", "20260201-nofile/../../x"), ("a dot", "x.y"),
+                   ("a space", "a b"), ("an empty id", ""), ("'..'", ".."), ("'.'", "."), ("a semicolon", "x;y"),
+                   ("a glob", "*")):
+    code, out, err = check(obs_repo, job)
+    case(f"10: an invalid job id ({label}) is refused with a non-zero exit, and nothing is read",
+         code != 0 and "PROBE" not in out + err and "Traceback" not in out + err, f"exit {code}: {out!r} {err!r}")
+
+# 11: every job folder
+repo = new_copy()
+observe(repo, "20260203-c", text_of("OBSERVATIONS", "", "**O1: nit**", "- **Suggestion:** x."))
+observe(repo, "20260201-a", text_of("OBSERVATIONS", "", "**O1 — nit**", "- **Suggestion:** x.", "",
+                                    "**O2 (nit): y.**", "- **Suggestion:** y.", "",
+                                    "- developer-built: hooks", "", "**O3 (nit): z.**", "developer-built:"))
+write(repo, os.path.join("jobs", "20260202-improve-b", "job.md"), "# Job: 20260202-improve-b\n\n- **Type:** improve\n")
+observe(repo, "20260202-improve-b", text_of("OBSERVATIONS", "", "**O1 (nit): x.**", "", "### O2 — should-fix"))
+observe(repo, "20260204-clean", PLAIN)
+os.makedirs(os.path.join(repo, "jobs", "20260205-none"))
+for skipped in ("_template", "_intake", "bad name", ".hidden"):
+    write(repo, os.path.join("jobs", skipped, "observations.md"), "**O1 — PROBE-skipped**\n")
+write(repo, os.path.join("jobs", "FOLLOW-UPS.md"), "**O1 — PROBE-plain-file**\n")
+code, out, err = check(repo)
+got = fail_lines(out)
+JOBS11 = ["20260201-a", "20260201-a", "20260201-a", "20260202-improve-b", "20260203-c"]
+named = [next((j for j in JOBS11 if j in l), None) for l in got]
+case("11: every valid job folder is checked, improvement jobs included, and _template, _intake, plain files and "
+     "folders with invalid names are skipped", named == JOBS11 and "PROBE" not in out + err, out + err)
+case("11: each problem line names its job id; lines are ordered by job id, then line number",
+     named == JOBS11 and [(numbers(l, j) or [0])[0] for l, j in zip(got, named)] == [3, 9, 12, 5, 3], out)
+lines11 = [l for l in out.splitlines() if l.strip()]
+case("11: the last line gives the number of files checked (4) and of problems found (5)",
+     bool(lines11) and sorted(numbers(lines11[-1])) == [4, 5] and not lines11[-1].startswith("FAIL"), out)
+case("11: exit 1 when there is any problem", code == 1, f"exit {code}")
+repo = new_copy()
+code, out, err = check(repo)
+lines11 = [l for l in out.splitlines() if l.strip()]
+case("11: with no jobs folder it checks 0 files and exits 0",
+     code == 0 and not fail_lines(out) and bool(lines11) and numbers(lines11[-1]) == [0, 0], out + err)
+repo = new_copy()
+observe(repo, "20260201-good", PLAIN)
+observe(repo, "20260202-good", BOLD)
+code, out, err = check(repo)
+case("11: with no problem in any file it exits 0", code == 0 and not fail_lines(out), out + err)
+repo = new_copy()
+os.makedirs(os.path.join(repo, "jobs", "20260201-dir", "observations.md"))
+code, out, err = check(repo)
+case("edge / 11: a directory named observations.md gives one FAIL naming its job",
+     code == 1 and len(fail_lines(out)) == 1 and "20260201-dir" in fail_lines(out)[0], out + err)
+
+# 12: read-only: no job folder, metrics file or the closure store changes
+repo = new_copy()
+write(repo, os.path.join("metrics", "evaluations.csv"), HEADER + "".join(r + "\n" for r in ROWS))
+observe(repo, "20260201-a", text_of("**O1 — nit**", "- developer-built: hooks", "**O2 (nit): x.**", "developer-built:"))
+observe(repo, "20260202-b", obs("O1 (nit) category: standards", "Suggestion: x.", "developer-built: hook"))
+os.makedirs(os.path.join(repo, "jobs", "20260203-none"))
+call(repo, "close-suggestion", "20260202-b", "O1", "dropped")
+before = snapshot(repo)
+for args in ([], ["20260201-a"], ["20260202-b"], ["20260203-none"], ["../x"]):
+    check(repo, *args)
+case("12: check-observations writes nothing (job folders, metrics and the closure store stay byte-identical)",
+     snapshot(repo) == before and os.path.isfile(os.path.join(repo, "metrics", "suggestion-closures.csv")), "")
+
+# 13: the other subcommands give the same output and exit status as before, for files with problems
+LOSS = text_of(
+    "OBSERVATIONS", "",
+    "**O1 — should-fix**", "- **category:** standards", "- **suggestion:** add a check for test names.",
+    "- **developer-built:** check", "",
+    "**O2: should-fix**", "- **category:** information access", "- **suggestion:** say it in the brief.",
+    "- **developer-built:** hook", "",
+    "**O3 (should-fix): a title from the request line**", "- **category:** standards",
+    "- **suggestion:** build the title from the brief.", "- **developer-built:**", "check", "",
+    "**O4 (should-fix): the guard misses a shell write**", "- **category:** automated checks", "- **suggestion:**",
+    "  - **Developer-built:** finish the hook in the other job, and add cases.", "  - an appender would help.",
+    "- **developer-built:** hook", "",
+    "**O5 (nit): a script item**", "- **suggestion:** a small script.", "- **developer-built:** script", "",
+    "RECOMMEND IMPROVEMENT: no")
+repo = new_copy()
+observe(repo, "20260101-loss", LOSS)
+code, out, err = call(repo, "open-suggestions")
+case("13: open-suggestions gives today's rows for files with bad headers, an empty marker, two markers and a script kind",
+     code == 0 and err == "" and out.splitlines() == [
+         "job | observation | severity | kind | suggestion",
+         "20260101-loss | O3 | should-fix |  | build the title from the brief.",
+         "20260101-loss | O4 | should-fix | finish the hook in the other job, and add cases. | "
+         "**Developer-built:** finish the hook in the other job, and add cases.",
+         "20260101-loss | O5 | nit | script | a small script."], f"exit {code}: {out!r} {err!r}")
+code, out, err = call(repo, "close-suggestion", "20260101-loss", "O1", "dropped")
+case("13: close-suggestion still refuses an item under a bad header", code != 0 and "O1" in out + err, out + err)
+code, out, err = call(repo, "close-suggestion", "20260101-loss", "O3", "built")
+case("13: close-suggestion still closes an item with an empty kind", code == 0 and "O3" in out, out + err)
+recorded = []
+for with_observations in (False, True):
+    repo = new_copy()
+    write(repo, os.path.join("jobs", "20260101-graded", "job.md"),
+          "# Job: 20260101-graded\n\n- **Factory version:** v1\n")
+    write(repo, os.path.join("jobs", "20260101-graded", "evaluation.md"),
+          "# Evaluation\n\n```grades\nimplementer|4|pass|fine\nreviewer|2|weak|missed one\n```\n")
+    if with_observations:
+        observe(repo, "20260101-graded", LOSS)
+    code, out, err = call(repo, "record", "20260101-graded")
+    store = open(os.path.join(repo, "metrics", "evaluations.csv"), encoding="utf-8").read() if code == 0 else ""
+    recorded.append((code, out, err, store))
+case("13: record gives the same output, exit status and grades with or without observations.md problems",
+     recorded[0] == recorded[1] and recorded[0][0] == 0, str(recorded))
 
 if failures:
     print("assess-test: FAILED")

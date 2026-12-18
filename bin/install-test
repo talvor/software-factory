@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
 """Test bin/install, which sets up the install directory ($XDG_DATA_HOME/ai-factory) the factory runs from.
 usage: install-test        exit 1 if any case fails
 
@@ -150,12 +151,12 @@ base = os.path.realpath(tempfile.mkdtemp(prefix="install-test-"))
 counter = [0]
 
 
-def case():
-    """A fresh working area: (src, xdg, home, inst)."""
+def case(git=True):
+    """A fresh working area: (src, xdg, home, inst). With git=False the source is a plain copy, never a git checkout."""
     counter[0] += 1
     area = os.path.join(base, f"c{counter[0]}")
     os.makedirs(area)
-    src = make_source(os.path.join(area, "src"))
+    src = make_source(os.path.join(area, "src"), git=git)
     xdg, home = os.path.join(area, "xdg"), os.path.join(area, "home")
     os.makedirs(home)
     return src, xdg, home, os.path.join(xdg, "ai-factory")
@@ -186,6 +187,9 @@ try:
     report(same, "4: .claude/agents, skills and hooks are the claude-config copies")
     exe_ok = all(os.access(os.path.join(inst, "bin", n), os.X_OK) for n in want_bin if os.access(os.path.join(src, "bin", n), os.X_OK))
     report(exe_ok, "4: every script that is executable in the source is executable in the install")
+    notify = os.path.join(inst, "bin", "notify")
+    report(os.path.isfile(notify) and os.access(notify, os.X_OK),
+           "29 (job 20261218-notify-sandbox-checks): bin/notify is installed with the other scripts and is executable")
     report(all(os.access(os.path.join(inst, ".claude", "hooks", h), os.X_OK) for h in ("path-guard.sh", "dispatcher-guard.sh")),
            "4: the hooks the settings run are executable")
     report(os.path.isdir(os.path.join(inst, "bin")) and not any(os.path.exists(os.path.join(inst, p)) for p in ("claude-config", "README.md", "docs")),
@@ -253,8 +257,12 @@ try:
     install(src, xdg, home)
     version = open(os.path.join(inst, ".claude", "VERSION"), encoding="utf-8").read().strip()
     report(version == short + "-dirty", "5: VERSION ends in -dirty when instruction files are uncommitted", version)
-    src2, xdg2, home2, inst2 = case()
-    shutil.rmtree(os.path.join(src2, ".git"))
+    # A source that was never a git checkout: no .git to delete, so git's background maintenance in a fresh
+    # checkout can't race the removal (spec of job 20261218-notify-sandbox-checks, criteria 46 and 47).
+    src2, xdg2, home2, inst2 = case(git=False)
+    no_checkout = sh("git", "rev-parse", "--git-dir", cwd=src2)
+    report(no_checkout.returncode != 0, "5: the source for the 'unknown' case is not a git checkout",
+           no_checkout.stdout.strip())
     done = install(src2, xdg2, home2)
     version = open(os.path.join(inst2, ".claude", "VERSION"), encoding="utf-8").read().strip() if done.returncode == 0 else done.stderr
     report(version == "unknown", "5: VERSION holds 'unknown' when the source is not a git checkout", version)
@@ -556,10 +564,31 @@ try:
         src, xdg, home, inst = case()
         install(src, xdg, home)
         env = env_for(xdg, home, FACTORY_INSTALL_TEST_NESTED="1")
-        done = subprocess.run(["bash", os.path.join(inst, "bin", "test")], cwd=base, env=env, capture_output=True, text=True)
+        # stderr goes into the same stream, so each test step's whole output sits under its '== <name>' line.
+        done = subprocess.run(["bash", os.path.join(inst, "bin", "test")], cwd=base, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, errors="replace")
         report(done.returncode == 0, "25: bin/test run from the install directory passes (source-only tests skip with a message)",
-               "\n".join((done.stdout + done.stderr).splitlines()[-15:]))
-        report(not [l for l in done.stdout.splitlines() if "No such file" in l], "25: and does not fail for lack of source-only material")
+               "\n".join(done.stdout.splitlines()[-15:]))
+        # Q16 (spec of job 20261218-notify-sandbox-checks, criterion 48): judge only the whole output of the test steps
+        # the nested run reports as failed, never a passing step's lines. With no result line naming them, the whole
+        # output is judged.
+        lines = done.stdout.splitlines()
+        result = next((l for l in reversed(lines) if l.startswith("bin/test: ")), "")
+        named = re.fullmatch(r"bin/test: FAILED \((.*)\)", result)
+        if result == "bin/test: OK":
+            judged = []
+        elif named:
+            failed_steps = set(named.group(1).split(", "))
+            judged, step = [], None
+            for l in lines:
+                if l.startswith("== "):
+                    step = l[3:]
+                elif step in failed_steps:
+                    judged.append(l)
+        else:
+            judged = lines
+        missing = [l for l in judged if "No such file" in l]
+        report(not missing, "25: and does not fail for lack of source-only material", "\n".join(missing[:5]))
 finally:
     shutil.rmtree(base, ignore_errors=True)
 

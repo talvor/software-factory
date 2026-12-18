@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
+"""Test the foreman's SendMessage guard: only the dispatcher nudge for the foreman's own job may pass.
+usage: message-guard-test        exit 1 if any case fails
+
+Reads the PreToolUse hook commands on SendMessage from the foreman's frontmatter and runs them as the frontmatter
+does (`bash -c <command>`), with CLAUDE_PROJECT_DIR a throwaway factory root (a path with a space) whose
+.claude/hooks/ is a copy of claude-config/hooks/ and whose bin/ is a copy of bin/. Each case feeds the hook payload
+on stdin and reads the exit status (0 allows, 2 refuses), stderr and the events log of that root. "F2.N" is an
+acceptance criterion of the spec of job 20261217-improvement-checks-hooks, and "edge" one of its edge cases. Every
+hook run has its own time limit. Writes only to a temporary directory."""
+import json, os, re, shutil, subprocess, sys, tempfile
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FOREMAN = os.path.join(root, "claude-config", "agents", "foreman.md")
+HOOKS = os.path.join(root, "claude-config", "hooks")
+J, OTHER = "20261217-mine", "20261217-other"
+NUDGE = f"job `{J}`: reread `foreman.state`"
+DISPATCHER = "factory-dispatcher"
+SPECIALIST = "ad6cd16f8386af460"  # the id an O2 misuse sent work to
+SESSION = "3deaf1a8-3d91-4d1e-816a-90c06f2b4db6"
+UNSET = object()
+LIMIT = 30  # seconds one hook run may take
+failed = 0
+
+
+def report(name, problem):
+    global failed
+    failed += bool(problem)
+    print(f"{'FAIL' if problem else 'ok  '} {name}" + (f": {problem}" if problem else ""))
+
+
+def frontmatter_hooks(text):
+    """(event, matcher, command) for each hook command in an agent file's frontmatter."""
+    if not text.startswith("---"):
+        return []
+    block = text.split("---", 2)[1]
+    found, event, matcher = [], None, None
+    for line in block.splitlines():
+        top = re.match(r"^  ([A-Za-z]+):\s*$", line)
+        if top:
+            event, matcher = top.group(1), None
+            continue
+        m = re.match(r"^\s*-\s*matcher:\s*(.*?)\s*$", line)
+        if m:
+            matcher = m.group(1).strip("'\"")
+            continue
+        c = re.match(r"^\s*(?:-\s*)?command:\s*(.*?)\s*$", line)
+        if c and event:
+            command = c.group(1)
+            if len(command) > 1 and command[0] == command[-1] == "'":
+                command = command[1:-1].replace("''", "'")
+            elif len(command) > 1 and command[0] == command[-1] == '"':
+                command = json.loads(command)
+            found.append((event, matcher, command))
+    return found
+
+
+def matches(matcher, tool):
+    return matcher in (None, "", "*") or re.fullmatch(matcher, tool) is not None
+
+
+def guard_commands():
+    try:
+        text = open(FOREMAN, encoding="utf-8").read()
+    except OSError:
+        return []
+    return [c for event, m, c in frontmatter_hooks(text) if event == "PreToolUse" and matches(m, "SendMessage")]
+
+
+def make_root(area):
+    base = os.path.join(area, "factory root")
+    shutil.copytree(HOOKS, os.path.join(base, ".claude", "hooks"))
+    os.makedirs(os.path.join(base, "bin"))
+    for name in os.listdir(os.path.join(root, "bin")):
+        src = os.path.join(root, "bin", name)
+        if os.path.isfile(src):
+            shutil.copy(src, os.path.join(base, "bin", name))
+    for job in (J, OTHER):
+        os.makedirs(os.path.join(base, "jobs", job))
+        with open(os.path.join(base, "jobs", job, "job.md"), "w", encoding="utf-8") as handle:
+            handle.write(f"# Job: {job}\n")
+    return base
+
+
+def run_hooks(base, commands, stdin, job=J):
+    """Run every SendMessage hook command; returns (worst exit status, stderr)."""
+    env = {k: v for k, v in os.environ.items() if k != "FACTORY_JOB"}
+    env["CLAUDE_PROJECT_DIR"] = base
+    if job is not None:
+        env["FACTORY_JOB"] = job
+    worst, err = 0, ""
+    for command in commands:
+        try:
+            done = subprocess.run(["bash", "-c", command], input=stdin, capture_output=True, text=True, env=env,
+                                  cwd=base, timeout=LIMIT)
+            code, err = done.returncode, err + done.stderr
+        except subprocess.TimeoutExpired:
+            code, err = 124, err + f"(hook ran past {LIMIT} s)"
+        worst = max(worst, code)
+    return worst, err
+
+
+def payload(tool_input, agent="foreman", session=SESSION):
+    data = {"hook_event_name": "PreToolUse", "session_id": session, "cwd": "/x", "tool_name": "SendMessage",
+            "tool_input": tool_input}
+    if agent is not UNSET:
+        data["agent_type"] = agent
+    return json.dumps(data)
+
+
+def events(base):
+    try:
+        with open(os.path.join(base, "metrics", "events.jsonl"), encoding="utf-8") as handle:
+            return [line for line in handle.read().splitlines() if line.strip()]
+    except OSError:
+        return []
+
+
+def clear_events(base):
+    path = os.path.join(base, "metrics", "events.jsonl")
+    if os.path.isfile(path):
+        os.remove(path)
+
+
+ALLOWED = [  # (name, tool_input, agent_type)
+    ("F2.10: a nudge with to and message", {"to": DISPATCHER, "message": NUDGE}, "foreman"),
+    ("F2.10: a nudge with a summary field", {"to": DISPATCHER, "message": NUDGE, "summary": "nudge the dispatcher"}, "foreman"),
+    ("F2.10: a nudge with recipient, content and type message",
+     {"recipient": DISPATCHER, "content": NUDGE, "type": "message"}, "foreman"),
+    ("F2.2: every field present and equal", {"to": DISPATCHER, "recipient": DISPATCHER, "message": NUDGE,
+                                             "content": NUDGE, "type": "message", "summary": "anything at all"}, "foreman"),
+    ("F2.7: a caller with no agent type", {"to": DISPATCHER, "message": NUDGE}, UNSET),
+    ("F2.7: a caller with an empty agent type", {"to": DISPATCHER, "message": NUDGE}, ""),
+    ("F2.7: a specialist under the foreman's hook", {"to": DISPATCHER, "message": NUDGE}, "implementer"),
+]
+REFUSED_RECIPIENT = [  # (name, tool_input, agent_type); F2.3
+    ("F2.3: a specialist's id", {"to": SPECIALIST, "message": NUDGE}, "foreman"),
+    ("F2.3: another job's foreman", {"to": f"foreman-{OTHER}", "message": NUDGE}, "foreman"),
+    ("F2.3: an empty recipient", {"to": "", "message": NUDGE}, "foreman"),
+    ("F2.3: to and recipient differ", {"to": DISPATCHER, "recipient": SPECIALIST, "message": NUDGE}, "foreman"),
+    ("F2.3: recipient differs from to the other way round", {"to": SPECIALIST, "recipient": DISPATCHER, "message": NUDGE}, "foreman"),
+    ("F2.2: no recipient field at all", {"message": NUDGE}, "foreman"),
+    ("edge: the recipient in other case", {"to": "Factory-Dispatcher", "message": NUDGE}, "foreman"),
+    ("edge: the recipient as a session id", {"to": SESSION, "message": NUDGE}, "foreman"),
+    ("F2.3: a recipient that is not a string", {"to": [DISPATCHER], "message": NUDGE}, "foreman"),
+    ("F2.7: a specialist sending work to another specialist", {"to": SPECIALIST, "message": "please also fix x"}, "implementer"),
+    ("F2.7: a caller with no agent type sending to a specialist", {"to": SPECIALIST, "message": NUDGE}, UNSET),
+]
+REFUSED_MESSAGE = [  # F2.4
+    ("F2.4: another job id", {"to": DISPATCHER, "message": f"job `{OTHER}`: reread `foreman.state`"}),
+    ("F2.4: leading whitespace", {"to": DISPATCHER, "message": " " + NUDGE}),
+    ("F2.4: trailing whitespace", {"to": DISPATCHER, "message": NUDGE + " "}),
+    ("F2.4: doubled whitespace", {"to": DISPATCHER, "message": NUDGE.replace(": reread", ":  reread")}),
+    ("F2.4: a trailing newline", {"to": DISPATCHER, "message": NUDGE + "\n"}),
+    ("F2.4: added text after", {"to": DISPATCHER, "message": NUDGE + " and fix the tests"}),
+    ("F2.4: added text before", {"to": DISPATCHER, "message": "Please: " + NUDGE}),
+    ("F2.4: instructions.md in place of foreman.state", {"to": DISPATCHER, "message": NUDGE.replace("foreman.state", "instructions.md")}),
+    ("F2.4: missing backticks", {"to": DISPATCHER, "message": f"job {J}: reread foreman.state"}),
+    ("F2.4: missing backticks around the job id only", {"to": DISPATCHER, "message": f"job {J}: reread `foreman.state`"}),
+    ("F2.2: no message field at all", {"to": DISPATCHER}),
+    ("F2.2: message right, content different", {"to": DISPATCHER, "message": NUDGE, "content": "do more work"}),
+    ("F2.2: content right, message different", {"to": DISPATCHER, "content": NUDGE, "message": "do more work"}),
+    ("F2.2: a type other than message", {"to": DISPATCHER, "message": NUDGE, "type": "broadcast"}),
+    ("F2.2: a message that is not a string", {"to": DISPATCHER, "message": {"text": NUDGE}}),
+    ("edge: a message to the dispatcher naming another job", {"to": DISPATCHER, "message": f"job `{OTHER}`: reread `foreman.state`"}),
+]
+BAD_JOBS = [  # F2.5 / edge: (name, FACTORY_JOB, the job id written into the nudge)
+    ("F2.5: FACTORY_JOB unset", None, J),
+    ("F2.5: FACTORY_JOB empty", "", ""),
+    ("F2.5 / edge: FACTORY_JOB with '..'", "..", ".."),
+    ("F2.5 / edge: FACTORY_JOB with '/'", f"{J}/x", f"{J}/x"),
+    ("F2.5 / edge: FACTORY_JOB '../x'", "../x", "../x"),
+    ("F2.5: FACTORY_JOB with a space", "a b", "a b"),
+]
+
+
+def check_event(lines, tool_input, agent, job):
+    """F2.8: one MessageGuardBlock event with job, agent type, session, tool and the recipient, and no message text."""
+    blocks = [l for l in lines if json.loads(l).get("event") == "MessageGuardBlock"]
+    if len(blocks) != 1:
+        return f"{len(blocks)} MessageGuardBlock event(s), expected 1 (all events: {lines})"
+    record = json.loads(blocks[0])
+    want_agent = agent if isinstance(agent, str) and agent else "unknown"
+    if record.get("agent") != want_agent:
+        return f"event agent {record.get('agent')!r}, expected {want_agent!r}"
+    if job and record.get("job") != job:
+        return f"event job {record.get('job')!r}, expected {job!r}"
+    if record.get("session") != SESSION:
+        return f"event session {record.get('session')!r}, expected {SESSION!r}"
+    if record.get("tool") != "SendMessage":
+        return f"event tool {record.get('tool')!r}, expected 'SendMessage'"
+    recipients = {tool_input[k] for k in ("to", "recipient") if isinstance(tool_input.get(k), str)}
+    if len(recipients) == 1 and record.get("target") != next(iter(recipients)):
+        return f"event target {record.get('target')!r}, expected the recipient {next(iter(recipients))!r}"
+    for key in ("message", "content"):
+        text = tool_input.get(key)
+        if isinstance(text, str) and text.strip() and text.strip() in blocks[0]:
+            return f"the event holds the message text: {blocks[0]}"
+    return None
+
+
+def main():
+    commands = guard_commands()
+    report("F2.1: the foreman's frontmatter runs a PreToolUse hook on SendMessage",
+           None if commands else "no PreToolUse hook whose matcher covers SendMessage in claude-config/agents/foreman.md")
+    if not commands:
+        fallback = os.path.join(HOOKS, "message-guard.sh")
+        if not os.path.isfile(fallback):
+            report("message-guard cases", "no SendMessage hook in the frontmatter and no claude-config/hooks/message-guard.sh")
+            return
+        print("note: running claude-config/hooks/message-guard.sh directly, as the frontmatter names no command")
+        commands = ['bash "$CLAUDE_PROJECT_DIR/.claude/hooks/message-guard.sh"']
+    area = os.path.realpath(tempfile.mkdtemp(prefix="message-guard-test-"))
+    try:
+        base = make_root(area)
+        for name, tool_input, agent in ALLOWED:
+            clear_events(base)
+            code, err = run_hooks(base, commands, payload(tool_input, agent))
+            problem = None if code == 0 else f"exit {code}, expected 0: {err.strip()[:300]}"
+            if not problem and events(base):
+                problem = f"an allowed call logged events: {events(base)}"
+            report(f"allow: {name}", problem)
+        for name, tool_input, agent in REFUSED_RECIPIENT + [(n, t, "foreman") for n, t in REFUSED_MESSAGE]:
+            clear_events(base)
+            code, err = run_hooks(base, commands, payload(tool_input, agent))
+            if code != 2:
+                problem = f"exit {code}, expected 2"
+            elif "reread `foreman.state`" not in err:
+                problem = f"the reason does not name the one allowed message: {err.strip()[:300]}"
+            else:
+                problem = check_event(events(base), tool_input, agent, J)
+            report(f"refuse: {name}", problem)
+        for name, job, text_job in BAD_JOBS:
+            clear_events(base)
+            tool_input = {"to": DISPATCHER, "message": f"job `{text_job}`: reread `foreman.state`"}
+            code, err = run_hooks(base, commands, payload(tool_input), job=job)
+            problem = None if code == 2 else f"exit {code}, expected 2"
+            if not problem:
+                problem = check_event(events(base), tool_input, "foreman", None)
+            report(f"refuse: {name}", problem)
+        for name, stdin in (("F2.6: a payload that is not JSON", "this is not json"), ("F2.6: an empty payload", ""),
+                            ("F2.6: a JSON payload that is not an object", "[1, 2]")):
+            code, err = run_hooks(base, commands, stdin)
+            report(f"refuse: {name}", None if code == 2 else f"exit {code}, expected 2")
+        # edge: the dispatcher's session file is never read: missing (above) or naming someone else, the nudge passes.
+        session_file = os.path.join(base, "jobs", "_dispatcher", "session")
+        os.makedirs(os.path.dirname(session_file))
+        with open(session_file, "w", encoding="utf-8") as handle:
+            handle.write("name=someone-else\n")
+        code, err = run_hooks(base, commands, payload({"to": DISPATCHER, "message": NUDGE}))
+        report("edge: the dispatcher session file is not read (it names another session, the nudge still passes)",
+               None if code == 0 else f"exit {code}: {err.strip()[:300]}")
+        # edge: the events log can't be written, the call is still refused.
+        shutil.rmtree(os.path.join(base, "metrics"), ignore_errors=True)
+        with open(os.path.join(base, "metrics"), "w", encoding="utf-8") as handle:
+            handle.write("not a folder\n")
+        code, err = run_hooks(base, commands, payload({"to": SPECIALIST, "message": "do the work"}))
+        report("edge: with an events log that can't be written the call is still refused",
+               None if code == 2 else f"exit {code}, expected 2")
+        code, err = run_hooks(base, commands, payload({"to": DISPATCHER, "message": NUDGE}))
+        report("edge: with an events log that can't be written the nudge still passes",
+               None if code == 0 else f"exit {code}, expected 0")
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+
+
+main()
+print(f"message-guard-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
