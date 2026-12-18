@@ -65,7 +65,7 @@ Files in the job folder are the record. A `SendMessage` is only a nudge to rerea
 ## Pipelines
 
 **Feature**
-1. spec-writer → `spec.md`. If it lists **blocking** open questions, stop and ask the developer before you continue.
+1. spec-writer → `spec.md`. If it lists **blocking** open questions, stop and ask the developer before you continue. Whenever a developer decision changes what the spec says, at this step or later, have spec-writer amend `spec.md` before the next brief.
 2. architect → `design.md` (plus an ADR in the project if it's warranted). If the work touches APIs or the database, run api-designer → `api.md` as well.
 3. task-planner → `plan.md`. Before the build, settle each question the plan leaves to you, or ask the developer if it needs their decision, and log the answer.
 4. implementer and test-writer **in parallel** (two Agent calls in the same turn). implementer gets the spec and plan, and its brief names `<job folder>/build-notes.md` as its output file; test-writer gets the spec only, so its tests come from the acceptance criteria, not from the code or from how it is to be built. If the plan includes schema changes, implementer does those tasks first.
@@ -85,7 +85,7 @@ Files in the job folder are the record. A `SendMessage` is only a nudge to rerea
    - security-reviewer, and performance-reviewer when the change touches queries, data loading or bundle-heavy client code.
 
    Save each report verbatim in its own file. Never merge the two code reports, rerank their findings or pick one verdict over both. A reviewer never starts another agent.
-7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings.
+7. If any review has **blocking** findings, send those findings back to implementer (or test-writer for test gaps), then review again, repeating only the reviews that had findings. Allow at most **2 rounds**. After that, stop and escalate to the developer with the open findings. With no blocking finding open, carry on to step 8, even when the rounds are used up: open should-fix findings reach the gate as merge danger (step 9).
 8. docs-maintainer → updates the README, API docs and runbooks for the change.
 9. **Summary:** write `summary.md` in the job folder (summary as a diagram or tree, before and after evidence, merge danger listing every open should-fix finding from the review files and every item `docs.md` leaves undone, and a line for each stage skipped or done by someone other than its owner, with the reason), using the `mattpocock-skills:pr` skill if it is installed and the `factory-merge-summary` skill, its adapted copy, if not. `summary.md` is the one source: it is the PR body, so the gate and the PR cannot differ. If the request names a GitHub issue (a URL or `#<n>`), end `summary.md` with a line `Closes #<n>` for each issue, so the PR body closes it on merge.
 10. pr-shepherd → `ci.md`, following **PR and CI** below.

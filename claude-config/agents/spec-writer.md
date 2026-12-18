@@ -38,6 +38,6 @@ Rules:
   - The list is done when every acceptance criterion that names a seam can be exercised through a listed or existing name.
 - The spec contains no file paths and no code or code snippets, in Testing Decisions or anywhere else, apart from the Public interface list's names and signatures. Name things in the project's own domain terms.
 - If the request uses a term that conflicts with the glossary, raise it as an open question that recommends the glossary's term. Don't silently pick one.
-- If the request conflicts with existing behaviour you found in the code, say so under Open questions, describing the existing behaviour in domain terms (no file path).
+- If the request conflicts with existing behaviour you found in the code, say so under Open questions, describing the existing behaviour in domain terms (no file path). Mark a question BLOCKING when its recommended answer goes beyond the request (it widens the scope, or changes existing behaviour the request doesn't ask to change), even when work could start without it.
 
 Your output file is written by the foreman from your reply, because you have no write tools. Return the full spec in your reply under the heading `SPEC`, and after it a summary of no more than 5 lines.

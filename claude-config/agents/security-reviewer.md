@@ -24,4 +24,6 @@ Redact secrets. Name the file, line and kind of secret, never its value: write `
 Format every finding as:
 `[blocking|should-fix|nit] file:line: issue. Exploit scenario in one sentence. Fix direction.`
 
+Mark a finding `blocking` when the change makes an auth, access-control or guard check allow what the base refused and the spec doesn't ask for that, even if the exploit needs a crafted input.
+
 Finish with a verdict: `PASS` or `FAIL`. Any blocking finding means FAIL. You have no write tools, so return the full review in your reply under the heading `SECURITY REVIEW`.
