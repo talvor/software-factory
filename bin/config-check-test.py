@@ -283,6 +283,9 @@ scenario("slice1-4 factory-settings: factory-settings.json missing fails",
          lambda tmp: os.remove(os.path.join(tmp, FACTORY_SETTINGS)), kinds={"settings"}, where="factory-settings")
 scenario("slice1-4 hook-script: a factory-settings.json hook that runs a missing script fails",
          lambda tmp: os.remove(os.path.join(tmp, "bin", "observe-event")), kinds={"hook-script"}, where="factory-settings")
+# Spec of job 20261218-notify-sandbox-checks, criterion 28: the Notification hook runs bin/notify, so a missing one fails.
+scenario("28 hook-script: a factory-settings.json Notification hook naming a missing bin/notify fails",
+         lambda tmp: os.remove(os.path.join(tmp, "bin", "notify")), kinds={"hook-script"}, where="factory-settings")
 
 settings = json.loads(read_repo(SETTINGS))
 report(set(settings) == {"permissions"} and set(settings["permissions"]) == {"ask", "allow", "deny"},
