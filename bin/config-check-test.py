@@ -304,6 +304,52 @@ report(set(hooks) == {"PostToolUseFailure", "PermissionDenied", "SubagentStop", 
        "(push-guard lives in frontmatter)", str(sorted(hooks)))
 report(factory_settings.get("crossSessionInbound") == "accept", "slice1-4 factory-settings.json accepts cross-session messages")
 
+# --- spec of job 20261218-notify-sandbox-checks, criterion 30 (Q10): sandbox.excludedCommands in the factory settings,
+# read as data. Entries are Bash permission-rule patterns (bare, or wrapped as Bash(...)); under the widest reading each
+# `*` matches any text, spaces included, and an older trailing `:*` is a `*` too. A command matches an entry when the
+# whole command fits its pattern.
+sandbox = factory_settings.get("sandbox")
+report(isinstance(sandbox, dict) and set(sandbox) == {"excludedCommands"},
+       "30 factory-settings.json sets only sandbox.excludedCommands about the sandbox", json.dumps(sandbox)[:300])
+excluded = sandbox.get("excludedCommands") if isinstance(sandbox, dict) else None
+report(isinstance(excluded, list) and bool(excluded) and all(isinstance(e, str) and e.strip() for e in excluded),
+       "30 sandbox.excludedCommands is a list of command patterns", json.dumps(excluded)[:300])
+entries = [e for e in (excluded if isinstance(excluded, list) else []) if isinstance(e, str)]
+
+
+def entry_pattern(entry):
+    rule = entry.strip()
+    if rule.startswith("Bash(") and rule.endswith(")"):
+        rule = rule[len("Bash("):-1]
+    if rule.endswith(":*"):
+        rule = rule[:-2] + "*"
+    return re.compile("".join(".*" if c == "*" else re.escape(c) for c in rule), re.S)
+
+
+def matching_entries(command):
+    return [e for e in entries if entry_pattern(e).fullmatch(command)]
+
+
+SAMPLE_JOBS = [("/Users/dev/.local/share/ai-factory/worktrees/software-factory/20261218-notify-sandbox-checks",
+                "20261218-notify-sandbox-checks"),
+               ("/home/runner/ai-factory/worktrees/shop/20270101-add-cart", "20270101-add-cart"),
+               ("'/Users/dev/My Factory/worktrees/p/20261218-x'", "20261218-x")]
+for worktree, job in SAMPLE_JOBS:
+    for command in (f"git -C {worktree} push -u origin factory/{job}", f"git -C {worktree} push origin factory/{job}"):
+        report(bool(matching_entries(command)), f"30 pr-shepherd's push line matches an entry: {command}", str(entries))
+for command in ("gh auth status", "gh pr list --head factory/20261218-notify-sandbox-checks --state all", "gh pr view 91",
+                "gh run view 123456 --log-failed"):
+    report(bool(matching_entries(command)), f"30 a bare gh call matches an entry: {command}", str(entries))
+worktree = SAMPLE_JOBS[0][0]
+for command in ("git status", f"git -C {worktree} status", f"git -C {worktree} commit -m 'Fix the parser'",
+                f"git -C {worktree} fetch origin", f"git -C {worktree} log --oneline -5", f"git -C {worktree} add bin/notify",
+                f"git -C {worktree} reset --hard origin/main", f"git -C {worktree} branch -D factory/20261218-x",
+                f"git -C {worktree} worktree remove {worktree}", "git checkout main", "git config --global user.name x",
+                "touch /tmp/probe", "ls -la", "bash bin/test", "rm -rf /tmp/x", "cat ~/.ssh/config", "python3 bin/assess",
+                "curl https://example.com"):
+    report(not matching_entries(command), f"30 no entry matches a command that is not a push or gh: {command}",
+           str(matching_entries(command)))
+
 # --- slice 1 criteria 1 and 2: the house rules moved verbatim from CLAUDE.md to the factory-rules skill
 SECTIONS = ["Jobs", "Questions and approvals for the developer", "Assessment", "Before touching a project",
             "Guardrails (always apply)", "Output style"]
