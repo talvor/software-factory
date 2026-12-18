@@ -8,8 +8,8 @@ Decisions section must be read from the clock: not in the future, not earlier th
 (Log only) not earlier than the time the job opened.
 The second part tests stack order, the CI record, statuses, cleaned-up worktrees, the `INFO self-job`
 line and the foreman checks (see below). A last part (2g) tests the PR title warnings, the check of test-writer
-tasks' Files lines against path-guard's tests mode, and the WARN for the SendMessage guard's event. Writes only to a
-temporary directory."""
+tasks' Files lines against path-guard's tests mode, and the WARN for the SendMessage guard's event. The last part (2i)
+tests the observations check's FAIL lines and the known-failures WARN. Writes only to a temporary directory."""
 import datetime, json, os, re, shutil, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -1570,6 +1570,348 @@ def installed_guard_checks():
 
 
 for name, ok, detail in command_config_checks() + installed_guard_checks():
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
+
+# ---------------------------------------------------------------------------------------------------------
+# 2i. The observations check (O1) and the known-failures WARN (O5 (a)), from the spec of job
+# 20261218-notify-sandbox-checks. "N" in a case name is its acceptance criterion N, "edge" one of its edge cases.
+# They run in a factory root holding all of bin/ (factory-check may use bin/assess, as an install has it) with two
+# commits, OLD without pr-shepherd and NEW with it. Jobs default to a finished feature job on NEW; a "passing" job also
+# has a real worktree, every output and a green ci.md, so its check passes but for what a case adds. Only the wiring of
+# the observations check is tested here; its rules are tested in bin/assess-test.
+OBS_LINE = "FAIL observations"
+OBS_ANY = r"^\w+ observations\b"
+KF = "WARN known-failures"
+KF_ANY = r"^\w+ known-failures\b"
+OBS_BAD = "".join(l + "\n" for l in ("OBSERVATIONS", "", "**O1 — should-fix**", "- **Suggestion:** x.",
+                                     "- **developer-built:** hooks", "**O2 (nit): y.**", "- developer-built:", "check"))
+OBS_BAD_LINES = [3, 5, 7]  # its three problems: a bad header, a bad kind and an empty value
+OBS_SHARED = "".join(l + "\n" for l in (
+    "OBSERVATIONS", "", "**O1: should-fix**", "- developer-built: hook", "", "### O2 — nit", "",
+    "**O3 (nit): x.**", "- **developer-built:** check (in factory-check)", "", "**O4 (nit): y.**",
+    "  - **Developer-built:** hook", "- **developer-built:** check", "", "**O5 (nit): z.**", "- **developer-built:**",
+    "hook"))
+OBS_VALID = "".join(l + "\n" for l in (
+    "OBSERVATIONS", "", "O1 (should-fix) category: automated checks", "Suggestion: a hook.", "developer-built: hook", "",
+    "**O2 (blocking): bold title.**", "- **Suggestion:** a check.", "- **Developer-built:** check", "",
+    "**O3 (nit): no category, a script.**", "- Suggestion: a script.", "- DEVELOPER-BUILT: script", "",
+    "RECOMMEND IMPROVEMENT: no"))
+STEPS = "**Known environment failures:** `alpha-test` can hang here, and `beta-check` crashes in the sandbox.\n"
+
+
+def stack_md(*fields):
+    """A stack.md with a Tests line (its backticked command is not in the field) and the given field text."""
+    return "# Stack: p\n\n- **Tests:** `bash bin/test`\n\n" + "".join(fields) + "\n**Baseline:** all green.\n"
+
+
+def notify_sandbox_checks():
+    area = os.path.realpath(tempfile.mkdtemp(prefix="factory-check-obs-test-"))
+    results = []
+    try:
+        factory = os.path.join(area, "root")
+        copy_bin(factory)
+        gitrun(factory, "init", "-q", "-b", "main")
+        put(os.path.join(factory, "README.md"), "# factory\n")
+        gitrun(factory, "add", "-A")
+        gitrun(factory, "commit", "-q", "-m", "old")
+        old = gitrun(factory, "rev-parse", "HEAD")
+        put(os.path.join(factory, "claude-config", "agents", "pr-shepherd.md"), "# pr-shepherd\n")
+        gitrun(factory, "add", "claude-config/agents/pr-shepherd.md")
+        gitrun(factory, "commit", "-q", "-m", "new")
+        new = gitrun(factory, "rev-parse", "HEAD")
+        project = os.path.join(area, "project")
+        put(os.path.join(project, "tests", "test_example.py"), "def test_example():\n    assert True\n")
+        gitrun(project, "init", "-q", "-b", "main")
+        gitrun(project, "add", ".")
+        gitrun(project, "commit", "-q", "-m", "base")
+        base = gitrun(project, "rev-parse", "HEAD")
+        numbering = iter(range(10000))
+
+        def write_file(path, content):
+            if content == "dir":
+                os.makedirs(path)
+            elif isinstance(content, bytes):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as handle:
+                    handle.write(content)
+            else:
+                put(path, content)
+
+        def make_job(kind="feature", status="awaiting-human-merge", version="new", passing=False, log=None, ci=None,
+                     stack=None, observations=None, plan=None):
+            """Write a job as the arguments say; returns its id. ci, stack and observations: text, bytes, 'dir' or None
+            (no file). A passing job has a real worktree, every output and ci.md 'CI: GREEN' unless ci says otherwise."""
+            job_id = f"20260110-obs{next(numbering)}"
+            folder = os.path.join(factory, "jobs", job_id)
+            worktree = f"/nonexistent/{job_id}"
+            if passing:
+                worktree = os.path.join(area, "wt", job_id)
+                gitrun(project, "worktree", "add", "-q", "-b", f"factory/{job_id}", worktree, base)
+                for output in ["stack.md", *OUTPUTS[kind]]:
+                    put(os.path.join(folder, output), "content\n")
+                ci = "CI: GREEN\n" if ci is None else ci
+            stamp = {"new": new, "old": old}.get(version, version)
+            put(os.path.join(folder, "job.md"), JOB2.format(
+                id=job_id, kind=kind, project_path="", worktree=worktree, branch=f"factory/{job_id}", base=base,
+                version="" if stamp is None else f"- **Factory version:** {stamp}\n", status=status, opened=past,
+                log=log_text(log or FINISHED_LOG), request="A request.", decisions=f"- {past} go ahead"))
+            for name, content in (("ci.md", ci), ("stack.md", stack), ("observations.md", observations),
+                                  ("plan.md", plan)):
+                if content is not None:
+                    path = os.path.join(folder, name)
+                    if os.path.isfile(path):
+                        os.remove(path)
+                    write_file(path, content)
+            return job_id
+
+        def check(*args):
+            done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "factory-check"), *args],
+                                  capture_output=True, text=True, errors="replace", cwd=factory, env=GIT_ENV, timeout=LIMIT)
+            return done.returncode, done.stdout.splitlines(), done.stderr
+
+        def assess(job_id):
+            done = subprocess.run([sys.executable, "-I", "-B", os.path.join(factory, "bin", "assess"), "check-observations",
+                                   job_id], capture_output=True, text=True, cwd=factory, env=GIT_ENV, timeout=LIMIT)
+            return done.returncode, done.stdout.splitlines()
+
+        def numbers(line, job_id):
+            return [int(n) for n in re.findall(r"\b\d+\b", line.replace(job_id, " "))]
+
+        def add(name, ok, detail=""):
+            results.append((name, ok, detail))
+
+        def last(lines):
+            return lines[-1] if lines else ""
+
+        def show(code, lines, err=""):
+            return f"exit {code}: " + " | ".join(lines[-25:]) + (f" stderr {err[-300:]!r}" if err else "")
+
+        # Fixtures: a passing job passes, and keeps passing with a valid observations.md
+        job = make_job(passing=True)
+        code, lines, err = check(job)
+        add("O1 fixture: a passing job without observations.md gives RESULT: OK, exit 0",
+            code == 0 and last(lines) == "RESULT: OK", show(code, lines, err))
+
+        # 1 / 9: no observations line for a valid, missing or empty file
+        for label, text in (("a valid file (plain-line, bold-title and no-category shapes)", OBS_VALID),
+                            ("no observations.md", None), ("an empty observations.md", "")):
+            job = make_job(passing=True, observations=text)
+            code, lines, err = check(job)
+            add(f"1 / 9: {label} gives no observations line and RESULT: OK",
+                not [l for l in lines if re.match(OBS_ANY, l)] and code == 0 and last(lines) == "RESULT: OK",
+                show(code, lines, err))
+
+        # 9: each problem is one FAIL observations line, and the result is FAILED with exit 1
+        job = make_job(passing=True, observations=OBS_BAD)
+        code, lines, err = check(job)
+        found = [l for l in lines if l.startswith(OBS_LINE)]
+        add("9: each problem is one 'FAIL observations:' line naming its line number (3 problems, 3 lines)",
+            len(found) == 3 and all(l.startswith(OBS_LINE + ":") for l in found)
+            and sorted(min([n for n in numbers(l, job) if n in OBS_BAD_LINES] or [0]) for l in found) == OBS_BAD_LINES,
+            show(code, lines, err))
+        add("9 (Q2): an otherwise passing job with observations problems gives RESULT: FAILED, exit 1",
+            code == 1 and last(lines) == "RESULT: FAILED", show(code, lines, err))
+        for kind in ("feature", "bug", "release", "incident"):
+            for status in ("new", "build", "awaiting-human-approval", "awaiting-human-merge", "merged", "abandoned",
+                           "shipped"):
+                job = make_job(kind=kind, status=status, observations=OBS_BAD, log=[STACK, IMPL])
+                code, lines, err = check(job)
+                add(f"9: a {kind} job at status '{status}' gets the 3 FAIL observations lines and RESULT: FAILED",
+                    sum(1 for l in lines if l.startswith(OBS_LINE)) == 3 and code == 1 and last(lines) == "RESULT: FAILED",
+                    show(code, lines, err))
+        bad = [("not UTF-8", b"**O1 (nit): x.**\n- developer-built: hook\n\xff\xfe broken\n"), ("a directory", "dir")]
+        if os.geteuid() != 0:  # root reads a file whatever its mode
+            bad.append(("unreadable", "unreadable"))
+        for label, content in bad:
+            job = make_job(passing=True, observations=None if content == "unreadable" else content)
+            path = os.path.join(factory, "jobs", job, "observations.md")
+            if content == "unreadable":
+                put(path, "**O1 (nit): x.**\n- developer-built: hook\n")
+                os.chmod(path, 0)
+            code, lines, err = check(job)
+            if content == "unreadable":
+                os.chmod(path, 0o600)
+            add(f"9 / edge: an observations.md that is {label} gives one FAIL saying so",
+                sum(1 for l in lines if re.match(OBS_ANY, l)) == 1 and sum(1 for l in lines if l.startswith(OBS_LINE)) == 1
+                and "Traceback" not in err and last(lines) == "RESULT: FAILED", show(code, lines, err))
+
+        # 9: `factory-check --plan` output is unchanged by observations.md
+        plan_text = plan((1, "implementer", ticks(["src/app.py"])), (2, "test-writer", ticks(["bin/x-test", "bin/test"])))
+        job = make_job(status="build", passing=True, plan=plan_text)
+        without = check("--plan", job)
+        put(os.path.join(factory, "jobs", job, "observations.md"), OBS_BAD)
+        with_bad = check("--plan", job)
+        add("9: 'factory-check --plan' gives the same output and exit with or without observations problems",
+            without == with_bad and not [l for l in with_bad[1] if re.match(OBS_ANY, l)],
+            f"without: {show(*without)}; with: {show(*with_bad)}")
+
+        # 10: a shared fixture gives the same problems, with the same line numbers, in factory-check and bin/assess
+        job = make_job(observations=OBS_SHARED)
+        code, lines, err = check(job)
+        at = {3, 6, 9, 12, 13, 16}  # the lines of OBS_SHARED's problems; other numbers in a line are not line numbers
+        from_check = sorted(tuple(sorted(set(numbers(l, job)) & at)) for l in lines if l.startswith(OBS_LINE))
+        a_code, a_lines = assess(job)
+        from_assess = sorted(tuple(sorted(set(numbers(l, job)) & at)) for l in a_lines if l.startswith("FAIL"))
+        add("10: factory-check and 'bin/assess check-observations' report the same problems with the same line numbers",
+            bool(from_check) and from_check == from_assess and a_code == 1,
+            f"factory-check {from_check}; assess {from_assess} (exit {a_code}): {' | '.join(a_lines)}")
+        add("10: the shared fixture has its five problems (two headers, a kind, two markers, an empty value)",
+            from_check == [(3,), (6,), (9,), (12, 13), (16,)], str(from_check))
+
+        # O5 (a): the known-failures WARN. want: None (no known-failures line at all), 0 (no WARN), or a dict with
+        # 'names' (each named, in order), 'quote' (ci.md's first line), 'has' and 'absent' (text in or not in the line),
+        # 'once' (each name exactly once).
+        def kf(name, stack, ci, want, **job):
+            job_id = make_job(stack=stack, ci=ci, **job)
+            code, lines, err = check(job_id)
+            found = [l for l in lines if l.startswith(KF)]
+            problems = []
+            if want is None:
+                if [l for l in lines if re.match(KF_ANY, l)]:
+                    problems.append("a known-failures line")
+            elif want == 0:
+                if found:
+                    problems.append("a known-failures WARN")
+            elif len(found) != 1:
+                problems.append(f"{len(found)} WARN known-failures lines, expected 1")
+            else:
+                warn = found[0]
+                at = [warn.find(n) for n in want.get("names", [])]
+                if -1 in at or at != sorted(at):
+                    problems.append(f"names {want.get('names')} not all named in order")
+                if want.get("once") and any(warn.count(n) != 1 for n in want["names"]):
+                    problems.append("a name named more than once")
+                if want.get("quote") is not None and want["quote"] not in warn:
+                    problems.append(f"ci.md's first line {want['quote']!r} not quoted")
+                problems += [f"{t!r} missing" for t in want.get("has", []) if t not in warn]
+                problems += [f"{t!r} present" for t in want.get("absent", []) if t in warn]
+            if "Traceback" in err or not last(lines).startswith("RESULT: "):
+                problems.append("no result line, or a traceback")
+            add(name, not problems, "; ".join(problems) + ": " + show(code, lines, err))
+            return code, lines
+
+        NAMES = ["alpha-test", "beta-check"]
+        NOT_GREEN = "NO PR: no remote\n"
+        # 36: finished feature and bug jobs
+        kf("36: stack.md names steps and ci.md is NO PR: one WARN quoting ci.md's first line and naming each step",
+           stack_md(STEPS), NOT_GREEN, {"names": NAMES, "quote": "NO PR: no remote", "absent": ["bash bin/test"]})
+        kf("36: a bug job gets the WARN too", stack_md(STEPS), NOT_GREEN, {"names": NAMES}, kind="bug",
+           log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD])
+        for status in ("awaiting-human-approval", "done", "merged"):
+            kf(f"36: finished status '{status}' gets the WARN", stack_md(STEPS), NOT_GREEN, {"names": NAMES}, status=status)
+        # 37: missing or empty ci.md
+        for label, ci_text in (("missing", None), ("empty", "")):
+            code, lines = kf(f"37: a {label} ci.md gives the WARN, saying ci.md is missing", stack_md(STEPS), ci_text,
+                             {"names": NAMES, "has": ["ci.md", "missing"]})
+            add(f"37: a {label} ci.md also keeps the ci-record WARN", LINE_CI_MISSING in lines, show(code, lines))
+        # 38: what counts as not green
+        for first in ("NO PR: no remote", "CI: NO CI", "CI: PENDING", "CI: ESCALATED", "CI: green", "Something else"):
+            kf(f"38: ci.md first line '{first}' is not green: WARN quoting it", stack_md(STEPS), first + "\nmore\n",
+               {"names": NAMES, "quote": first})
+        kf("38: 'CI: GREEN' after a byte-order mark is not green", stack_md(STEPS), "﻿CI: GREEN\n",
+           {"names": NAMES, "quote": "CI: GREEN"})
+        # 39: green
+        for label, ci_text in (("exactly", "CI: GREEN\nall passed\n"), ("with trailing spaces", "CI: GREEN   \nmore\n"),
+                               ("with a carriage return", "CI: GREEN\r\nPR: x\r\n"),
+                               ("with a space and a carriage return", "CI: GREEN \r\n")):
+            kf(f"39: 'CI: GREEN' {label} gives no known-failures line", stack_md(STEPS), ci_text, None)
+        # 40: no steps named
+        kf("40: no stack.md gives no WARN", None, NOT_GREEN, 0)
+        kf("40: an empty stack.md gives no WARN", "", NOT_GREEN, 0)
+        kf("40: a stack.md without the field gives no WARN", stack_md(), NOT_GREEN, 0)
+        kf("40: an empty field gives no WARN", stack_md("**Known environment failures:**\n"), NOT_GREEN, 0)
+        for text in ("none", "None.", "**none**", "none found", "`none`", "NONE: every step passes",
+                     "None. `alpha-test` was fixed"):
+            kf(f"40: a field starting with the word none ('{text}') gives no WARN",
+               stack_md(f"**Known environment failures:** {text}\n"), NOT_GREEN, 0)
+        kf("40: a field starting with 'Nonetheless' does not start with the word none: WARN",
+           stack_md("**Known environment failures:** Nonetheless `alpha-test` hangs.\n"), NOT_GREEN, {"names": ["alpha-test"]})
+        # 41: the field's shape
+        for label in ("- **Known environment failures:**", "Known environment failures:",
+                      "- known ENVIRONMENT failures:", "**known environment failures**:",
+                      "* **Known Environment Failures:**"):
+            kf(f"41: the label written '{label}' is read", stack_md(f"{label} `alpha-test` hangs.\n"), NOT_GREEN,
+               {"names": ["alpha-test"]})
+        kf("41: nested lines under the label are the field's text, up to the next unindented line",
+           stack_md("- **Known environment failures:**\n  - `alpha-test` hangs.\n  - `beta-check` crashes.\n"
+                    "- **Other:** `gamma-step` is fine.\n"), NOT_GREEN, {"names": NAMES, "absent": ["gamma-step"]})
+        kf("41: a blank line ends the field",
+           stack_md("**Known environment failures:** `alpha-test` hangs.\n  `beta-check` too.\n\n"
+                    "  `gamma-step` after a blank line.\n"), NOT_GREEN, {"names": NAMES, "absent": ["gamma-step"]})
+        kf("41: the next unindented line ends the field",
+           stack_md("**Known environment failures:** `alpha-test` hangs.\n`gamma-step` on the next unindented line.\n"),
+           NOT_GREEN, {"names": ["alpha-test"], "absent": ["gamma-step"]})
+        kf("41: a label inside a fenced block does not count",
+           stack_md("```\n**Known environment failures:** `gamma-step` in a fence.\n```\n"), NOT_GREEN, 0)
+        kf("41: a label in a fence beside a real one: only the real one's names",
+           stack_md("~~~\n**Known environment failures:** `gamma-step` in a fence.\n~~~\n\n"
+                    "**Known environment failures:** `alpha-test` hangs.\n"), NOT_GREEN,
+           {"names": ["alpha-test"], "absent": ["gamma-step"]})
+        kf("41: two fields: names from both, each once, in order",
+           stack_md("**Known environment failures:** `alpha-test` and `beta-check`.\n\n",
+                    "- **Known environment failures:** `beta-check` again, and `gamma-step`.\n"), NOT_GREEN,
+           {"names": ["alpha-test", "beta-check", "gamma-step"], "once": True})
+        # 42: naming
+        kf("42: distinct backticked names in order of first appearance, each once",
+           stack_md("**Known environment failures:** `beta-check` first, then `alpha-test`, then `beta-check` again.\n"),
+           NOT_GREEN, {"names": ["beta-check", "alpha-test"], "once": True})
+        kf("42: a field with no backticked name is quoted",
+           stack_md("**Known environment failures:** the improve step hangs when no pty can be opened.\n"), NOT_GREEN,
+           {"has": ["the improve step hangs when no pty can be opened"]})
+        long_text = "the improve step hangs " * 15
+        code, lines = kf("42: a long field with no backticked name is quoted, shortened",
+                         stack_md(f"**Known environment failures:** {long_text}\n"), NOT_GREEN,
+                         {"has": [long_text[:40]]})
+        warn = next((l for l in lines if l.startswith(KF)), "")
+        add("42: the quoted field text is shortened to 100 characters",
+            not any(long_text.strip()[i:i + 101] in warn for i in range(len(long_text.strip()) - 100)), warn)
+        kf("edge: backticked error text in the field is listed as a name",
+           stack_md("**Known environment failures:** `beta-check` crashes with `FileNotFoundError: maintenance.lock`.\n"),
+           NOT_GREEN, {"names": ["beta-check", "FileNotFoundError: maintenance.lock"]})
+        kf("edge: a field written in a table is not read",
+           stack_md("| Field | Value |\n|---|---|\n| Known environment failures | `alpha-test` hangs |\n"), NOT_GREEN, 0)
+        kf("edge: a ci.md that is not UTF-8 is read with replacement characters: one WARN",
+           stack_md(STEPS), b"NO PR: \xff\xfe no remote\n", {"names": NAMES, "has": ["no remote"]})
+        # 43: WARN only
+        for label, passing in (("a passing job", True), ("a failing job", False)):
+            runs = []
+            for text in (stack_md(STEPS), stack_md("**Known environment failures:** none.\n")):
+                job_id = make_job(passing=passing, stack=text, ci="CI: PENDING\n")
+                code, lines, err = check(job_id)
+                runs.append((code, last(lines), sum(1 for l in lines if l.startswith(KF))))
+            add(f"43: the WARN changes neither RESULT nor the exit status ({label})",
+                runs[0][2] == 1 and runs[1][2] == 0 and runs[0][:2] == runs[1][:2]
+                and runs[0][:2] == ((0, "RESULT: OK") if passing else (1, "RESULT: FAILED")), str(runs))
+        # 44: where it does not run
+        for status in ("spec", "build", "review", "escalated", "abandoned"):
+            kf(f"44: unfinished status '{status}' gets no known-failures line", stack_md(STEPS), NOT_GREEN, None,
+               status=status)
+        kf("44: a release job gets no known-failures line", stack_md(STEPS), NOT_GREEN, None, kind="release",
+           status="awaiting-human-approval", log=[STACK, ("release", "release-manager", "notes", "`release.md`")])
+        kf("44: an incident job gets no known-failures line", stack_md(STEPS), NOT_GREEN, None, kind="incident",
+           status="done", log=[STACK, ("investigate", "incident-investigator", "found", "`incident.md`")])
+        for label, version in (("without pr-shepherd", "old"), ("'unknown'", "unknown"), ("absent", None)):
+            kf(f"44: a factory version {label} gets no known-failures line", stack_md(STEPS), NOT_GREEN, None,
+               version=version, log=[STACK, IMPL])
+        # 45: safe output
+        CONTROLS = ("\x1b", "\x07", "\x9b", "\x7f")
+        for label, text, ci_text in (
+                ("backticked names and ci.md's first line",
+                 "**Known environment failures:** `alpha\x1b[31m-test` hangs and `beta\x07-check\x9b`.\n",
+                 "NO PR: \x1b]0;title\x07 no remote\x9b1m\x7f\n"),
+                ("a field quoted whole", "**Known environment failures:** the step \x1b[2J hangs\x07 here\x7f.\n", NOT_GREEN)):
+            job_id = make_job(stack=stack_md(text), ci=ci_text)
+            code, lines, err = check(job_id)
+            found = [l for l in lines if l.startswith(KF)]
+            add(f"45: no control character from stack.md or ci.md reaches the output ({label})",
+                len(found) == 1 and not any(c in "\n".join(lines) for c in CONTROLS), ascii(found))
+    finally:
+        shutil.rmtree(area, ignore_errors=True)
+    return results
+
+
+for name, ok, detail in notify_sandbox_checks():
     failed += not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f": {detail}"))
 print(f"factory-check-test: {'FAILED' if failed else 'OK'}")
