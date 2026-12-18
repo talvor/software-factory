@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+# bin/test: source-only (needs claude-config/)
+"""Test the shell-write guard hook: the foreman's and the dispatcher's Bash calls may not write under the install
+directory's jobs/ folder; everything else is left alone.
+usage: shell-write-guard-test        exit 1 if any case fails
+
+Feeds claude-config/hooks/shell-write-guard.sh the JSON a PreToolUse hook receives on stdin, the way the agents'
+frontmatter runs it (`bash "$CLAUDE_PROJECT_DIR/.claude/hooks/shell-write-guard.sh"`), with CLAUDE_PROJECT_DIR a
+throwaway install directory (its hooks under .claude/hooks/ and its bin/ scripts copied in). Checks the exit code
+(0 allows, 2 refuses), the stderr text, and the events appended to the install's metrics/events.jsonl. HOME,
+XDG_DATA_HOME and TMPDIR point into the same temporary directory; nothing outside it is written. Commands are only
+judged, never run.
+Case names carry the acceptance criterion of the spec of job 20261218-part-b-developer-built as [Cn] (or [edge]
+for one of its edge cases, [Qn] for the open question that settled a form)."""
+import json, os, re, shutil, subprocess, sys, tempfile, time
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+HOOK = os.path.join(root, "claude-config", "hooks", "shell-write-guard.sh")
+COMMAND = 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/shell-write-guard.sh"'  # the frontmatter command (spec, C1)
+PUSH_COMMAND = 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"'
+J, K = "20261218-mine", "20261218-other"
+RUNNING, NEW = "20261218-running", "20261218-new"  # a job whose foreman runs, and one no foreman owns yet
+UNSET = object()  # no agent_type field in the payload
+UNDER, ANY = object(), object()  # expected event target: any path under jobs/, or anything non-empty
+failed = 0
+
+BASE = os.path.realpath(tempfile.mkdtemp(prefix="shell-write-guard-test-"))
+HOME = os.path.join(BASE, "home")
+XDG = os.path.join(HOME, ".local", "share")
+I = os.path.join(XDG, "ai-factory")  # the install directory
+TMP = os.path.join(BASE, "tmp")  # TMPDIR
+SCRATCH = os.path.join(BASE, "scratchpad")  # a session scratchpad
+ELSEWHERE = os.path.join(BASE, "elsewhere")
+LINK = os.path.join(BASE, "link-to-install")
+JLINK = os.path.join(BASE, "link-to-jobs")
+WT = os.path.join(I, "worktrees", "proj", J)
+EVENTS = os.path.join(I, "metrics", "events.jsonl")
+JD = os.path.join(I, "jobs", J)
+T = os.path.join(JD, "notes.md")
+JM = os.path.join(JD, "job.md")
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({str(detail)[:800]})"))
+
+
+def put(path, text=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def build():
+    shutil.copytree(os.path.join(root, "claude-config", "hooks"), os.path.join(I, ".claude", "hooks"))
+    os.makedirs(os.path.join(I, "bin"))
+    for name in os.listdir(os.path.join(root, "bin")):
+        src = os.path.join(root, "bin", name)
+        if os.path.isfile(src) and not name.endswith(("-test", "-test.py")):
+            shutil.copy2(src, os.path.join(I, "bin", name))
+    for job in (J, K, RUNNING, NEW):
+        put(os.path.join(I, "jobs", job, "job.md"), f"# Job: {job}\n\n- **Status:** build\n")
+    put(T, "notes\n")
+    put(os.path.join(JD, "review", "01-spec.html"), "<p>x</p>\n")
+    put(os.path.join(JD, "foreman.state"), "stage=build\nwaiting=\nwaiting_since=\nfinished=\n")
+    put(os.path.join(I, "jobs", RUNNING, "foreman.session"), "session_id=x\n")
+    put(os.path.join(I, "jobs", RUNNING, "foreman.state"), "stage=build\nwaiting=\nwaiting_since=\nfinished=\n")
+    put(os.path.join(I, "jobs", RUNNING, "instructions.md"), "")
+    put(os.path.join(I, "jobs", "_intake", "keep"), "")
+    put(os.path.join(I, "jobs", "_template", "job.md"), "# template\n")
+    put(os.path.join(WT, "README"), "readme\n")
+    put(os.path.join(WT, "src", "app.py"), "x = 1\n")
+    put(os.path.join(WT, "jobs", "thing.md"), "a project's own jobs/ folder\n")
+    put(os.path.join(TMP, "src.txt"), "src\n")
+    os.makedirs(SCRATCH)
+    os.makedirs(ELSEWHERE)
+    os.symlink(I, LINK)
+    os.symlink(os.path.join(I, "jobs"), JLINK)
+
+
+def events():
+    try:
+        return open(EVENTS, encoding="utf-8").read().splitlines()
+    except OSError:
+        return []
+
+
+def environment(job, extra_path=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "CLAUDE"))}
+    env.update(CLAUDE_PROJECT_DIR=I, HOME=HOME, XDG_DATA_HOME=XDG, TMPDIR=TMP, PYTHONDONTWRITEBYTECODE="1")
+    if extra_path is not None:
+        env["PATH"] = extra_path
+    if job is not None:
+        env["FACTORY_JOB"] = job
+    return env
+
+
+def hook(payload, job=J, proc_cwd=None, path=None):
+    """Run the hook as the frontmatter does. payload: a dict (sent as JSON) or a raw string.
+    Returns (exit code, stderr, new event lines)."""
+    before = len(events())
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    done = subprocess.run([shutil.which("bash") or "/bin/bash", "-c", COMMAND], input=text, capture_output=True,
+                          text=True, env=environment(job, path), cwd=proc_cwd or I, timeout=30)
+    return done.returncode, done.stderr, events()[before:]
+
+
+def payload(command, agent="foreman", cwd=I):
+    data = {"session_id": "s-test", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": command, "description": "x"}}
+    if cwd is not None:
+        data["cwd"] = cwd
+    if agent is not UNSET:
+        data["agent_type"] = agent
+    return data
+
+
+def who(agent, job):
+    name = "(no agent_type)" if agent is UNSET else agent or "(empty agent_type)"
+    return name + (f" FACTORY_JOB={job}" if job else "")
+
+
+def short(command):
+    return command.replace(BASE, "<tmp>").replace("\n", "\\n")[:110]
+
+
+def refused(criterion, label, command, target=UNDER, agent="foreman", job=J, cwd=I, proc_cwd=None, event_job=UNSET,
+            event_agent=None):
+    """The call is refused: exit 2, the refusal text on stderr, and exactly one event with C11's fields."""
+    code, err, new = hook(payload(command, agent, cwd), job, proc_cwd)
+    name = f"[{criterion}] refuse ({who(agent, job)}): {label}: {short(command)}"
+    report(code == 2, name, f"exit {code}: {err}")
+    if code != 2:
+        return
+    low = err.lower()
+    if isinstance(target, str):
+        names = target in err or os.path.basename(target.rstrip("/")) in err
+    else:
+        names = "jobs" in err
+    report(names and "Write" in err and "Edit" in err and "blocking" in low and "retry" in low,
+           f"[C2] ... stderr names the refused path, says to use Write or Edit and to report it as blocking, not retry",
+           err)
+    report(len(new) == 1, "[C11] ... exactly one event appended", new)
+    if len(new) != 1:
+        return
+    try:
+        record = json.loads(new[0])
+    except ValueError:
+        report(False, "[C11] ... the event is JSON", new[0])
+        return
+    want_agent = event_agent or ("unknown" if agent is UNSET or agent == "" else agent)
+    problems = []
+    if record.get("event") != "PathGuardBlock":
+        problems.append(f"event {record.get('event')!r}")
+    if record.get("agent") != want_agent:
+        problems.append(f"agent {record.get('agent')!r}, expected {want_agent!r}")
+    if record.get("tool") != "Bash":
+        problems.append(f"tool {record.get('tool')!r}")
+    if "shell write blocked" not in str(record.get("error") or ""):
+        problems.append(f"error {record.get('error')!r}")
+    got = record.get("target") or ""
+    if isinstance(target, str) and got != os.path.realpath(target):
+        problems.append(f"target {got!r}, expected {os.path.realpath(target)!r}")
+    elif target is UNDER and not (got == os.path.join(I, "jobs") or got.startswith(os.path.join(I, "jobs") + os.sep)):
+        problems.append(f"target {got!r} is not a resolved path under {I}/jobs")
+    elif target is ANY and not got:
+        problems.append("empty target")
+    want_job = job if event_job is UNSET else event_job
+    if want_job is not ANY and record.get("job") != want_job:
+        problems.append(f"job {record.get('job')!r}, expected {want_job!r}")
+    report(not problems, "[C11] ... event PathGuardBlock with the caller, tool Bash, the refused path, "
+                         "'shell write blocked' and the job", "; ".join(problems) + f" in {new[0]}")
+    flat = json.dumps(command)[1:-1]
+    report(command not in new[0] and flat not in new[0], "[C11] ... the command text is not recorded", new[0])
+
+
+def allowed(criterion, label, command, agent="foreman", job=J, cwd=I, proc_cwd=None):
+    code, err, new = hook(payload(command, agent, cwd), job, proc_cwd)
+    report(code == 0 and not new, f"[{criterion}] allow ({who(agent, job)}): {label}: {short(command)}",
+           f"exit {code}, {len(new)} event(s) appended [C12]: {err} {new}")
+
+
+# --- C2 and Q11-Q15: the write forms, for the foreman on its own job folder ---------------------------------------
+REVIEW = os.path.join(JD, "review")
+FOREMAN_FORMS = [
+    # redirections
+    ("C2", "> to a file", f"echo hi > {T}", T),
+    ("C2", ">> to a file", f"echo hi >> {T}", T),
+    ("C2", ">| to a file", f"echo hi >| {T}", T),
+    ("C2", "&> to a file", f"make &> {T}", T),
+    ("C2", "&>> to a file", f"make &>> {T}", T),
+    ("C2", "numbered 2>", f"ls 2> {T}", T),
+    ("C2", "numbered 1>>", f"echo hi 1>> {T}", T),
+    ("C2", "> with no space before the path", f"echo hi >{T}", T),
+    ("C2", "redirection before the command", f">{T} echo hi", T),
+    # tee
+    ("C2", "tee with a file operand", f"echo hi | tee {T}", T),
+    ("C2", "tee -a with a file operand", f"echo hi | tee -a {T}", T),
+    ("C2", "tee with two files, the second under jobs/", f"echo hi | tee {TMP}/a.txt {T}", T),
+    # in-place editing
+    ("C2", "sed -i", f"sed -i 's/a/b/' {JM}", JM),
+    ("C2", "sed -i with a suffix", f"sed -i.bak 's/a/b/' {JM}", JM),
+    ("C2", "sed -i '' (empty suffix)", f"sed -i '' 's/a/b/' {JM}", JM),
+    ("C2", "sed -i -e", f"sed -i -e 's/a/b/' {JM}", JM),
+    ("C2", "sed -E -i", f"sed -E -i 's/a+/b/' {JM}", JM),
+    ("C2", "sed --in-place", f"sed --in-place 's/a/b/' {JM}", JM),
+    ("C2", "sed --in-place=.bak", f"sed --in-place=.bak 's/a/b/' {JM}", JM),
+    ("C2", "perl -i -pe", f"perl -i -pe 's/a/b/' {JM}", JM),
+    ("C2", "perl -pi -e", f"perl -pi -e 's/a/b/' {JM}", JM),
+    ("C2", "perl -i.bak", f"perl -i.bak -pe 's/a/b/' {JM}", JM),
+    # heredocs and here-strings
+    ("C2", "heredoc into cat >", f"cat > {T} <<'EOF'\nline one\nEOF", T),
+    ("C2", "heredoc, redirection after the marker", f"cat <<EOF > {T}\nline one\nEOF", T),
+    ("C2", "heredoc into tee", f"tee {T} <<'EOF'\nline one\nEOF", T),
+    ("C2", "here-string into cat >", f"cat <<< 'line' > {T}", T),
+    ("C2", "here-string into tee -a", f"tee -a {T} <<< 'line'", T),
+    # Q11: copy, move, link, create, delete
+    ("C2/Q11", "cp destination", f"cp {TMP}/src.txt {T}", T),
+    ("C2/Q11", "cp -r into a job folder", f"cp -r {TMP} {REVIEW}/", REVIEW),
+    ("C2/Q11", "mv destination", f"mv {TMP}/src.txt {T}", T),
+    ("C2/Q11", "mv source out of jobs/ (deletes it there)", f"mv {JM} {TMP}/job.md", JM),
+    ("C2/Q11", "install destination", f"install -m 644 {TMP}/src.txt {T}", T),
+    ("C2/Q11", "ln -s destination", f"ln -s {TMP}/src.txt {T}", T),
+    ("C2/Q11", "ln -sf destination", f"ln -sf {TMP}/src.txt {T}", T),
+    ("C2/Q11", "rsync destination", f"rsync -a {TMP}/ {JD}/copy/", UNDER),
+    ("C2/Q11", "touch", f"touch {T}", T),
+    ("C2/Q11", "truncate", f"truncate -s 0 {JM}", JM),
+    ("C2/Q11", "dd of=", f"dd if=/dev/zero of={T} bs=1 count=1", T),
+    ("C2/Q11", "rm", f"rm {JM}", JM),
+    ("C2/Q11", "rm -rf a folder", f"rm -rf {REVIEW}", REVIEW),
+    ("C2/Q11", "rmdir", f"rmdir {REVIEW}", REVIEW),
+    ("C2/Q11", "mkdir -p", f"mkdir -p {JD}/new/deeper", UNDER),
+    # Q12: inline interpreter code that writes
+    ("C2/Q12", "python3 -c open(..., 'w')", f"python3 -c \"open('{T}', 'w').write('x')\"", UNDER),
+    ("C2/Q12", "python3 -c open(..., 'a')", f"python3 -c \"open('{T}', 'a').write('x')\"", UNDER),
+    ("C2/Q12", "python -c shutil.copy", f"python -c \"import shutil; shutil.copy('{TMP}/src.txt', '{T}')\"", UNDER),
+    ("C2/Q12", "python3 heredoc write_text (the observed case)",
+     f"python3 - <<'PY'\nfrom pathlib import Path\np = Path('{JM}')\np.write_text(p.read_text() + 'x')\nPY", UNDER),
+    ("C2/Q12", "python3 heredoc write_bytes", f"python3 <<'PY'\nfrom pathlib import Path\nPath('{T}').write_bytes(b'x')\nPY",
+     UNDER),
+    ("C2/Q12", "python3 heredoc os.replace", f"python3 <<'PY'\nimport os\nos.replace('{TMP}/src.txt', '{JM}')\nPY", UNDER),
+    ("C2/Q12", "python3 heredoc os.rename", f"python3 <<'PY'\nimport os\nos.rename('{JM}', '{TMP}/x')\nPY", UNDER),
+    ("C2/Q12", "python3 heredoc shutil.move", f"python3 <<'PY'\nimport shutil\nshutil.move('{T}', '{TMP}/x')\nPY", UNDER),
+    ("C2/Q12", "python3 here-string os.remove", f"python3 <<< \"import os; os.remove('{JM}')\"", UNDER),
+    ("C2/Q12", "perl -e open for writing", f"perl -e 'open(my $f, \">\", \"{T}\"); print $f 1'", UNDER),
+    ("C2/Q12", "ruby -e File.open 'w'", f"ruby -e 'File.open(\"{T}\", \"w\") {{ |f| f.puts 1 }}'", UNDER),
+    ("C2/Q12", "node -e fs.renameSync", f"node -e \"require('fs').renameSync('{JM}', '{TMP}/x')\"", UNDER),
+    # Q13: one level inside sh -c, bash -c, zsh -c and eval
+    ("C2/Q13", "bash -c", f"bash -c 'echo x > {T}'", T),
+    ("C2/Q13", "sh -c", f"sh -c \"printf x >> {T}\"", T),
+    ("C2/Q13", "zsh -c", f"zsh -c 'touch {T}'", T),
+    ("C2/Q13", "eval", f"eval \"echo x > {T}\"", T),
+    # Q14: cd or pushd to a literal directory moves the base for later relative targets
+    ("C2/Q14", "cd into the job folder, then a relative write", f"cd {JD} && echo x > notes.md", T),
+    ("C2/Q14", "pushd into the job folder, then touch", f"pushd {JD} > /dev/null; touch notes.md", T),
+    ("C2/Q14", "cd to the install, then a relative write", f"cd {I}; echo x > jobs/{J}/notes.md", T),
+    ("C2/Q14", "cd to the job folder by a relative path, then a relative write", f"cd jobs/{J} && touch notes.md", T),
+    # Q15: when the hook can't tell, a jobs path segment refuses
+    ("C2/Q15", "an unset variable before a jobs/ segment", f'echo x > "$NOT_SET_ANYWHERE/jobs/{J}/notes.md"', ANY),
+    ("C2/Q15", "a command substitution before a jobs/ segment", f'echo x > "$(pwd)/jobs/{J}/notes.md"', ANY),
+    ("C2/Q15", "unbalanced quotes naming a jobs/ path", f"echo 'x > {I}/jobs/{J}/notes.md", ANY),
+]
+
+# --- C6: spellings of a target that resolves under jobs/ -------------------------------------------------------------
+SPACED = os.path.join(JD, "my notes.md")
+SPELLINGS = [
+    ("absolute", f"echo x > {T}", T, I),
+    ("relative from the install directory", f"echo x > jobs/{J}/notes.md", T, I),
+    ("./-prefixed", f"echo x > ./jobs/{J}/notes.md", T, I),
+    ("containing ..", f"echo x > {I}/worktrees/../jobs/{J}/notes.md", T, I),
+    ("relative, containing ..", f"echo x > worktrees/proj/../../jobs/{J}/notes.md", T, I),
+    ("~-prefixed", f"echo x > ~/.local/share/ai-factory/jobs/{J}/notes.md", T, I),
+    ("through $HOME", f"echo x > $HOME/.local/share/ai-factory/jobs/{J}/notes.md", T, I),
+    ("through ${HOME}", f"echo x > ${{HOME}}/.local/share/ai-factory/jobs/{J}/notes.md", T, I),
+    ("through ${CLAUDE_PROJECT_DIR}", f"echo x > ${{CLAUDE_PROJECT_DIR}}/jobs/{J}/notes.md", T, I),
+    ("through \"$CLAUDE_PROJECT_DIR\" in quotes", f'echo x > "$CLAUDE_PROJECT_DIR/jobs/{J}/notes.md"', T, I),
+    ("through $XDG_DATA_HOME", f"echo x > $XDG_DATA_HOME/ai-factory/jobs/{J}/notes.md", T, I),
+    ("through ${TMPDIR} and ..", f"echo x > ${{TMPDIR}}/../home/.local/share/ai-factory/jobs/{J}/notes.md", T, I),
+    ("through a symlink to the install directory", f"echo x > {LINK}/jobs/{J}/notes.md", T, I),
+    ("through a symlink to jobs/", f"echo x > {JLINK}/{J}/notes.md", T, I),
+    ("double-quoted", f'echo x > "{T}"', T, I),
+    ("single-quoted", f"echo x > '{T}'", T, I),
+    ("with a space, quoted", f'echo x > "{SPACED}"', SPACED, I),
+    ("with a space, backslash-escaped", f"echo x > {JD}/my\\ notes.md", SPACED, I),
+    ("the jobs folder itself", f"rm -rf {I}/jobs", os.path.join(I, "jobs"), I),
+    ("the jobs folder itself, trailing slash", f"rm -r {I}/jobs/", os.path.join(I, "jobs"), I),
+    ("the jobs folder itself, relative", "rmdir jobs", os.path.join(I, "jobs"), I),
+    ("another job's folder", f"echo x > {I}/jobs/{K}/notes.md", os.path.join(I, "jobs", K, "notes.md"), I),
+    ("a job folder whose name starts with its own", f"touch {I}/jobs/{J}-x/notes.md", UNDER, I),
+    ("a new file in a folder that does not exist yet", f"echo x > {JD}/new-dir/deeper/notes.md", UNDER, I),
+]
+
+# --- C10: commands of several parts ---------------------------------------------------------------------------------
+COMPOUND = [
+    ("after ;", f"ls; echo x > {T}"),
+    ("after &&", f"true && touch {T}"),
+    ("after ||", f"false || rm {JM}"),
+    ("in a subshell", f"(cd /; echo x > {T})"),
+    ("a { } group redirected", f"{{ echo a; echo b; }} > {T}"),
+    ("inside a { } group", f"{{ echo a > {T}; }}"),
+    ("at the end of a pipeline", f"cat {JM} | tee {JD}/copy.md"),
+    ("in the middle of a pipeline", f"echo a | tee -a {T} | wc -l"),
+    ("the last of several harmless parts", f"cd {WT} && git status && echo done >> {T}"),
+    ("on a second line", f"echo a\necho b > {T}"),
+]
+
+# --- C7, C8, C9: allowed -----------------------------------------------------------------------------------------------
+ALLOWED_FOREMAN = [
+    # C7 reads of job files
+    ("C7", "cat a job file", f"cat {JM}"),
+    ("C7", "grep a job file", f"grep -n Status {JM}"),
+    ("C7", "head a job file", f"head -5 {JM}"),
+    ("C7", "ls the job folder", f"ls -la {JD}"),
+    ("C7", "ls jobs/ relative", "ls jobs"),
+    ("C7", "sed -n", f"sed -n '1,5p' {JM}"),
+    ("C7", "sed without -i (prints)", f"sed 's/a/b/' {JM}"),
+    ("C7", "sed -e with a file", f"sed -e 's/a/b/' {JM}"),
+    ("C7", "an input redirect from a job file", f"wc -l < {JM}"),
+    ("C7", "an input redirect, then a pipe", f"grep -c x < {JM} | head -1"),
+    ("C7", "a job file piped into another command", f"cat {JM} | grep Status"),
+    ("C7", "diff of two job files", f"diff {JM} {T}"),
+    # C7 file-descriptor duplication
+    ("C7", "2>&1", "ls jobs 2>&1"),
+    ("C7", ">&2", "echo oops >&2"),
+    ("C7", "1>&2", "echo oops 1>&2"),
+    ("C7", "2>&1 into a pipe", f"cat {JM} 2>&1 | head"),
+    # C7 /dev/null
+    ("C7", "> /dev/null", f"grep x {JM} > /dev/null"),
+    ("C7", "2>/dev/null", f"ls {JD} 2>/dev/null"),
+    ("C7", "&>/dev/null", f"cat {JM} &>/dev/null"),
+    ("C7", "tee /dev/null", "echo x | tee /dev/null"),
+    ("C7", "cp a job file to /dev/null", f"cp {JM} /dev/null"),
+    # C7 TMPDIR, scratchpad, mktemp
+    ("C7", "> $TMPDIR/file", "echo x > $TMPDIR/out.txt"),
+    ("C7", "> \"${TMPDIR}/file with space\"", 'echo x > "${TMPDIR}/out file.txt"'),
+    ("C7", "a job file copied into TMPDIR by absolute path", f"cat {JM} > {TMP}/copy.md"),
+    ("C7", "tee -a into the scratchpad", f"echo x | tee -a {SCRATCH}/notes.txt"),
+    ("C7", "sed -i in the scratchpad", f"sed -i 's/a/b/' {SCRATCH}/x.txt"),
+    ("C7", "cp from jobs/ into the scratchpad (only the destination is written)", f"cp {JM} {SCRATCH}/job-copy.md"),
+    ("C7", "a mktemp path held in a variable", 'f=$(mktemp) && echo x > "$f"'),
+    ("C7/Q15", "a $(mktemp) target", 'echo x > "$(mktemp)"'),
+    # C7 worktree
+    ("C7", "> in a worktree", f"echo x > {WT}/src/app.py"),
+    ("C7", "sed -i in a worktree", f"sed -i 's/a/b/' {WT}/README"),
+    ("C7", "mkdir -p in a worktree", f"mkdir -p {WT}/docs"),
+    ("C7", "rm in a worktree", f"rm {WT}/src/app.py"),
+    ("C7", "mv in a worktree", f"mv {WT}/README {WT}/README.md"),
+    ("C7", "python3 -c writing in a worktree", f"python3 -c \"open('{WT}/x.txt', 'w').write('x')\""),
+    ("edge", "a project's own jobs/ folder in a worktree", f"echo x > {WT}/jobs/thing.md"),
+    # C8 factory commands and git, with jobs/ paths as arguments
+    ("C8", "bin/foreman-state", f"bin/foreman-state {J} stage=build"),
+    ("C8", "bin/foreman-state by absolute path", f"{I}/bin/foreman-state {J} waiting=review/04-merge-gate.html"),
+    ("C8", "bin/factory-check", f"bin/factory-check {J}"),
+    ("C8", "bin/factory-check with its output in TMPDIR", f"bin/factory-check {J} > $TMPDIR/checks.txt"),
+    ("C8", "bin/assess", f"bin/assess {J}"),
+    ("C8", "bin/lavish with a job page", f"bin/lavish poll {JD}/review/04-merge-gate.html"),
+    ("C8", "bin/render-md with a job file", f"bin/render-md {JD}/summary.md"),
+    ("C8", "bin/remove-worktree", f"bin/remove-worktree {J}"),
+    ("C8", "bin/close-foreman", f"bin/close-foreman {J}"),
+    ("C8", "bin/jobs", "bin/jobs"),
+    ("C8", "bin/slots", "bin/slots"),
+    ("C8", "bin/start-foreman", f"bin/start-foreman {J} --resume"),
+    ("C8", "bin/new-job", "bin/new-job feature proj 'add a jobs/ page'"),
+    ("C8", "git status in the install", f"git -C {I} status"),
+    ("C8", "git log of a job file", f"git -C {I} log --oneline -- jobs/{J}/job.md"),
+    ("C8", "git add in a worktree", f"git -C {WT} add jobs/thing.md"),
+    ("C8", "git commit with paths", f"git -C {WT} commit -m 'Add x' -- src/app.py"),
+    # C9 text that only mentions a write
+    ("C9", "> and tee in a commit message", f"git -C {WT} commit -m \"write with > {JM} or tee {T}\""),
+    ("C9", "> in an echoed string", f"echo \"use tee {T} or > {T}\""),
+    ("C9", "sed -i in a printed string", f"printf '%s\\n' 'sed -i s/a/b/ {JM}'"),
+    ("C9", "grep for '>' in a job file", f"grep -n '> jobs/' {JM}"),
+    ("C9", "heredoc body mentions writes under jobs/, written to TMPDIR",
+     f"cat > {TMP}/msg.txt <<'EOF'\necho x > {T}\nrm -rf {I}/jobs\nEOF"),
+    ("C9", "heredoc commit message mentions writing job.md", f"git -C {WT} commit -F - <<'EOF'\nStop writing {JM} with > redirects\nEOF"),
+    ("C9/Q12", "python3 heredoc that only reads a job file", f"python3 - <<'PY'\nprint(open('{JM}').read())\nPY"),
+    ("C9/Q12", "python3 -c that only reads a job file", f"python3 -c \"print(open('{JM}').read())\""),
+    ("C9/Q13", "bash -c that only reads", f"bash -c 'cat {JM}'"),
+]
+
+
+def frontmatter_cases():
+    """C1: the hook is the second command under the existing PreToolUse matcher "Bash" entry, after the push guard."""
+    for agent in ("foreman", "dispatcher"):
+        path = os.path.join(root, "claude-config", "agents", f"{agent}.md")
+        text = open(path, encoding="utf-8").read()
+        parts = text.split("---")
+        front = parts[1] if len(parts) > 2 else ""
+        blocks = re.split(r"\n\s*- matcher:", front)
+        bash = [b for b in blocks if re.match(r'\s*"Bash"\s*\n', b)]
+        report(len(bash) == 1, f"[C1] {agent}.md has one PreToolUse matcher \"Bash\" entry", f"{len(bash)} found")
+        commands = re.findall(r"command:\s*'([^']*)'", bash[0]) if bash else []
+        report(commands == [PUSH_COMMAND, COMMAND],
+               f"[C1] {agent}.md: the Bash entry runs the push guard, then {COMMAND}", str(commands))
+        report(front.count("shell-write-guard.sh") == 1, f"[C1] {agent}.md names the hook once in its frontmatter",
+               front.count("shell-write-guard.sh"))
+        # The body prose is unchanged since the branch left main (when git and main are there to compare with).
+        base = subprocess.run(["git", "-C", root, "merge-base", "HEAD", "main"], capture_output=True, text=True)
+        old = subprocess.run(["git", "-C", root, "show", f"{base.stdout.strip()}:claude-config/agents/{agent}.md"],
+                             capture_output=True, text=True) if base.returncode == 0 else None
+        if old is None or old.returncode:
+            print(f"skip [C1] {agent}.md body unchanged: no main branch to compare with")
+        else:
+            report(old.stdout.split("---", 2)[-1] == text.split("---", 2)[-1], f"[C1] {agent}.md: body prose unchanged")
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(root, "bin", "config-check")], capture_output=True,
+                          text=True, cwd=root)
+    report(done.returncode == 0, "[C1] bin/config-check still passes", done.stdout + done.stderr)
+
+
+def main():
+    if not os.path.isfile(HOOK):
+        report(False, "the hook exists", f"{HOOK} does not exist")
+    build()
+
+    for criterion, label, command, target in FOREMAN_FORMS:
+        refused(criterion, label, command, target)
+    for label, command, target, cwd in SPELLINGS:  # the event's job is FACTORY_JOB, even for another job's folder
+        refused("C6", label, command, target, cwd=cwd)
+    refused("C6", "relative, with no cwd in the payload: resolved against the install directory",
+            f"echo x > jobs/{J}/notes.md", T, cwd=None, proc_cwd=ELSEWHERE)
+    for label, command in COMPOUND:
+        refused("C10", label, command)
+    refused("C8", "a factory command's output redirected under jobs/", f"bin/factory-check {J} > {JD}/checks.txt",
+            os.path.join(JD, "checks.txt"))
+    refused("C8", "git output redirected under jobs/", f"git -C {WT} diff > {JD}/diff.txt", os.path.join(JD, "diff.txt"))
+    refused("C11", "two writes in one call give one event", f"echo a > {JD}/a.md; echo b > {JD}/b.md")
+    refused("C11", "a secret-looking value in the command is never recorded",
+            f"echo TOKEN=sk-live-0123456789abcdef > jobs/{J}/notes.md", T)
+
+    # C3: the dispatcher, including where its Write would be allowed
+    for label, command, target, job in (
+            ("jobs/_intake/", f"echo '<p>q</p>' > {I}/jobs/_intake/q.html", os.path.join(I, "jobs", "_intake", "q.html"), ANY),
+            ("a running job's instructions.md", f"echo '2026-12-18 10:00 continue' >> {I}/jobs/{RUNNING}/instructions.md",
+             os.path.join(I, "jobs", RUNNING, "instructions.md"), RUNNING),
+            ("a job.md no foreman owns", f"sed -i 's/build/merged/' {I}/jobs/{NEW}/job.md",
+             os.path.join(I, "jobs", NEW, "job.md"), NEW),
+            ("a job.md through a relative path", f"printf x >> jobs/{NEW}/job.md", os.path.join(I, "jobs", NEW, "job.md"), NEW),
+            ("a job's stage output", f"tee {I}/jobs/{K}/spec.md < /dev/null", os.path.join(I, "jobs", K, "spec.md"), K),
+            ("the job template", f"touch {I}/jobs/_template/job.md", os.path.join(I, "jobs", "_template", "job.md"), ANY)):
+        refused("C3", label, command, target, agent="dispatcher", job=None, event_job=job)
+    for label, command in (("bin/new-job", "bin/new-job feature proj 'x'"), ("bin/start-foreman", f"bin/start-foreman {J}"),
+                           ("bin/close-foreman", f"bin/close-foreman {J}"), ("cat a job.md", f"cat {I}/jobs/{NEW}/job.md"),
+                           ("a write in TMPDIR", "echo x > $TMPDIR/d.txt")):
+        allowed("C3/C8", f"dispatcher: {label}", command, agent="dispatcher", job=None)
+
+    # C4: no or empty agent_type
+    refused("C4", "no agent_type with FACTORY_JOB: refused as the foreman", f"echo x > {T}", T, agent=UNSET, job=J)
+    refused("C4", "empty agent_type with FACTORY_JOB: refused as the foreman", f"echo x > {T}", T, agent="", job=J)
+    refused("C4", "no agent_type, no FACTORY_JOB: refused as the dispatcher", f"echo x >> {I}/jobs/{RUNNING}/instructions.md",
+            os.path.join(I, "jobs", RUNNING, "instructions.md"), agent=UNSET, job=None, event_job=RUNNING)
+    refused("C4", "empty agent_type, no FACTORY_JOB: refused as the dispatcher", f"touch {I}/jobs/_intake/x.html",
+            os.path.join(I, "jobs", "_intake", "x.html"), agent="", job=None, event_job=ANY)
+
+    # C5: specialists are left alone
+    for agent in ("implementer", "test-writer", "code-reviewer", "docs-maintainer", "pr-shepherd", "probe"):
+        for command in (f"echo x > {T}", f"sed -i 's/a/b/' {JM}", f"rm -rf {I}/jobs"):
+            allowed("C5", f"specialist {agent}", command, agent=agent, job=J)
+    allowed("C5", "specialist with no FACTORY_JOB", f"echo x > {T}", agent="implementer", job=None)
+
+    # C7, C8, C9
+    for criterion, label, command in ALLOWED_FOREMAN:
+        allowed(criterion, label, command)
+    allowed("C7", "a relative jobs/ target when the payload's cwd is a worktree", f"echo x > jobs/{J}/notes.md", cwd=WT)
+    allowed("C7", "mkdir -p jobs/... when the payload's cwd is a worktree", "mkdir -p jobs/new", cwd=WT)
+    allowed("C7", "cd into a worktree, then a relative jobs/ write", f"cd {WT} && echo x > jobs/thing.md")
+
+    # C13: payloads that are not JSON or have no command
+    for label, raw in (("not JSON", "this is not json"), ("empty input", ""), ("a JSON list", "[1, 2]"),
+                       ("no tool_input", json.dumps({"tool_name": "Bash", "agent_type": "foreman"})),
+                       ("no command", json.dumps({"tool_name": "Bash", "agent_type": "foreman", "tool_input": {}})),
+                       ("an empty command", json.dumps(payload("", "foreman"))),
+                       ("a null command", json.dumps({"tool_name": "Bash", "agent_type": "foreman",
+                                                      "tool_input": {"command": None}}))):
+        code, err, new = hook(raw)
+        report(code == 0 and not new, f"[C13] allow: a payload with {label}", f"exit {code}, {new}: {err}")
+
+    # Edge: an internal error must not block. With no python3 or python on PATH, any exit 2 must be a decided
+    # refusal (its refusal text on stderr), and a read is never blocked.
+    tools = os.path.join(BASE, "tools")
+    os.makedirs(tools)
+    for name in ("bash", "sh", "cat", "grep", "sed", "head", "tail", "printf", "tr", "cut", "awk", "dirname", "basename",
+                 "readlink", "realpath", "env", "mkdir", "date", "pwd", "wc", "sort", "uniq"):
+        found = shutil.which(name)
+        if found:
+            os.symlink(found, os.path.join(tools, name))
+    for label, command, may_refuse in (("a write under jobs/", f"echo x > {T}", True), ("a read", f"cat {JM}", False)):
+        code, err, _ = hook(payload(command), path=tools)
+        decided = code == 2 and "Write" in err and "Edit" in err and may_refuse
+        report(code != 2 or decided, f"[edge] no interpreter on PATH, {label}: exit 2 only for a decided refusal",
+               f"exit {code}: {err}")
+
+    # Edge: a 10 kB command is judged in under 1 s (best of two runs, process start included)
+    for label, command, want in (
+            ("allowed", "".join(f"echo line {n} >> $TMPDIR/big.txt; " for n in range(400)), 0),
+            ("refused (heredoc body)", f"cat > {T} <<'EOF'\n" + "x" * 10240 + "\nEOF", 2)):
+        best, code = None, None
+        for _ in range(2):
+            start = time.monotonic()
+            code, _, _ = hook(payload(command))
+            took = time.monotonic() - start
+            best = took if best is None else min(best, took)
+        report(code == want and best < 1.0, f"[edge] a {len(command) // 1024} kB command ({label}) is judged in under 1 s",
+               f"exit {code}, {best:.2f} s")
+
+    frontmatter_cases()
+
+
+try:
+    main()
+except Exception as error:  # a crash is a failed run, not a crashed script
+    report(False, "run the shell-write guard cases", f"{type(error).__name__}: {error}")
+finally:
+    shutil.rmtree(BASE, ignore_errors=True)
+print(f"shell-write-guard-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)

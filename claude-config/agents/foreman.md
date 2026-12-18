@@ -19,6 +19,8 @@ hooks:
       hooks:
         - type: command
           command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/push-guard.sh"'
+        - type: command
+          command: 'bash "$CLAUDE_PROJECT_DIR/.claude/hooks/shell-write-guard.sh"'
   PostToolUse:
     - matcher: "Write|Edit|MultiEdit"
       hooks:

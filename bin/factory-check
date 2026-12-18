@@ -69,10 +69,11 @@ def source_repo():
         return root
     return path if os.path.isabs(path) and os.path.isdir(path) else root
 
-def shepherd_at(version):
-    """The pr-shepherd agent's text at version, or None unless version is a commit id in the source repository's history
-    (root's own when run in place) whose tree has that agent.
-    The hex check comes first, so an agent-written version never reaches git as an option or a path."""
+def file_at(version, path):
+    """The text of path at version, or None. Version must be a commit id in the source repository's history (root's own
+    when run in place). None when the version is not hex, there is no source repository, the commit or the file is not
+    there, git cannot be run or the text cannot be decoded. The hex check comes first, so an agent-written version
+    never reaches git as an option or a path."""
     if not re.fullmatch(r"[0-9a-fA-F]{4,40}", version):
         return None
     try:
@@ -80,9 +81,19 @@ def shepherd_at(version):
         top = git(repo, "rev-parse", "--show-toplevel")  # git walks up: a directory that is not a repo must not read a parent's
         if top is None or os.path.realpath(top.strip()) != os.path.realpath(repo):
             return None
-        return git(repo, "cat-file", "-p", f"{version}^{{commit}}:claude-config/agents/pr-shepherd.md")
-    except OSError:  # git cannot be run
+        return git(repo, "show", f"{version}^{{commit}}:{path}")
+    except (OSError, ValueError):  # git cannot be run, or its output is not text
         return None
+
+def shepherd_at(version):
+    """The pr-shepherd agent's text at version, or None when that tree has no such agent (see file_at)."""
+    return file_at(version, "claude-config/agents/pr-shepherd.md")
+
+REMOVAL_QUESTION = "Remove the worktree and branch after you merge?"
+
+def part_b(version):
+    """True only if the foreman's instructions at version ask the worktree-removal question (see file_at)."""
+    return REMOVAL_QUESTION in (file_at(version, "claude-config/agents/foreman.md") or "")
 
 args = sys.argv[1:]
 plan_only = args[:1] == ["--plan"]
@@ -422,17 +433,82 @@ else:
         if rows and not key_values(state_text).get("stage", "").strip():
             report("WARN", "foreman-state", "foreman.state has no stage")
 
+# Once the merge gate is answered, a feature or bug job records the developer's answer to the worktree-removal
+# question as an exact phrase under Decisions by the developer, which the dispatcher acts on after the merge.
+# Skipped before the gate is answered, and for jobs opened on a factory version whose foreman doesn't ask it.
+if kind in ("feature", "bug") and status in ("merged", "awaiting-human-merge"):
+    version = field("Factory version")
+    if status != "merged" and key_values(read_job_file("foreman.state")).get("finished", "").strip() != "gate-answered":
+        report("INFO", "removal-answer", "skipped, merge gate not answered yet")
+    elif not part_b(version):
+        report("INFO", "removal-answer", f"skipped, factory version '{version}' has no worktree-removal question")
+    else:
+        section = re.search(r"^## Decisions by the developer\b.*?$(.*?)(?=^## |\Z)", job, re.M | re.S)
+        entries = [l for l in (section.group(1) if section else "").splitlines() if re.match(r"\s*-\s", l)]
+        answers = re.findall(rf"{re.escape(REMOVAL_QUESTION)} → (Yes|No)(?![^\W\d_])", "\n".join(entries))
+        if not answers:
+            report("FAIL", "removal-answer", f"no '{REMOVAL_QUESTION} → Yes|No' in Decisions by the developer")
+        # The last answer decides. A merged Yes whose last cleanup row neither kept the worktree nor left it per the
+        # developer should have removed it.
+        cleanups = [row for row in rows if row[1].strip().lower() == "cleanup"]
+        last_cleanup = " | ".join(cleanups[-1]) if cleanups else None
+        if answers and answers[-1] == "Yes" and status == "merged" and last_cleanup is not None \
+                and "per developer" not in last_cleanup and "kept:" not in last_cleanup and os.path.isdir(worktree):
+            report("WARN", "removal-answer", f"answered Yes and merged, but {worktree} is still there "
+                   "(cleanup row has no 'kept:' or 'per developer')")
+
 counts = {}
 try:
     for line in open(os.path.join(root, "metrics", "events.jsonl")):
-        event = json.loads(line)
-        if event.get("job") == job_id and event["event"] != "SubagentStop":
-            key = (event["event"], event["agent"])
-            counts[key] = counts.get(key, 0) + 1
+        try:  # skip a line that isn't a JSON event with the fields read here (one still being written, say)
+            event = json.loads(line)
+            if event.get("job") == job_id and event["event"] != "SubagentStop":
+                key = (event["event"], event["agent"])
+                counts[key] = counts.get(key, 0) + 1
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
 except OSError:
     pass
 for (event, agent), n in sorted(counts.items()):
     report("WARN" if event in ("PathGuardBlock", "PushGuardBlock", "MessageGuardBlock") else "INFO", event, f"{agent} x{n}")
+
+def retried_blocks(job_id):
+    """WARN once per chain of the job's PathGuardBlock events with the same agent and target (exactly as recorded),
+    each 10 s or less after the one before: the agent retried a refused write instead of reporting it. Reads the
+    events record in its own pass; lines that aren't JSON events, empty targets and unreadable times are skipped."""
+    groups = {}
+    try:
+        with open(os.path.join(root, "metrics", "events.jsonl"), encoding="utf-8", errors="replace") as events:
+            for line in events:
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict) or event.get("event") != "PathGuardBlock" or event.get("job") != job_id:
+                        continue
+                    target, stamp = event.get("target"), event.get("time")
+                    if not isinstance(target, str) or not target:
+                        continue
+                    when = datetime.datetime.fromisoformat(stamp).timestamp()  # a naive time counts as local
+                except (ValueError, TypeError, OverflowError, OSError):
+                    continue
+                groups.setdefault((str(event.get("agent")), target), []).append((when, stamp))
+    except OSError:
+        return
+    shown = lambda text: re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", text)  # a target can't forge a line of this output
+    found = []
+    for (agent, target), times in groups.items():
+        times.sort()
+        chain = [times[0]]
+        for item in times[1:] + [None]:
+            if item is not None and item[0] - chain[-1][0] <= 10.0:
+                chain.append(item)
+                continue
+            if len(chain) > 1:
+                found.append((agent, target, chain[0][0], len(chain), chain[0][1], chain[-1][1]))
+            chain = [item]
+    for agent, target, _, n, first, last in sorted(found):
+        report("WARN", "guard-retry", f"{shown(agent)} refused on {shown(target)} {n} times within 10 s ({first}, {last})")
+
+retried_blocks(job_id)
 
 print("RESULT: " + ("FAILED" if failed else "OK"))
 sys.exit(1 if failed else 0)

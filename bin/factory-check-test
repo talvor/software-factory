@@ -454,6 +454,34 @@ def make_root(base, with_git):
     return {"{OLD}": old, "{NEW}": new, "{OLD8}": old[:8], "{NEW8}": new[:8]}
 
 
+QUESTION = "Remove the worktree and branch after you merge?"
+
+
+def make_partb_root(base):
+    """A factory root for checks A and D of job 20261218-part-b-developer-built: a copy of the check and three
+    commits. OLDB has no foreman instructions, NOQ has foreman instructions without the merge-gate question, and
+    PARTB has foreman instructions that ask it (a part-B version). NOQ and PARTB both have pr-shepherd."""
+    os.makedirs(os.path.join(base, "bin"))
+    shutil.copy(os.path.join(root, "bin", "factory-check"), os.path.join(base, "bin", "factory-check"))
+    gitrun(base, "init", "-q", "-b", "main")
+    put(os.path.join(base, "README.md"), "# factory\n")
+    gitrun(base, "add", "README.md", "bin/factory-check")
+    gitrun(base, "commit", "-q", "-m", "old")
+    old = gitrun(base, "rev-parse", "HEAD")
+    foreman = os.path.join(base, "claude-config", "agents", "foreman.md")
+    put(os.path.join(base, "claude-config", "agents", "pr-shepherd.md"), "# pr-shepherd\n")
+    put(foreman, "# foreman\n\n- **1 Merge:** Approve and Request changes.\n")
+    gitrun(base, "add", "claude-config")
+    gitrun(base, "commit", "-q", "-m", "no question")
+    noq = gitrun(base, "rev-parse", "HEAD")
+    put(foreman, f"# foreman\n\n- **1 Merge:** Approve and Request changes, then the question \"{QUESTION}\" with Yes "
+                 "and No.\n")
+    gitrun(base, "add", "claude-config")
+    gitrun(base, "commit", "-q", "-m", "part b")
+    partb = gitrun(base, "rev-parse", "HEAD")
+    return {"{OLDB}": old, "{NOQ}": noq, "{PARTB}": partb, "{PARTB8}": partb[:8]}
+
+
 def fill(text, ids):
     for key, value in ids.items():
         text = text.replace(key, value)
@@ -483,7 +511,7 @@ def problem(check, out, code):
 def run_job(job_id, job):
     """Write job_id's job.md (and any ci.md, outputs and worktree) as `job` says, then run the check on it."""
     kind = job.get("kind", "feature")
-    factory = plain_root if job.get("root") == "plain" else git_root
+    factory = {"plain": plain_root, "partb": partb_root}.get(job.get("root"), git_root)
     folder = os.path.join(factory, "jobs", job_id)
     branch = f"factory/{job_id}"
     worktree = job.get("worktree", "missing")
@@ -512,11 +540,14 @@ def run_job(job_id, job):
     project_path = job.get("project_path")
     project_path = ("" if project_path is None
                     else f"- **Project path:** {fill(project_path, ids).replace('{JOB}', job_id)}\n")
+    decisions = job.get("decisions", f"- {past} go ahead")
     text = JOB2.format(
         id=job_id, kind=kind, worktree=worktree, branch=branch, base=base_commit, version=version,
         status=job.get("status", "awaiting-human-merge"), opened=past,
         log=fill(log_text(job.get("log", FINISHED_LOG)), ids), project_path=project_path,
-        request=job.get("request", "A request."), decisions=job.get("decisions", f"- {past} go ahead"))
+        request=job.get("request", "A request."), decisions=decisions)
+    if job.get("no_decisions"):  # a job.md with no Decisions section at all
+        text = text.replace(f"## Decisions by the developer\n\n{decisions}\n\n", "")
     if "project" in job:  # the Project field (default p)
         text = text.replace("- **Project:** p\n", f"- **Project:** {job['project']}\n", 1)
     if "edit" in job:  # a function that changes the job.md text
@@ -885,6 +916,8 @@ try:
     git_root, plain_root = os.path.join(temp, "root"), os.path.join(temp, "plain")
     ids = make_root(git_root, True)
     make_root(plain_root, False)
+    partb_root = os.path.join(temp, "partb")
+    ids.update(make_partb_root(partb_root))
     os.makedirs(os.path.join(temp, "other"))  # a sibling of the factory root
     os.makedirs(git_root + "-other")  # shares the factory root's name as a string prefix
     os.symlink(git_root, os.path.join(temp, "link-to-root"))
@@ -1013,6 +1046,263 @@ try:
         problems = [p for p in (problem((c[0], fill(c[1], ids) if isinstance(c[1], str) else c[1], *c[2:]),
                                         done.stdout, done.returncode) for c in checks) if p]
         verdict(name, problems, done.stdout + done.stderr)
+
+    # -----------------------------------------------------------------------------------------------------
+    # 2g. The removal-answer check (check A) and 2h. the guard-retry warning (check D), from the spec of job
+    # 20261218-part-b-developer-built. "A<n>" / "D<n>" is its acceptance criterion and "edge" one of its edge cases.
+    # These cases run in the partb root (see make_partb_root) unless they say otherwise. Defaults: feature job at
+    # Factory version PARTB, status awaiting-human-merge, foreman.state 'finished=gate-answered', no answer phrase.
+    # {JOB} is the case's job id and {WT} its worktree path (worktree="real"). events are lines appended to the
+    # partb root's metrics/events.jsonl for the run: dicts are written as JSON, strings as they are.
+    YES = f"{QUESTION} → Yes"
+    NO = f"{QUESTION} → No"
+    FAIL_A = f"FAIL removal-answer: no '{QUESTION} → Yes|No' in Decisions by the developer"
+    A_FAILS = count("FAIL removal-answer", 1)
+    NO_A_FAIL = count("FAIL removal-answer", 0)
+    A_QUIET = matching(r"^(FAIL|WARN) removal-answer\b", 0)  # nothing at FAIL or WARN level
+    A_SKIPPED = count("INFO removal-answer: skipped", 1)
+    WARN_A = "WARN removal-answer: answered Yes and merged, but {WT} is still there"
+    A_WARNS = [count(WARN_A, 1), count("WARN removal-answer", 1)]
+    NO_A_WARN = count("WARN removal-answer", 0)
+    GATE = "stage=gate\nwaiting=\nwaiting_since=\nfinished=gate-answered\n"
+    PASSING = dict(worktree="real", outputs=True, ci="CI: GREEN\n")  # a job whose other checks pass
+
+    def gate(*answers):
+        """The Decisions section: an approval entry for each answer phrase (or other text), in order."""
+        return "\n".join(f"- {past}: Merge gate (review/04-merge-gate.html): Approve. {a}" for a in answers)
+
+    def cleanup_row(outcome):
+        return ("cleanup", "dispatcher", outcome, "-")
+
+    REMOVED = cleanup_row("merged PR #5; worktree and branch removed")
+    WARN_JOB = dict(PASSING, status="merged", decisions=gate(YES), log=[*FINISHED_LOG, REMOVED])  # all of A10 hold
+
+    def a_case(name, checks, **job):
+        return case(name, checks, **{"root": "partb", "version": "{PARTB}", "state": GATE, **job})
+
+    CASES4 = [
+        # A1, A2, A3: a gate-answered part-B job with no answer phrase fails
+        a_case("A1/A2: awaiting-human-merge with finished=gate-answered and no phrase: FAIL line, exit 1",
+               [line(FAIL_A), A_FAILS, count("FAIL", 1), ("last", "RESULT: FAILED"), ("exit", 1)],
+               decisions=gate("no answer phrase here"), **PASSING),
+        a_case("A1/A2: merged and no phrase: FAIL line, exit 1",
+               [line(FAIL_A), A_FAILS, count("FAIL", 1), ("exit", 1)], status="merged", **PASSING),
+        a_case("A1/A2: merged, no foreman.state at all, no phrase: still FAILs (merged is answered)",
+               [line(FAIL_A)], status="merged", state=None),
+        a_case("A3: bug job at awaiting-human-merge, no phrase: FAIL", [line(FAIL_A), A_FAILS], kind="bug",
+               log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD]),
+        a_case("A3: bug job at merged, no phrase: FAIL", [line(FAIL_A), A_FAILS], kind="bug", status="merged",
+               log=[STACK, ("fix", "bug-fixer", "fixed", "`fix.md`"), SHEPHERD]),
+        a_case("edge: a short id of the part-B commit is a part-B version", [line(FAIL_A)], version="{PARTB8}"),
+        a_case("edge: no Decisions section at all: FAIL", [line(FAIL_A)], no_decisions=True),
+        a_case("edge: an empty Decisions section: FAIL", [line(FAIL_A)], decisions=""),
+
+        # A4: either answer passes
+        a_case("A4: '→ Yes' gives no FAIL, and the job passes (exit 0)",
+               [NO_A_FAIL, A_QUIET, count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)],
+               decisions=gate(YES), **PASSING),
+        a_case("A4: '→ No' gives no FAIL, and the job passes (exit 0)",
+               [NO_A_FAIL, A_QUIET, count("FAIL", 0), ("exit", 0)], decisions=gate(NO), **PASSING),
+        a_case("A4: '→ Yes' at merged gives no FAIL", [NO_A_FAIL], status="merged", decisions=gate(YES)),
+        a_case("A4: '→ No' in a bug job gives no FAIL", [NO_A_FAIL], kind="bug", decisions=gate(NO)),
+        *[a_case(f"A4: the phrase followed by '{after}' counts", [NO_A_FAIL], decisions=gate(f"{QUESTION} → {after}"))
+          for after in ["Yes.", "Yes, remove them", "No (keep it for now)", "No; developer"]],
+        a_case("A4: the phrase alone as the bullet's text counts", [NO_A_FAIL], decisions=f"- {past}: {YES}"),
+        a_case("edge: Request changes, then Approve: only the final entry has the phrase, no FAIL", [NO_A_FAIL],
+               decisions=f"- {past}: Merge gate: Request changes: rename the flag.\n" + gate(YES)),
+
+        # A5: the phrase outside the Decisions section does not count
+        a_case("A5: the phrase only in the Request: FAIL", [line(FAIL_A)], request=f"A request. {YES}"),
+        a_case("A5: the phrase only in a Log row: FAIL", [line(FAIL_A)],
+               log=[*FINISHED_LOG, ("gate", "foreman", f"merge gate answered: {YES}", "-")]),
+        a_case("A5: the phrase only in a bullet-style Log line: FAIL", [line(FAIL_A)],
+               log=["- {t} foreman: stack.md", "- {t} pr-shepherd: no PR: no remote", "- {t} foreman: " + YES]),
+        a_case("A5: in Decisions but not in a bullet entry: FAIL", [line(FAIL_A)],
+               decisions=f"- {past} go ahead\n\n{YES}"),
+
+        # A6: near-misses count as missing
+        *[a_case(f"A6: near-miss '{label}': FAIL", [line(FAIL_A), A_FAILS], decisions=gate(text))
+          for label, text in [("ASCII ->", f"{QUESTION} -> Yes"), ("lower-case yes", f"{QUESTION} → yes"),
+                              ("lower-case no", f"{QUESTION} → no"), ("→ Yesterday", f"{QUESTION} → Yesterday"),
+                              ("→ Noted", f"{QUESTION} → Noted"),
+                              ("reworded question", "Remove the worktree and the branch after you merge? → Yes"),
+                              ("reworded question, no question mark", "Remove the worktree and branch after you merge → Yes"),
+                              ("→ Maybe", f"{QUESTION} → Maybe"), ("no space after the arrow", f"{QUESTION} →Yes")]],
+
+        # A7: versions without part B are skipped (INFO), never FAIL or WARN
+        *[a_case(f"A7: Factory version {label}: INFO skipped, no FAIL or WARN", [A_SKIPPED, A_QUIET], version=value)
+          for label, value in [("whose foreman instructions lack the question", "{NOQ}"),
+                               ("with no foreman instructions", "{OLDB}"), ("not hex", "v2.0"),
+                               ("'unknown'", "unknown"),
+                               ("hex but not in the history", "1234567890abcdef1234567890abcdef12345678"),
+                               ("empty", ""), ("missing", None)]],
+        a_case("A7: no source repository (factory root not a git repository): INFO skipped, no FAIL or WARN",
+               [A_SKIPPED, A_QUIET, ("last-prefix", "RESULT: ")], root="plain"),
+        a_case("A7 / edge: an old version is skipped even when every A10 condition holds", [A_SKIPPED, A_QUIET],
+               **dict(WARN_JOB, version="{NOQ}")),
+
+        # A8: awaiting-human-merge with the gate not answered is skipped
+        a_case("A8: awaiting-human-merge, no foreman.state: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET], state=None),
+        a_case("A8: awaiting-human-merge, finished= empty: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET],
+               state="stage=gate\nwaiting=review/04-merge-gate.html\nwaiting_since=\nfinished=\n"),
+        a_case("A8: awaiting-human-merge, no finished key: INFO skipped, no FAIL", [A_SKIPPED, A_QUIET],
+               state="stage=gate\n"),
+        a_case("A8 (Gate answered term): finished=stop-failed is not gate-answered: INFO skipped",
+               [A_SKIPPED, A_QUIET], state="stage=gate\nfinished=stop-failed\n"),
+
+        # A9: other statuses and job types print nothing at FAIL or WARN level
+        *[a_case(f"A9: status '{status}': no removal-answer FAIL or WARN", [A_QUIET], status=status)
+          for status in [s for s in STATUSES if s not in ("awaiting-human-merge", "merged")] + ["merged (PR #5)"]],
+        *[a_case(f"A9: a {kind} job at {status}: no removal-answer FAIL or WARN", [A_QUIET], kind=kind, status=status,
+                 log=[STACK])
+          for kind in ["release", "incident"] for status in ["awaiting-human-merge", "merged"]],
+
+        # A10, A11, A12, A13: answered Yes, merged, cleaned up, and the worktree is still there
+        a_case("A10: Yes, merged, a cleanup row without 'kept:' or 'per developer', worktree there: WARN naming it",
+               [*A_WARNS, NO_A_FAIL, count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)], **WARN_JOB),
+        a_case("A10: the same for a bug job", A_WARNS, **dict(WARN_JOB, kind="bug")),
+        a_case("A11: answered No: no WARN", [NO_A_WARN, NO_A_FAIL], **dict(WARN_JOB, decisions=gate(NO))),
+        a_case("A11: status awaiting-human-merge (gate answered): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, status="awaiting-human-merge")),
+        a_case("A11: no cleanup row: no WARN", [NO_A_WARN], **dict(WARN_JOB, log=FINISHED_LOG)),
+        a_case("A11 / edge: the last cleanup row says 'kept:' (sandboxed removal): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row(
+                   "merged PR #5; remove-worktree: kept: can't read tmux windows: error connecting to "
+                   "/private/tmp/tmux-501/default (Operation not permitted)")])),
+        a_case("A11: the last cleanup row says 'per developer': no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("merged PR #5; worktree and branch left in place per developer")])),
+        a_case("A11: the worktree directory is gone: no WARN", [NO_A_WARN], **dict(WARN_JOB, worktree="missing")),
+        a_case("A11: only the last cleanup row counts (an earlier 'kept:' row, then a plain one): WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("remove-worktree: kept: uncommitted changes"), REMOVED])),
+        a_case("A11: only the last cleanup row counts (a plain row, then a 'kept:' row): no WARN", [NO_A_WARN],
+               **dict(WARN_JOB, log=[*FINISHED_LOG, REMOVED, cleanup_row("remove-worktree: kept: uncommitted changes")])),
+        a_case("A12: the last cleanup row says 'failed:': WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("remove-worktree: failed: git worktree remove exited 1")])),
+        a_case("A12: 'worktree and branch left in place' without 'per developer': WARN", A_WARNS,
+               **dict(WARN_JOB, log=[*FINISHED_LOG, cleanup_row("developer merged PR #5; worktree and branch left in place")])),
+        a_case("A13: Yes, then No in a later entry: the last (No) decides, no WARN", [NO_A_WARN, NO_A_FAIL],
+               **dict(WARN_JOB, decisions=gate(YES, NO))),
+        a_case("A13: No, then Yes in a later entry: the last (Yes) decides, WARN", A_WARNS,
+               **dict(WARN_JOB, decisions=gate(NO, YES))),
+    ]
+
+    EV_OTHER = "20260105-otherjob"
+    TARGET = "/inst/jobs/{JOB}/notes.md"
+
+    def at(seconds):
+        """An events-record time, as bin/observe-event writes it, `seconds` after 09:00:00."""
+        return f"2026-12-18T09:{seconds // 60:02d}:{seconds % 60:02d}+11:00"
+
+    def ev(seconds, agent="foreman", target=TARGET, event="PathGuardBlock", job="{JOB}", **extra):
+        record = {"time": at(seconds) if isinstance(seconds, int) else seconds, "event": event, "agent": agent,
+                  "job": job, "session": "s-1", "tool": "Bash", "target": target, "error": "shell write blocked"}
+        for key in ("time", "job", "target"):
+            if extra.get(f"no_{key}"):
+                record.pop(key)
+        return record
+
+    GR = "WARN guard-retry"
+    NO_GR = matching(r"^\w+ guard-retry\b", 0)
+
+    def gr_line(agent, target, n, *times):
+        """The WARN line: agent, target, count, then the times (as hh:mm:ss) in order."""
+        return matching(rf"^WARN guard-retry: {re.escape(agent)} refused on {re.escape(target)} {n} times within 10 s "
+                        rf"\(.*" + r".*".join(re.escape(t) for t in times) + r".*\)$", 1)
+
+    def d_case(name, checks, events, **job):
+        return case(name, checks, **{"root": "partb", "version": "{PARTB}", "state": GATE, "decisions": gate(YES),
+                                     "events": events, **job})
+
+    CASES5 = [
+        d_case("D1: two PathGuardBlock events 10 s apart (inclusive): one WARN naming agent, target and times",
+               [count(GR, 1), gr_line("foreman", TARGET, 2, "09:00:00", "09:00:10")], [ev(0), ev(10)]),
+        d_case("D1: two events 3 s apart: one WARN", [count(GR, 1), gr_line("foreman", TARGET, 2, "09:00:00", "09:00:03")],
+               [ev(0), ev(3)]),
+        d_case("D1: two events in the same second: one WARN", [count(GR, 1)], [ev(5), ev(5)]),
+        d_case("D1: a dispatcher's retry on a relative target is named as recorded",
+               [count(GR, 1), gr_line("dispatcher", "jobs/{JOB}/job.md", 2, "09:01:00", "09:01:04")],
+               [ev(60, agent="dispatcher", target="jobs/{JOB}/job.md"),
+                ev(64, agent="dispatcher", target="jobs/{JOB}/job.md")]),
+        d_case("D2: 11 s apart: no WARN", [NO_GR], [ev(0), ev(11)]),
+        d_case("D3: different agents, same target: no WARN", [NO_GR], [ev(0), ev(2, agent="dispatcher")]),
+        d_case("D3: same agent, different targets: no WARN", [NO_GR], [ev(0), ev(2, target="/inst/jobs/{JOB}/other.md")]),
+        d_case("D4: both events for another job: no WARN", [NO_GR], [ev(0, job=EV_OTHER), ev(2, job=EV_OTHER)]),
+        d_case("D4: one event for this job, one for another: no WARN", [NO_GR], [ev(0), ev(2, job=EV_OTHER)]),
+        d_case("D4: one event for this job, one with job null: no WARN", [NO_GR], [ev(0), ev(2, job=None)]),
+        d_case("D4: one event for this job, one with no job field: no WARN", [NO_GR], [ev(0), ev(2, no_job=True)]),
+        d_case("D5: empty targets are never paired", [NO_GR], [ev(0, target=""), ev(2, target="")]),
+        d_case("D5: null targets are never paired", [NO_GR], [ev(0, target=None), ev(2, target=None)]),
+        d_case("D5: missing targets are never paired", [NO_GR], [ev(0, no_target=True), ev(2, no_target=True)]),
+        d_case("D6: a chain of three, each within 10 s of the one before: one WARN with the count 3",
+               [count(GR, 1), gr_line("foreman", TARGET, 3, "09:00:00", "09:00:16")], [ev(0), ev(8), ev(16)]),
+        d_case("D6: a chain of four: one WARN with the count 4", [count(GR, 1), contains(" 4 times within 10 s", 1)],
+               [ev(0), ev(5), ev(10), ev(15)]),
+        d_case("D7: two PushGuardBlock events are never paired", [NO_GR],
+               [ev(0, event="PushGuardBlock"), ev(2, event="PushGuardBlock")]),
+        d_case("D7: PathGuardBlock and PushGuardBlock on the same target are not paired", [NO_GR],
+               [ev(0), ev(2, event="PushGuardBlock")]),
+        d_case("D7: other events are never paired", [NO_GR],
+               [ev(0, event="PostToolUseFailure", agent="implementer"), ev(2, event="PostToolUseFailure", agent="implementer")]),
+        d_case("D8: an event with no time is not paired, and the check does not fail because of it",
+               [NO_GR, ("last-prefix", "RESULT: "), count("FAIL", 0), ("exit", 0)], [ev(0), ev(0, no_time=True)], **PASSING),
+        d_case("D8: an event with an unparseable time is not paired, and the check does not fail because of it",
+               [NO_GR, ("last-prefix", "RESULT: "), count("FAIL", 0), ("exit", 0)], [ev(0), ev("soon")], **PASSING),
+        d_case("D8: an event with a null time is not paired", [NO_GR, ("last-prefix", "RESULT: ")], [ev(0), ev(None)]),
+        d_case("D8: a pair still warns with an unparseable event between them", [count(GR, 1)],
+               [ev(0), ev("yesterday"), ev(4)]),
+        d_case("D9: the per-event count line is unchanged",
+               [line("WARN PathGuardBlock: foreman x2"), line("WARN PushGuardBlock: foreman x1"),
+                line("INFO PostToolUseFailure: implementer x1")],
+               [ev(0), ev(30), ev(40, event="PushGuardBlock"), ev(50, event="PostToolUseFailure", agent="implementer")]),
+        d_case("D11: a guard-retry WARN alone leaves RESULT OK and exit 0",
+               [count(GR, 1), count("FAIL", 0), ("last", "RESULT: OK"), ("exit", 0)], [ev(0), ev(10)], **PASSING),
+        d_case("D12: a relative and an absolute spelling of one path are compared as recorded: no WARN", [NO_GR],
+               [ev(0, target="jobs/{JOB}/notes.md"), ev(2, target="/inst/jobs/{JOB}/notes.md")]),
+        d_case("D12: './x' and 'x' are different targets: no WARN", [NO_GR],
+               [ev(0, target="./jobs/{JOB}/notes.md"), ev(2, target="jobs/{JOB}/notes.md")]),
+        d_case("edge (concurrency): a pair still warns when the record ends in a half-written line",
+               [count(GR, 1), ("last-prefix", "RESULT: ")], [ev(0), ev(6), '{"time": "2026-12-18T09:00:0']),
+        d_case("edge (concurrency): a line that is not JSON is skipped", [count(GR, 1), ("last-prefix", "RESULT: ")],
+               ["not json at all", ev(0), ev(6)]),
+    ]
+
+    events_path = os.path.join(partb_root, "metrics", "events.jsonl")
+    for number, (name, job, checks) in enumerate(CASES4 + CASES5):
+        job_id = f"20260105-case{number}"
+        where = ids.copy()
+        where.update({"{JOB}": job_id, "{WT}": os.path.join(temp, "wt", job_id)})
+        # Each case gets an events record holding only its own lines (none: no record), so cases stay independent.
+        # A string as the last line is written with no line break after it: a line another session is still writing.
+        if os.path.exists(events_path):
+            os.remove(events_path)
+        items = job.get("events") or []
+        if items:
+            os.makedirs(os.path.dirname(events_path), exist_ok=True)
+            text = "\n".join(fill(i if isinstance(i, str) else json.dumps(i, ensure_ascii=False), where) for i in items)
+            put(events_path, text + ("" if isinstance(items[-1], str) else "\n"))
+        state = job.get("state")
+        job = {k: v for k, v in job.items() if k != "events" and not (k == "state" and v is None)}
+        if state is not None:
+            job["state"] = state
+        job["decisions"] = job.get("decisions", f"- {past} go ahead").replace("{t}", past)
+        done = run_job(job_id, job)
+
+        def filled(c):
+            if not isinstance(c[1], str):
+                return c
+            text = c[1]
+            if c[0] == "regex":  # placeholders inside a pattern were escaped with it
+                text = fill(text, {re.escape(k): re.escape(v) for k, v in where.items()})
+            return (c[0], fill(text, where), *c[2:])
+        problems = [p for p in (problem(filled(c), done.stdout, done.returncode) for c in checks) if p]
+        verdict(name, problems, done.stdout + done.stderr)
+
+    # D10: no events record at all (the git root has no metrics/ folder): nothing from check D.
+    assert not os.path.exists(os.path.join(git_root, "metrics")), "fixture: the git root must have no events record"
+    done = run_job("20260105-noevents", {"status": "merged"})
+    verdict("D10: a missing events record prints nothing for guard-retry",
+            [p for p in (problem(c, done.stdout, done.returncode) for c in (NO_GR, ("last-prefix", "RESULT: "))) if p],
+            done.stdout + done.stderr)
     later_sections()
 finally:
     shutil.rmtree(temp, ignore_errors=True)
