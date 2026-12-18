@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Close a job's foreman window in the tmux session `factory`: every window named exactly <job-id>.
+# Close a job's foreman window in the tmux session `factory`: every window of the job <job-id>.
 #   bin/close-foreman <job-id>
-# Windows are listed and matched by their full name, then closed by window id, so a window whose name only
-# starts with the job id (another job, such as <job-id>-teammates) is never touched. tmux's own name targets
-# (`factory:<name>`) fall back to prefix matching, which is why they are not used. A job with no window, or no
-# session `factory`, is not an error. Used by the dispatcher at the handover, and before restarting or stopping
-# a stalled foreman (bin/start-foreman refuses while the job's window is live).
+# A window's job is its @factory_job option (set by bin/start-foreman), or for a window without one (opened by an
+# earlier factory version) its exact name. Windows are listed and matched by their job, whatever their title, then
+# closed by window id, so a window of another job whose id only starts with <job-id> (such as <job-id>-teammates)
+# is never touched. tmux's own name targets (`factory:<name>`) fall back to prefix matching, which is why they are
+# not used. A job with no window, or no session `factory`, is not an error. Used by the dispatcher at the handover,
+# and before restarting or stopping a stalled foreman (bin/start-foreman refuses while the job's window is live).
 set -euo pipefail
 
 session=factory
@@ -16,9 +17,12 @@ job="$1"
 closed=0
 if tmux has-session -t "=$session" 2>/dev/null; then
   ids=()
-  while IFS=$'\t' read -r id name; do
-    [ "$name" = "$job" ] && ids+=("$id")
-  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{window_name}')
+  # The `job=` marker keeps an empty option from being merged away by `read`, and the name comes last.
+  # Keep in step with bin/start-foreman, and windows() in bin/jobs and bin/cleanup.
+  while IFS=$'\t' read -r id pane_dead tagged name; do
+    wjob="${tagged#job=}"; [ -n "$wjob" ] || wjob="$name"
+    [ "$wjob" = "$job" ] && ids+=("$id")
+  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{pane_dead}	job=#{@factory_job}	#{window_name}')
   for id in "${ids[@]}"; do
     tmux kill-window -t "$id"
     closed=$((closed + 1))

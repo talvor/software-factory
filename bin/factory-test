@@ -31,7 +31,8 @@ except OSError:
 json.dump({"cwd": os.getcwd(), "args": sys.argv[1:], "env": env, "record": record},
           open(os.path.join(out, f"claude-{n}.json"), "w"))
 """
-# A made-up tmux. state.json: {"sessions": {name: {options}}, "windows": [{id, session, index, name, dead, options}]}.
+# A made-up tmux. state.json: {"sessions": {name: {options}}, "windows": [{id, session, index, name, dead, options}]},
+# and optionally "global": the global window-list formats (a missing one is tmux's default).
 # New sessions number their first window from 1, like a tmux with base-index 1.
 TMUX = r"""#!/usr/bin/env python3
 import json, os, subprocess, sys
@@ -64,7 +65,8 @@ def find(target):
     return [w for w in state["windows"] if w["session"] == session and window in (w["name"], str(w["index"]))]
 def fmt(w):
     return (opts.get("-F", "#{window_id}").replace("#{window_id}", w["id"]).replace("#{window_name}", w["name"])
-            .replace("#{pane_dead}", str(w["dead"])).replace("#{window_index}", str(w["index"])))
+            .replace("#{pane_dead}", str(w["dead"])).replace("#{window_index}", str(w["index"]))
+            .replace("#{@factory_job}", w["options"].get("@factory_job", "")))
 def open_window(session, index):
     if any(w["session"] == session and w["index"] == index for w in state["windows"]):
         sys.exit("index in use")
@@ -121,6 +123,11 @@ elif verb == "set-option":
             sys.exit("no such session: " + opts["-t"])
         state["sessions"][split(opts["-t"])[0]][command[0]] = command[1]
     save()
+elif verb == "show-options":
+    # Only the read of a global window-list format (state "global", else tmux's default), as bin/start-foreman does.
+    if "-gwv" not in opts or command[:1] not in (["window-status-format"], ["window-status-current-format"]):
+        sys.exit("stub tmux: unexpected show-options " + " ".join(rest))
+    print(state.get("global", {}).get(command[0], "#I:#W#{?window_flags,#{window_flags}, }"))
 elif verb in ("attach-session", "switch-client", "select-window"):
     pass
 else:
