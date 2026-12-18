@@ -15,8 +15,10 @@ usage: assess record <job-id>   store the grades block of jobs/<job-id>/evaluati
        assess close-suggestion <job-id> <observation-id> "<reason>"
                                 close one of them on the developer's decision; the date and reason are kept
                                 in metrics/suggestion-closures.csv, and a closed item cannot be closed again
-       assess check-observations <job-id>
-                                check jobs/<job-id>/observations.md for what open-suggestions would drop or misread:
+       assess check-observations [<job-id>]
+                                check jobs/<job-id>/observations.md, or with no job id that of every job folder
+                                (any job type; _template, _intake and plain files skipped), for what
+                                open-suggestions would drop or misread:
                                 a header-like line (`**O<n>`, or `O<n>` after heading marks) that is not
                                 `O<n> (blocking|should-fix|nit)`, a developer-built line with an empty value or a
                                 value other than hook, check or script, and an observation with two developer-built
@@ -242,13 +244,23 @@ def read_observations(job_id):
     except OSError as error:
         return "unreadable", f"cannot be read ({error.strerror or type(error).__name__})"
 
-def check_observations(job_id):
-    """Print one FAIL line per problem in jobs/<job_id>/observations.md, then a count line. Reads only.
-    Returns the exit status: 1 with any problem, else 0."""
-    if not re.fullmatch(r"[\w-]+", job_id):
+def check_observations(job_id=None):
+    """Print one FAIL line per problem in jobs/<job_id>/observations.md, or with no job_id in that of every job folder
+    (any job type; names starting '_' and plain files are skipped), by job id then line number, then a count line.
+    Reads only. Returns the exit status: 1 with any problem, else 0."""
+    if job_id is None:
+        try:
+            names = os.listdir(jobs_dir)
+        except OSError:  # no jobs folder
+            names = []
+        ids = sorted(name for name in names if re.fullmatch(r"[\w-]+", name) and not name.startswith("_")
+                     and os.path.isdir(os.path.join(jobs_dir, name)))
+    elif re.fullmatch(r"[\w-]+", job_id):
+        ids = [job_id]
+    else:
         sys.exit("assess: invalid job id")
     found, files = [], 0
-    for name in [job_id]:
+    for name in ids:
         state, data = read_observations(name)
         if state == "missing":
             continue
@@ -258,7 +270,7 @@ def check_observations(job_id):
         else:
             found += [(name, number, f"FAIL {name} observations.md:{number}: {rule}: {detail}")
                       for number, rule, detail in observation_problems(data)]
-    if not files:
+    if job_id is not None and not files:
         print(f"Checked 0 observations files: {job_id} has no observations.md")
         return 0
     for _, _, line in sorted(found, key=lambda item: item[:2]):
@@ -325,6 +337,8 @@ elif sys.argv[1:] == ["open-suggestions"]:
     open_suggestions()
 elif len(sys.argv) == 5 and sys.argv[1] == "close-suggestion":
     close_suggestion(*sys.argv[2:])
+elif sys.argv[1:] == ["check-observations"]:
+    sys.exit(check_observations())
 elif len(sys.argv) == 3 and sys.argv[1] == "check-observations":
     sys.exit(check_observations(sys.argv[2]))
 else:
