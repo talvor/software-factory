@@ -111,6 +111,10 @@ _Avoid_: review, audit, scorecard
 A mechanical test of a job, made by a script rather than by judgement.
 _Avoid_: validation, lint
 
+**Test step**:
+One named part of the factory's own test run (`bin/test`), such as one test file or the syntax check, that passes, fails or skips on its own. Not a **Stage** or a **Task**.
+_Avoid_: bare "step" for it
+
 **Evaluation**:
 The evaluator's grades for the agents that worked on a job.
 _Avoid_: review, assessment (the umbrella term)
