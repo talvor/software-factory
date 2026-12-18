@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Test bin/notify, which sends one desktop notification through notify-send, else osascript.
+usage: notify-test        exit 1 if any case fails
+
+Runs bin/notify with stub notifiers first on a controlled PATH: every program on the caller's PATH except notify-send
+and osascript, so a real notifier is never found or run. Each stub records the arguments and standard input it got,
+then succeeds, fails (exit 1, with output of its own), succeeds with output of its own, or hangs. A file that is not
+executable, or a directory, can stand where a notifier would be. "N" in a case name is acceptance criterion N of the
+spec of job 20261218-notify-sandbox-checks, and "edge" one of its edge cases. The cases with a hanging notifier run
+at the same time, so the run takes about 20 seconds. Writes only to a temporary directory."""
+import json, os, shutil, signal, subprocess, sys, tempfile, threading, time
+
+root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+NOTIFY = os.path.join(root, "bin", "notify")
+NOTIFIERS = ("notify-send", "osascript")
+MSG = "20261211-thing: waiting on review/03-gate.html"
+LIMIT = 60  # seconds a run of bin/notify may take before the test gives up on it
+failed = 0
+pids = []  # every stub that ran, so none is left running when the test ends
+
+# A stub notifier. It records {"argv", "stdin", "pid"} as one JSON line, then acts as its behaviour says.
+STUB = r'''#!{python} -I
+import json, os, sys, time
+data = b""
+try:
+    import fcntl
+    fcntl.fcntl(0, fcntl.F_SETFL, fcntl.fcntl(0, fcntl.F_GETFL) | os.O_NONBLOCK)
+    while True:
+        chunk = os.read(0, 65536)
+        if not chunk:
+            break
+        data += chunk
+except (OSError, ValueError):
+    pass
+with open({record!r}, "a", encoding="utf-8", errors="surrogateescape") as handle:
+    handle.write(json.dumps({{"argv": sys.argv[1:], "stdin": data.decode("utf-8", "replace"), "pid": os.getpid()}}) + "\n")
+behaviour = {behaviour!r}
+if behaviour == "fail":
+    print("stub output on stdout", flush=True)
+    sys.stderr.write("stub error on stderr\n")
+    sys.exit(1)
+if behaviour == "noisy":
+    print("stub output on stdout", flush=True)
+    sys.stderr.write("stub chatter on stderr\n")
+if behaviour == "hang":
+    time.sleep(60)
+sys.exit(0)
+'''
+
+
+def report(ok, name, detail=""):
+    global failed
+    failed += not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}" + ("" if ok else f" ({detail})"))
+
+
+def make_tools(where):
+    """A folder of links to every program on PATH but the two notifiers: what bin/notify may need, and no notifier."""
+    os.makedirs(where)
+    seen = set(NOTIFIERS)  # lower case: a file system may ignore letter case
+    for folder in os.environ.get("PATH", "").split(os.pathsep):
+        try:
+            names = sorted(os.listdir(folder)) if folder else []
+        except OSError:
+            continue
+        for name in names:
+            full = os.path.join(folder, name)
+            if name.lower() in seen or not os.path.isfile(full) or not os.access(full, os.X_OK):
+                continue
+            seen.add(name.lower())
+            try:
+                os.symlink(full, os.path.join(where, name))
+            except FileExistsError:
+                pass
+
+
+class Result:
+    def __init__(self, code, out, err, elapsed, calls):
+        self.code, self.out, self.err, self.elapsed, self.calls = code, out, err, elapsed, calls
+
+    def argv(self, name):
+        return [c["argv"] for c in self.calls.get(name, [])]
+
+    def lines(self):
+        return [l for l in self.err.splitlines() if l.strip()]
+
+    def __str__(self):
+        return (f"exit {self.code}, {self.elapsed:.1f} s, stdout {self.out!r}, stderr {self.err!r}, "
+                f"calls {json.dumps(self.calls, ensure_ascii=False)[:400]}")
+
+
+counter = iter(range(10000))
+
+
+def area():
+    path = os.path.join(base, f"c{next(counter)}")
+    os.makedirs(path)
+    return path
+
+
+def stubs_in(where, stubs):
+    """stubs: {name: behaviour}; behaviour 'file' is a file that is not executable, 'dir' a directory."""
+    folder = os.path.join(where, "stubs")
+    os.makedirs(folder, exist_ok=True)
+    for name, behaviour in stubs.items():
+        path = os.path.join(folder, name)
+        if behaviour == "dir":
+            os.makedirs(path)
+            continue
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(STUB.format(python=sys.executable, record=os.path.join(where, f"calls-{name}"),
+                                     behaviour=behaviour))
+        os.chmod(path, 0o644 if behaviour == "file" else 0o755)
+    return folder
+
+
+def calls_in(where):
+    found = {}
+    for name in NOTIFIERS:
+        try:
+            with open(os.path.join(where, f"calls-{name}"), encoding="utf-8", errors="surrogateescape") as handle:
+                found[name] = [json.loads(l) for l in handle if l.strip()]
+        except OSError:
+            pass
+    for records in found.values():
+        pids.extend(r["pid"] for r in records)
+    return found
+
+
+def notify(where, stubs_folder, *args):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FACTORY_")}
+    env.update(PATH=stubs_folder + os.pathsep + tools, PYTHONDONTWRITEBYTECODE="1")
+    start = time.monotonic()
+    try:
+        done = subprocess.run([NOTIFY, *args], env=env, cwd=where, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors="surrogateescape", timeout=LIMIT)
+        code, out, err = done.returncode, done.stdout, done.stderr
+    except subprocess.TimeoutExpired:
+        code, out, err = None, "", f"(still running after {LIMIT} s)"
+    except OSError as error:
+        code, out, err = None, "", f"(cannot run bin/notify: {error})"
+    return code, out, err, time.monotonic() - start
+
+
+def run(stubs, *args):
+    """Run bin/notify with the given stubs first on PATH. Returns a Result."""
+    where = area()
+    folder = stubs_in(where, stubs)
+    code, out, err, elapsed = notify(where, folder, *args)
+    return Result(code, out, err, elapsed, calls_in(where))
+
+
+def running(pid):
+    """True if the process is alive and not a zombie waiting to be reaped."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    if not shutil.which("ps"):
+        return True
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    return state.returncode == 0 and bool(state.stdout.strip()) and not state.stdout.strip().startswith("Z")
+
+
+def left_running(result):
+    return [r["pid"] for records in result.calls.values() for r in records if running(r["pid"])]
+
+
+def sent_by(result, name, message):
+    """The notifier `name` ran once and got `message` as one whole argument."""
+    got = result.argv(name)
+    return len(got) == 1 and message in got[0]
+
+
+base = os.path.realpath(tempfile.mkdtemp(prefix="notify-test-"))
+tools = os.path.join(base, "tools")
+try:
+    make_tools(tools)
+
+    # 17: notify-send first
+    r = run({"notify-send": "ok", "osascript": "ok"}, MSG)
+    report(r.argv("notify-send") == [[MSG]], "17: notify-send runs once with the message as its only argument", str(r))
+    report(r.argv("osascript") == [], "17: osascript is not run when notify-send works", str(r))
+    report(r.code == 0 and r.out == "" and r.err == "", "17: bin/notify exits 0 and prints nothing", str(r))
+
+    # 18: the osascript fallback
+    r = run({"osascript": "ok"}, MSG)
+    report(sent_by(r, "osascript", MSG), "18: with no notify-send, osascript gets the message", str(r))
+    report(r.code == 0 and r.out == "" and r.err == "", "18: bin/notify exits 0 and prints nothing", str(r))
+
+    # 19: the message is data, not code (Q9). The probes are files a shell or AppleScript reading the message as
+    # code would create.
+    probes = [os.path.join(base, f"probe-{n}") for n in range(4)]
+    token = "PROBE-7f3a"
+    tricky = (f'{token} "double" \'single\' back\\slash $HOME ${{HOME}} $(touch {probes[0]}) `touch {probes[1]}` '
+              f'a & b; touch {probes[2]}; " & (do shell script "touch {probes[3]}") & "')
+    r = run({"osascript": "ok"}, tricky)
+    got = r.argv("osascript")
+    report(len(got) == 1 and tricky in got[0], "19: osascript gets the message unchanged, as one whole argument", str(r))
+    script_text = [a for a in (got[0] if got else []) if a != tricky] + [c["stdin"] for c in r.calls.get("osascript", [])]
+    report(got and not any(token in t for t in script_text),
+           "19 (Q9): no part of the message is in the AppleScript text osascript runs (arguments or standard input)",
+           str(r))
+    report(r.code == 0 and r.err == "", "19: bin/notify exits 0 with the osascript fallback", str(r))
+    r = run({"notify-send": "ok"}, tricky)
+    report(r.argv("notify-send") == [[tricky]], "19: notify-send gets the message unchanged as its only argument", str(r))
+    made = [p for p in probes if os.path.exists(p)]
+    report(not made, "19: nothing in the message ran as a shell command or AppleScript (no probe file appeared)",
+           str(made))
+
+    # edge: a non-ASCII message, and one with a line break, are sent as given
+    for label, message in (("a non-ASCII message", "20261211-thing: waiting on review/03-gäte — 日本語 ✓.html"),
+                           ("a message with a line break", "20261211-thing: first line\nsecond line")):
+        r = run({"notify-send": "ok"}, message)
+        report(r.code == 0 and r.argv("notify-send") == [[message]], f"edge: {label} reaches notify-send unchanged",
+               str(r))
+        r = run({"osascript": "ok"}, message)
+        report(r.code == 0 and sent_by(r, "osascript", message), f"edge: {label} reaches osascript unchanged", str(r))
+
+    # 20: a failing notify-send falls back
+    r = run({"notify-send": "fail", "osascript": "ok"}, MSG)
+    report(len(r.argv("notify-send")) == 1 and sent_by(r, "osascript", MSG),
+           "20: when notify-send exits non-zero, osascript is tried and gets the message", str(r))
+    report(r.code == 0 and r.err == "", "20: then bin/notify exits 0 and writes nothing to stderr", str(r))
+    report(r.out == "", "edge: the failed notifier's own output is not passed on", str(r))
+    r = run({"notify-send": "noisy"}, MSG)
+    report(r.code == 0 and r.out == "" and r.err == "" and r.argv("notify-send") == [[MSG]],
+           "edge: a notifier's own output is not passed on to the caller", str(r))
+
+    # 22: nothing sent
+    r = run({}, MSG)
+    report(r.code == 0 and r.out == "", "22: with neither notifier found, bin/notify exits 0", str(r))
+    report(len(r.lines()) == 1, "22: and writes exactly one stderr line saying why nothing was sent", str(r))
+    for label, stubs in (("every notifier found fails", {"notify-send": "fail", "osascript": "fail"}),
+                         ("only notify-send is found, and it fails", {"notify-send": "fail"}),
+                         ("edge: only osascript is found, and it fails (no GUI session, as over SSH)",
+                          {"osascript": "fail"})):
+        r = run(stubs, MSG)
+        tried = all(len(r.argv(name)) == 1 for name in stubs)
+        report(r.code == 0 and r.out == "" and len(r.lines()) == 1 and tried,
+               f"22: {label}: each is tried once, exit 0 and exactly one stderr line", str(r))
+
+    # edge: a file that is not executable, or a directory, named notify-send counts as not found
+    for kind in ("file", "dir"):
+        what = "a non-executable file" if kind == "file" else "a directory"
+        r = run({"notify-send": kind, "osascript": "ok"}, MSG)
+        report(r.code == 0 and r.err == "" and sent_by(r, "osascript", MSG) and r.argv("notify-send") == [],
+               f"edge: {what} named notify-send counts as not found, so osascript sends", str(r))
+        r = run({"notify-send": kind}, MSG)
+        report(r.code == 0 and len(r.lines()) == 1 and r.argv("notify-send") == [],
+               f"edge: {what} named notify-send and no osascript: exit 0 and one stderr line", str(r))
+
+    # 23: usage errors exit 2 with one usage line and run no notifier
+    for label, args in (("no argument", []), ("two arguments", [MSG, MSG]), ("'--' and a message", ["--", MSG]),
+                        ("an empty message", [""]), ("a message of spaces", ["   "]),
+                        ("a message of whitespace", [" \t \n "]), ("a message starting with '-'", ["-x"]),
+                        ("the message '--help'", ["--help"]), ("the message '-'", ["-"]),
+                        ("a message starting with '-' and a space", ["- waiting on review/03-gate.html"])):
+        r = run({"notify-send": "ok", "osascript": "ok"}, *args)
+        report(r.code == 2 and r.out == "" and len(r.lines()) == 1 and "usage" in r.err.lower() and not r.calls,
+               f"23: {label}: exit 2, one usage line on stderr, no notifier run", str(r))
+
+    # edge: two notifications at once share nothing
+    where = area()
+    folder = stubs_in(where, {"notify-send": "ok"})
+    messages = [f"20261211-job{n}: waiting on review/0{n}-page.html" for n in range(2)]
+    outcomes = [None, None]
+
+    def send(i):
+        outcomes[i] = notify(where, folder, messages[i])
+
+    threads = [threading.Thread(target=send, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    got = sorted(c["argv"] for c in calls_in(where).get("notify-send", []))
+    report(all(o and o[0] == 0 for o in outcomes) and got == sorted([m] for m in messages),
+           "edge: two notifications sent at once each reach notify-send once, both exit 0", f"{outcomes} {got}")
+
+    # 21 and 22: hanging notifiers. These cases run at the same time; each is timed on its own.
+    hangs = {
+        "notify-send hangs, osascript works": {"notify-send": "hang", "osascript": "ok"},
+        "both notifiers hang": {"notify-send": "hang", "osascript": "hang"},
+        "notify-send hangs and there is no osascript": {"notify-send": "hang"},
+        "osascript hangs and there is no notify-send": {"osascript": "hang"},
+    }
+    results = {}
+
+    def hang_case(label):
+        results[label] = run(hangs[label], MSG)
+
+    threads = [threading.Thread(target=hang_case, args=(label,)) for label in hangs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    r = results["notify-send hangs, osascript works"]
+    report(sent_by(r, "osascript", MSG) and r.code == 0 and r.err == "",
+           "21: a notify-send that does not finish is stopped and osascript is tried: it gets the message, exit 0, "
+           "no stderr", str(r))
+    report(9 <= r.elapsed < 25, "21: notify-send is given 10 seconds before osascript is tried", str(r))
+    for label, r in results.items():
+        report(r.code == 0 and r.elapsed < 25, f"21: {label}: bin/notify returns within 25 seconds, exit 0", str(r))
+        report(r.calls and not left_running(r), f"21: {label}: no notifier it started is still running after it returns",
+               f"still running: {left_running(r)}; {r}")
+        if "osascript works" not in label:
+            report(len(r.lines()) == 1 and r.out == "", f"22: {label}: nothing sent, exactly one stderr line", str(r))
+except OSError as error:
+    report(False, "run bin/notify", repr(error))
+finally:
+    for pid in set(pids):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    shutil.rmtree(base, ignore_errors=True)
+print(f"notify-test: {'FAILED' if failed else 'OK'}")
+sys.exit(1 if failed else 0)
