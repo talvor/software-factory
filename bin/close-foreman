@@ -7,6 +7,9 @@
 # is never touched. tmux's own name targets (`factory:<name>`) fall back to prefix matching, which is why they are
 # not used. A job with no window, or no session `factory`, is not an error. Used by the dispatcher at the handover,
 # and before restarting or stopping a stalled foreman (bin/start-foreman refuses while the job's window is live).
+# When tmux can't be read (any failure but no server or no session `factory`, including tmux not runnable), it
+# closes nothing, prints no "closed" line and exits 1 with tmux's first error line on stderr. The same rule as
+# bin/remove-worktree.
 set -euo pipefail
 
 session=factory
@@ -14,18 +17,40 @@ session=factory
 job="$1"
 [[ "$job" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [[ "$job" != *..* ]] || { echo "close-foreman: '$job' is not a job id" >&2; exit 1; }
 
+# True if tmux's failure output says there is no server or no session: no window to close.
+no_session() { case "$1" in *"no server running"*|*"can't find session"*) return 0 ;; *) return 1 ;; esac; }
+# Exits 1 naming tmux's first non-empty output line, or its exit code ($1) when it printed nothing.
+cant_read() {
+  local line detail=""
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [ -n "$line" ]; then detail="$line"; break; fi
+  done <<< "$2"
+  echo "close-foreman: $job: can't read tmux windows: ${detail:-tmux exited $1 with no message}" >&2
+  exit 1
+}
+
 closed=0
-if tmux has-session -t "=$session" 2>/dev/null; then
-  ids=()
-  # The `job=` marker keeps an empty option from being merged away by `read`, and the name comes last.
-  # Keep in step with bin/start-foreman, and windows() in bin/jobs and bin/cleanup.
-  while IFS=$'\t' read -r id pane_dead tagged name; do
-    wjob="${tagged#job=}"; [ -n "$wjob" ] || wjob="$name"
-    [ "$wjob" = "$job" ] && ids+=("$id")
-  done < <(tmux list-windows -t "=$session" -F '#{window_id}	#{pane_dead}	job=#{@factory_job}	#{window_name}')
-  for id in "${ids[@]}"; do
-    tmux kill-window -t "$id"
-    closed=$((closed + 1))
-  done
+if out="$(tmux has-session -t "=$session" 2>&1)"; then
+  if out="$(tmux list-windows -t "=$session" -F '#{window_id}	#{pane_dead}	job=#{@factory_job}	#{window_name}' 2>&1)"; then
+    ids=()
+    # The `job=` marker keeps an empty option from being merged away by `read`, and the name comes last.
+    # Keep in step with bin/start-foreman, and windows() in bin/jobs and bin/cleanup.
+    while IFS=$'\t' read -r id pane_dead tagged name; do
+      wjob="${tagged#job=}"; [ -n "$wjob" ] || wjob="$name"
+      [ "$wjob" = "$job" ] && ids+=("$id")
+    done <<< "$out"
+    for id in "${ids[@]}"; do
+      tmux kill-window -t "$id"
+      closed=$((closed + 1))
+    done
+  else
+    rc=$?
+    no_session "$out" || cant_read "$rc" "$out"
+  fi
+else
+  rc=$?
+  no_session "$out" || cant_read "$rc" "$out"
 fi
 echo "close-foreman: $job: closed $closed window(s)"
