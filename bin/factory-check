@@ -11,6 +11,9 @@ test-writer-files: for a feature job with a plan.md, at any status, one FAIL per
 worktree (the hook itself judges: the installed .claude/hooks/ copy, else claude-config/hooks/), and a WARN for such
 a task whose Files line names no backticked path. The worktree's path is only the text each path is judged at.
 `--plan` runs this check alone, for plan-guard.sh.
+observations: for any job type and status, when jobs/<job-id>/observations.md exists, one FAIL per problem that
+this root's `bin/assess check-observations <job-id>` reports (a line open-suggestions would drop or misread), or one
+FAIL when that command can't run or doesn't finish. A missing or empty file gives no line. Not run with `--plan`.
 git in the job's worktree runs with the repository config that can run a command switched off: fsmonitor, hooks,
 external diffs and diff drivers, textconv, clean and process filters, and submodule recursion.
 Events: the job's rows in metrics/events.jsonl, counted per event and agent; the guard blocks (PathGuardBlock,
@@ -277,6 +280,26 @@ for name in ["stack.md", *EXPECTED[kind]]:
         report("FAIL" if finished else "WARN", "output", f"{name} is missing or empty")
 
 check_plan()
+
+# observations: this root's bin/assess judges jobs/<job-id>/observations.md (the rules live only there, beside the
+# reader they guard) and each problem it finds is one FAIL here. No file gives no line. Its last line, `Checked ...`,
+# shows it finished: a helper that is missing, crashes or refuses gives one FAIL, never a silent pass.
+if os.path.lexists(os.path.join(job_dir, "observations.md")):
+    try:
+        obs_run = subprocess.run([sys.executable, "-I", "-B", os.path.join(root, "bin", "assess"), "check-observations",
+                                  job_id], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        obs_lines, obs_code, obs_said = obs_run.stdout.splitlines(), obs_run.returncode, obs_run.stderr.strip().splitlines()
+    except OSError as error:
+        obs_lines, obs_code, obs_said = [], None, [error.strerror or type(error).__name__]
+    obs_prefix = f"FAIL {job_id} "
+    obs_problems = [line[len(obs_prefix):] for line in obs_lines[:-1] if line.startswith(obs_prefix)]
+    if obs_code in (0, 1) and obs_lines and obs_lines[-1].startswith("Checked ") and (obs_code == 1) == bool(obs_problems):
+        for problem in obs_problems:
+            report("FAIL", "observations", problem)
+    else:
+        report("FAIL", "observations", "cannot check: bin/assess check-observations "
+               + (f"exited {obs_code}" if obs_code is not None else "could not run")
+               + (f" ({obs_said[0][:200]})" if obs_said else ""))
 
 base = field("Base").split("@")[-1].strip()
 cleaned = status in ("merged", "done") and any(row[1].lower() == "cleanup" for row in rows)
