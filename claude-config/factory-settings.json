@@ -1,12 +1,5 @@
 {
   "crossSessionInbound": "accept",
-  "sandbox": {
-    "excludedCommands": [
-      "git -C * push -u origin factory/*",
-      "git -C * push origin factory/*",
-      "gh *"
-    ]
-  },
   "hooks": {
     "PostToolUseFailure": [
       {
