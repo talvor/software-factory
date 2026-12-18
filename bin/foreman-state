@@ -6,7 +6,8 @@ Keys: stage (the running stage), waiting (the decision page it waits on, relativ
 waiting_since (YYYY-MM-DD HH:MM; set from the clock when a new page is given without it, cleared with waiting),
 finished (the outcome, e.g. gate-answered or escalated-stopped; set it last). Keys not given keep their value.
 The whole file is rewritten in one step (a rename), so a reader never sees half of it.
-When a new waiting page is recorded it sends the desktop notification `<job-id>: waiting on <page>`."""
+When a new waiting page is recorded it sends the desktop notification `<job-id>: waiting on <page>` through this
+factory root's bin/notify; when none is sent it writes one stderr line saying so, and still exits 0."""
 import datetime, os, re, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -66,10 +67,18 @@ def main(argv):
         die(f"cannot write {path}: {error}")
 
     if new_page:
-        try:
-            subprocess.run(["notify-send", f"{job_id}: waiting on {state['waiting']}"], capture_output=True, timeout=10)
+        page = state["waiting"]
+        try:  # this root's own helper, never a notify found on PATH; any stderr from it means nothing was sent
+            done = subprocess.run([sys.executable, "-I", "-B", os.path.join(root, "bin", "notify"), f"{job_id}: waiting on {page}"],
+                                  capture_output=True, text=True, errors="replace", timeout=30)
+            said = done.stderr.strip().splitlines()
+            reason = said[0] if said else f"bin/notify exited {done.returncode}" if done.returncode else None
+        except subprocess.TimeoutExpired:
+            reason = "bin/notify timed out after 30 s"
         except (OSError, subprocess.SubprocessError):
-            print(f"foreman-state: could not send the notification for {state['waiting']}", file=sys.stderr)
+            reason = "could not run"
+        if reason:
+            print(f"foreman-state: the notification for {page} was not sent ({reason})", file=sys.stderr)
 
 
 main(sys.argv[1:])
