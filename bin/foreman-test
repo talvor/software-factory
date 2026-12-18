@@ -6,8 +6,8 @@ usage: foreman-test        exit 1 if any case fails
 Runs copies of the scripts (bin/notify included) in a throwaway factory root, with stubs first on PATH:
 `notify-send` records each notification, `osascript` records its arguments, `claude` records its working folder,
 arguments and FACTORY_* environment, and `tmux` keeps a made-up server's windows in a JSON file (and runs a new
-window's command at once, so the stub claude records it). The rest of PATH is every program on the caller's PATH
-except tmux, notify-send, osascript, claude and notify, so no real one is ever found. No real tmux session,
+window's command at once, so the stub claude records it). The rest of PATH is a hand-picked list of tools (TOOLS)
+that holds no tmux, notify-send, osascript, claude or notify, so no real one is ever found. No real tmux session,
 notification or Claude session is touched. Writes only to a temporary directory."""
 import json, os, re, shutil, subprocess, sys, tempfile, traceback
 
@@ -31,34 +31,28 @@ name = os.path.basename(os.path.dirname(os.path.abspath(sys.argv[0]))) + "-" + o
 with open(os.path.join(os.environ["FOREMAN_TEST"], name + ".calls"), "a") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 """
-# Programs the PATH outside the stubs never holds: a real one must never be found.
-NOT_ON_PATH = {"tmux", "notify-send", "osascript", "claude", "notify"}
+# The only programs on PATH besides the stubs: what the scripts need, so a real tmux, notify-send, osascript,
+# claude or notify is never found.
+TOOLS = ("bash", "env", "python3", "date", "cat", "mv", "mkdir", "sed", "grep", "head", "printf", "rm",
+         "dirname", "basename", "tr", "cut", "uuidgen", "awk", "pwd", "readlink", "realpath", "sleep")
 _tools = []
 
 
 def tools_dir():
-    """One shared folder of links to every program on the caller's PATH except NOT_ON_PATH."""
+    """One shared folder of links to TOOLS as found on the caller's PATH."""
     if _tools:
         return _tools[0]
     where = os.path.join(base, "_tools")
     os.makedirs(where)
-    seen = set(NOT_ON_PATH)  # lower case: a file system may ignore letter case
-    for folder in os.environ.get("PATH", "").split(os.pathsep):
-        try:
-            names = sorted(os.listdir(folder)) if folder else []
-        except OSError:
-            continue
-        for name in names:
-            full = os.path.join(folder, name)
-            if name.lower() not in seen and os.path.isfile(full) and os.access(full, os.X_OK):
-                seen.add(name.lower())
-                try:
-                    os.symlink(full, os.path.join(where, name))
-                except FileExistsError:
-                    pass
+    for tool in TOOLS:
+        found = shutil.which(tool)
+        if found:
+            os.symlink(found, os.path.join(where, tool))
     _tools.append(where)
     return where
-CLAUDE ="""#!/usr/bin/env python3
+
+
+CLAUDE = """#!/usr/bin/env python3
 import json, os, sys
 out = os.environ["FOREMAN_TEST"]
 n = len([f for f in os.listdir(out) if f.startswith("claude-")])
@@ -223,7 +217,7 @@ class Factory:
             write(os.path.join(bins, name), sources[name], 0o755)
         os.makedirs(bins, exist_ok=True)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FACTORY_", "TMUX"))}
-        # A PATH of the stubs plus every other program, but never a real tmux, notify-send, osascript, claude or notify.
+        # A PATH of the stubs plus TOOLS only, so a real tmux, notify-send, osascript, claude or notify is never found.
         tools = os.path.join(base, "tools")
         os.symlink(tools_dir(), tools)
         self.env.update(PATH=bins + os.pathsep + tools, FOREMAN_TEST=self.out, PYTHONDONTWRITEBYTECODE="1",
