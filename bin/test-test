@@ -159,13 +159,19 @@ def run_test(base, limit="60", env=None, bound=BOUND):
 
 
 def alive(pid):
+    """True while the process runs. A zombie (state Z) is gone: where PID 1 does not reap orphans, a killed process stays one."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return True
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as handle:
+            state = handle.read().rpartition(")")[2].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state != "Z"
 
 
 def still_running(pids, wait=5.0):

@@ -1,5 +1,6 @@
-# Runs bin/test, the factory's own checks, on Bitbucket Pipelines.
-# Keep the bin/test line in step with commands: test: in .no-mistakes.yaml
+# Runs bin/test, the factory's own checks, on Bitbucket Pipelines, as two parallel steps (each has its own container and its own 10 minutes).
+# Together they run what `bash bin/test` runs: step 1 is bin/test without install-test's nested bin/test (FACTORY_INSTALL_TEST_NESTED=1),
+# step 2 is install-test alone, nested bin/test included. Keep both in step with commands: test: in .no-mistakes.yaml
 image: atlassian/default-image:5
 
 definitions:
@@ -11,15 +12,29 @@ definitions:
           # As root, bin/test skips its permission checks, so it runs as a plain user.
           - useradd --create-home ci
           - chown -R ci:ci "$BITBUCKET_CLONE_DIR"
-          - runuser -u ci -- bash bin/test
+          - runuser -u ci -- env FACTORY_INSTALL_TEST_NESTED=1 bash bin/test
+    - step: &install-test
+        name: install-test
+        max-time: 10
+        script:
+          - useradd --create-home ci
+          - chown -R ci:ci "$BITBUCKET_CLONE_DIR"
+          # The same sandbox bin/test gives every test step: a throwaway HOME and XDG_DATA_HOME.
+          - runuser -u ci -- bash -c 'd="$(mktemp -d)" && mkdir "$d/home" && HOME="$d/home" XDG_DATA_HOME="$d/xdg" python3 -I -B bin/install-test'
 
 pipelines:
   pull-requests:
     '**':
-      - step: *test
+      - parallel:
+          - step: *test
+          - step: *install-test
   branches:
     main:
-      - step: *test
+      - parallel:
+          - step: *test
+          - step: *install-test
   custom:
     test:
-      - step: *test
+      - parallel:
+          - step: *test
+          - step: *install-test

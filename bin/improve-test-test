@@ -11,6 +11,7 @@ claude-config/ also runs improve-test's install cases, which drive the third pty
 claude-config/) skips those runs and says so. "F3.N" is an acceptance criterion of the spec of job
 20261217-improvement-checks-hooks, and "edge" one of its edge cases. Writes only to temporary directories."""
 import os, re, shutil, signal, subprocess, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 BOUND = int(os.environ.get("IMPROVE_TEST_TEST_BOUND", "420"))  # seconds one improve-test run may take here
@@ -211,7 +212,13 @@ try:
         for name in NAMES:
             report(name, "no pty can be opened here (improve-test drives `improve apply` through a pty); run where ptys work, such as CI")
     else:
-        run = run_improve_test("exit", with_config=has_config)
+        # The three runs are independent (each has its own throwaway root), so they run at the same time; the checks
+        # then run in order on each run's result, so the report reads as before.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            exit_run = pool.submit(run_improve_test, "exit", with_config=has_config)
+            hang_run = pool.submit(run_improve_test, "hang", child_limit=LIMIT)
+            slow_run = pool.submit(run_improve_test, "slow", child_limit=20, extra={"IMPROVE_STANDIN_DELAY": "0.5"})
+        run = exit_run.result()
         check(NAMES[0], run, finished(run), ended_before_prompt(run, FIRST_WAIT))
         check(NAMES[1], run, ended_before_prompt(run, SECOND_WAIT))
         if has_config:
@@ -219,11 +226,11 @@ try:
         else:
             print("skip F3.4 third prompt wait: this tree is an install (no claude-config/ for improve-test's install cases)")
 
-        run = run_improve_test("hang", child_limit=LIMIT)
+        run = hang_run.result()
         check(NAMES[3], run, finished(run), stopped_after_limit(run, FIRST_WAIT))
         check(NAMES[4], run, stopped_after_limit(run, SECOND_WAIT))
 
-        run = run_improve_test("slow", child_limit=20, extra={"IMPROVE_STANDIN_DELAY": "0.5"})
+        run = slow_run.result()
         check(NAMES[5], run, None if run.code == 0 and run.last == "improve-test: OK" else
               f"last line '{run.last}', exit {run.code}; expected 'improve-test: OK' and 0")
 finally:
